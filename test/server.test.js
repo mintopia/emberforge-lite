@@ -373,6 +373,31 @@ test('panning the Camera on the Presented Scene updates the Viewer live', async 
   }
 });
 
+test('configuring the Grid on the Presented Scene updates the Viewer live', async () => {
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const dm = new Client(url);
+  const viewer = new Client(url);
+  try {
+    await dm.next();
+    await viewer.next();
+    dm.send({ type: 'present', sceneId: 's1' });
+    await viewer.next();
+
+    // The DM switches s1 to a hex grid and hides it from the Viewer; the Viewer
+    // must hear the new config live (spec, stories 17-22).
+    dm.send({ type: 'scene/set-grid', id: 's1', grid: { type: 'hex', cell: 88, showOnViewer: false } });
+    const msg = await viewer.next();
+    const grid = msg.state.campaigns[0].scenes[0].grid;
+    assert.equal(grid.type, 'hex');
+    assert.equal(grid.cell, 88);
+    assert.equal(grid.showOnViewer, false);
+  } finally {
+    dm.close();
+    viewer.close();
+    await server.close();
+  }
+});
+
 test('presenting a Scene restores its saved Camera to the Viewer', async () => {
   const { server, url } = await startTestServer({ store: seededStore() });
   const dm = new Client(url);

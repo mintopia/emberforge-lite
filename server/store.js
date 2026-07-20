@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { defaultCamera, clampCamera } from '../public/camera.js';
+import { defaultGrid, normalizeGrid } from '../public/grid.js';
 
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
@@ -21,17 +22,20 @@ export function emptyLibrary() {
   return { campaigns: [], presentedSceneId: null, rev: 0 };
 }
 
-// A Scene carries a name, its background and its Camera; grid, overlays and fog
-// arrive in later tickets. `background` is null until the DM adds one — when set
-// it is `{ file, w, h, mime }`, where the pixel dimensions (w, h) define the
+// A Scene carries a name, its background, its Camera and its Grid; overlays and
+// fog arrive in later tickets. `background` is null until the DM adds one — when
+// set it is `{ file, w, h, mime }`, where the pixel dimensions (w, h) define the
 // Scene's Scene Space (spec, story 9). `camera` is the 16:9 rect in Scene Space
 // the Viewer frames (spec, story 30); it is null until there is a background to
 // bound it, then defaults to the whole Scene and persists per Scene from there.
-// The image bytes live on disk in the Scene's own asset folder; only this
+// `grid` is the square/hex cell overlay and measurement scale (Seam A); it exists
+// from the start (a default 5 ft square) so the DM can align it and toggle it per
+// Scene, and it is persistent state that mirrors to the Viewer (spec, stories
+// 17-23). The image bytes live on disk in the Scene's own asset folder; only this
 // metadata is part of the library state. Keeping the factory in one place means
 // later tickets extend the shape here and duplication/round-trips follow for free.
 function newScene(id, name) {
-  return { id, name, background: null, camera: null };
+  return { id, name, background: null, camera: null, grid: defaultGrid() };
 }
 
 // Validate the background metadata a set-background message carries. The image
@@ -256,6 +260,26 @@ export class Store {
         }
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], camera };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/set-grid': {
+        // The DM configures the Scene's Grid — type, cell size, offset, hex
+        // orientation, feet-per-cell, and whether it shows on the Viewer. Messages
+        // carry a partial patch; it merges onto the current grid and passes through
+        // normalizeGrid, the shared gate that rejects nonsensical values (spec,
+        // stories 17-23). A patch that changes nothing returns null so no needless
+        // broadcast fires. This is persistent state: it saves and, for the
+        // Presented Scene, mirrors to the Viewer like any other live edit.
+        const patch = message.grid;
+        if (!patch || typeof patch !== 'object') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const current = normalizeGrid(found.scene.grid);
+        const grid = normalizeGrid({ ...current, ...patch });
+        if (JSON.stringify(grid) === JSON.stringify(current)) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], grid };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 

@@ -5,9 +5,11 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
+import { normalizeGrid, gridPath } from './grid.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
+const inspectorEl = document.getElementById('inspector');
 const presentStatusEl = document.getElementById('present-status');
 const statusEl = document.getElementById('status');
 const statusTextEl = document.getElementById('status-text');
@@ -15,6 +17,7 @@ const statusTextEl = document.getElementById('status-text');
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
+let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
 
 const sync = connectSync({
   onState(next) {
@@ -90,7 +93,21 @@ function cameraFrame(cam, scene) {
 function render() {
   renderPresentStatus();
   renderStage();
+  renderInspector();
   renderLibrary();
+}
+
+// The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
+// Space, so it lines up with the background at any display size and sits under
+// the Camera frame. When the Grid is hidden from the Viewer it still shows here
+// (spec, story 23) but reads as DM-only via a muted style.
+function gridLayer(grid, scene) {
+  const g = normalizeGrid(grid);
+  return `
+    <svg class="grid-layer" viewBox="0 0 ${scene.w} ${scene.h}" preserveAspectRatio="none"
+         aria-hidden="true"${g.showOnViewer ? '' : ' data-dm-only'}>
+      <path class="grid-lines" d="${gridPath(g, scene.w, scene.h)}" vector-effect="non-scaling-stroke" />
+    </svg>`;
 }
 
 function renderPresentStatus() {
@@ -131,6 +148,7 @@ function renderStage() {
       <div class="stage-scene">
         <div class="scene-canvas" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
+          ${gridLayer(scene.grid, scene.background)}
           ${cameraFrame(cam, scene.background)}
         </div>
         <div class="stage-scene-bar">
@@ -203,6 +221,158 @@ function renderScene(scene, campaign) {
       </span>
     </div>`;
 }
+
+// --- grid inspector ---------------------------------------------------------
+
+// The contextual inspector: for this ticket it configures the Presented Scene's
+// Grid (spec, stories 17-23). While the DM drags a range we hold off rebuilding
+// the panel (gridSliding) so the control under the pointer isn't torn out; every
+// other edit rebuilds on the server's echo like the rest of the UI.
+function renderInspector() {
+  if (gridSliding) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  if (!presented) {
+    inspectorEl.innerHTML = `
+      <div class="panel-head"><h2>Grid</h2></div>
+      <p class="empty">Present a Scene to configure its Grid.</p>`;
+    return;
+  }
+  inspectorEl.innerHTML = gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+}
+
+// A segmented control (the canonical enum picker): one button per option, the
+// selected one glowing in `tone`. `set` is the grid field each option writes.
+function segmented(label, set, tone, options, value) {
+  const segs = options
+    .map(
+      ([val, text]) =>
+        `<button type="button" class="seg${val === value ? ' is-on' : ''}"
+           data-grid-set="${set}" data-value="${val}" aria-pressed="${val === value}">${text}</button>`,
+    )
+    .join('');
+  return `
+    <div class="field">
+      <span class="field-label">${label}</span>
+      <div class="segmented" data-tone="${tone}" role="group" aria-label="${label}">${segs}</div>
+    </div>`;
+}
+
+// A labelled range with a live mono readout, in Scene-Space pixels.
+function pxRange(id, label, name, value, min, max) {
+  return `
+    <div class="field">
+      <label class="field-label" for="${id}">${label}
+        <span class="mono" data-readout="${name}">${Math.round(value)} px</span></label>
+      <input id="${id}" type="range" min="${min}" max="${max}" step="1"
+             value="${Math.round(value)}" data-grid-range="${name}" />
+    </div>`;
+}
+
+function gridControls(g, scene) {
+  const cell = Math.round(g.cell);
+  return `
+    <div class="panel-head"><h2>Grid</h2></div>
+    <div class="inspector-body">
+      ${segmented('Type', 'type', 'ember', [['square', 'Square'], ['hex', 'Hex']], g.type)}
+      ${
+        g.type === 'hex'
+          ? segmented(
+              'Hex orientation',
+              'orientation',
+              'ember',
+              [['pointy', 'Pointy-top'], ['flat', 'Flat-top']],
+              g.orientation,
+            )
+          : ''
+      }
+      ${pxRange('grid-cell', 'Cell size', 'cell', cell, 8, 256)}
+      ${pxRange('grid-ox', 'Offset X', 'offsetX', g.offsetX, 0, cell)}
+      ${pxRange('grid-oy', 'Offset Y', 'offsetY', g.offsetY, 0, cell)}
+      <div class="field">
+        <span class="field-label">Scale</span>
+        <div class="field-inline">
+          <span class="muted">1 cell =</span>
+          <input class="num" type="number" min="1" max="1000" step="1"
+                 value="${g.feetPerCell}" data-grid-num="feetPerCell" aria-label="Feet per cell" />
+          <span class="muted">ft</span>
+        </div>
+      </div>
+      <label class="field field--row switch-field">
+        <span class="field-label">Show Grid on Viewer</span>
+        <span class="switch">
+          <input type="checkbox"${g.showOnViewer ? ' checked' : ''} data-grid-toggle="showOnViewer" />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Drag the offsets to line the Grid up with the map’s printed cells.'
+          : 'Add a background to see the Grid on the map.'
+      }</p>
+    </div>`;
+}
+
+// Send a partial Grid patch for the Presented Scene; the server normalizes,
+// persists and (since it is the Presented Scene) mirrors it to the Viewer.
+function sendGrid(patch) {
+  const id = state.presentedSceneId;
+  if (id) sync.send({ type: 'scene/set-grid', id, grid: patch });
+}
+
+let gridSendScheduled = false; // rAF-coalesce range streams to one send per frame
+let pendingGrid = null;
+function scheduleGrid(patch) {
+  pendingGrid = { ...pendingGrid, ...patch };
+  if (gridSendScheduled) return;
+  gridSendScheduled = true;
+  requestAnimationFrame(() => {
+    gridSendScheduled = false;
+    const p = pendingGrid;
+    pendingGrid = null;
+    if (p) sendGrid(p);
+  });
+}
+
+// Discrete controls (type / orientation buttons, feet-per-cell, the Viewer
+// toggle) commit immediately and let the echo rebuild the panel.
+inspectorEl.addEventListener('click', (e) => {
+  const seg = e.target.closest('[data-grid-set]');
+  if (!seg || !inspectorEl.contains(seg)) return;
+  sendGrid({ [seg.dataset.gridSet]: seg.dataset.value });
+});
+
+inspectorEl.addEventListener('change', (e) => {
+  const num = e.target.closest('[data-grid-num]');
+  if (num) {
+    const value = Number(num.value);
+    if (Number.isFinite(value) && value > 0) sendGrid({ [num.dataset.gridNum]: value });
+    return;
+  }
+  const toggle = e.target.closest('[data-grid-toggle]');
+  if (toggle) {
+    sendGrid({ [toggle.dataset.gridToggle]: toggle.checked });
+    return;
+  }
+  const range = e.target.closest('[data-grid-range]');
+  if (range) {
+    // Drag finished: flush the final value and let the panel rebuild again.
+    sendGrid({ [range.dataset.gridRange]: Number(range.value) });
+    gridSliding = false;
+  }
+});
+
+// Ranges stream live: update the readout in place, mark the panel as sliding (so
+// echoes don't rebuild it under the pointer), and coalesce the send. The stage's
+// Grid layer updates from those echoes, so the DM sees the alignment move live.
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-grid-range]');
+  if (!range) return;
+  gridSliding = true;
+  const name = range.dataset.gridRange;
+  const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} px`;
+  scheduleGrid({ [name]: Number(range.value) });
+});
 
 // --- interaction -----------------------------------------------------------
 

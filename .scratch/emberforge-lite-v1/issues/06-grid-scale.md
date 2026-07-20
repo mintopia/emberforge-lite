@@ -4,9 +4,9 @@
 
 **Blocked by:** 05.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Choose square or hex; set cell size, offset, and hex orientation; persists per Scene.
-- [ ] Set feet-per-cell (default 5).
-- [ ] Grid renders on the DM View and the Viewer; a per-Scene toggle hides it on the Viewer only while keeping it on the DM View.
-- [ ] Seam A tests cover square and hex px↔feet conversions.
+- [x] Choose square or hex; set cell size, offset, and hex orientation; persists per Scene.
+- [x] Set feet-per-cell (default 5).
+- [x] Grid renders on the DM View and the Viewer; a per-Scene toggle hides it on the Viewer only while keeping it on the DM View.
+- [x] Seam A tests cover square and hex px↔feet conversions.

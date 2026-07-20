@@ -344,6 +344,82 @@ test('duplicating a scene carries its Camera to the copy', () => {
   assert.deepEqual(state.campaigns[0].scenes[1].camera, { x: 300, y: 200, w: 800, h: 450 });
 });
 
+// --- Grid (per-Scene cells + scale) -----------------------------------------
+
+test('a fresh scene starts with a default Grid (a visible 5 ft square)', () => {
+  const grid = storeWithOneScene().getState().campaigns[0].scenes[0].grid;
+  assert.equal(grid.type, 'square');
+  assert.equal(grid.feetPerCell, 5);
+  assert.equal(grid.showOnViewer, true);
+});
+
+test('setting the Grid merges a patch and persists it on the scene', () => {
+  const store = storeWithOneScene();
+  const state = store.apply({
+    type: 'scene/set-grid',
+    id: 'id2',
+    grid: { type: 'hex', orientation: 'flat', cell: 96, feetPerCell: 10 },
+  });
+  const grid = state.campaigns[0].scenes[0].grid;
+  assert.equal(grid.type, 'hex');
+  assert.equal(grid.orientation, 'flat');
+  assert.equal(grid.cell, 96);
+  assert.equal(grid.feetPerCell, 10);
+  assert.equal(grid.showOnViewer, true, 'fields not in the patch are preserved');
+});
+
+test('a Grid patch is normalized, rejecting nonsensical values', () => {
+  const store = storeWithOneScene();
+  // A valid field (cell 200) alongside junk: the change lands while the junk is
+  // scrubbed back to sane defaults.
+  const state = store.apply({
+    type: 'scene/set-grid',
+    id: 'id2',
+    grid: { cell: 200, type: 'triangle', feetPerCell: 0 },
+  });
+  const grid = state.campaigns[0].scenes[0].grid;
+  assert.equal(grid.cell, 200); // the valid change applied
+  assert.equal(grid.type, 'square'); // unknown type ignored
+  assert.equal(grid.feetPerCell, 5); // bad scale falls back to default
+});
+
+test('toggling the Grid off the Viewer keeps everything else', () => {
+  const store = storeWithOneScene();
+  drive(store, [{ type: 'scene/set-grid', id: 'id2', grid: { cell: 120 } }]);
+  const state = store.apply({ type: 'scene/set-grid', id: 'id2', grid: { showOnViewer: false } });
+  const grid = state.campaigns[0].scenes[0].grid;
+  assert.equal(grid.showOnViewer, false);
+  assert.equal(grid.cell, 120);
+});
+
+test('re-sending an unchanged Grid is a no-op (no needless broadcast)', () => {
+  const store = storeWithOneScene();
+  drive(store, [{ type: 'scene/set-grid', id: 'id2', grid: { type: 'hex' } }]);
+  assert.equal(store.apply({ type: 'scene/set-grid', id: 'id2', grid: { type: 'hex' } }), null);
+});
+
+test('setting the Grid on a missing scene, or with no patch, is ignored', () => {
+  const store = storeWithOneScene();
+  assert.equal(store.apply({ type: 'scene/set-grid', id: 'ghost', grid: { type: 'hex' } }), null);
+  assert.equal(store.apply({ type: 'scene/set-grid', id: 'id2' }), null);
+  assert.equal(store.apply({ type: 'scene/set-grid', id: 'id2', grid: null }), null);
+});
+
+test('the Grid is independent of the Camera and needs no background', () => {
+  const store = storeWithOneScene(); // id2 has no background
+  const state = store.apply({ type: 'scene/set-grid', id: 'id2', grid: { cell: 64 } });
+  assert.equal(state.campaigns[0].scenes[0].grid.cell, 64);
+  assert.equal(state.campaigns[0].scenes[0].camera, null, 'the Grid did not touch the Camera');
+});
+
+test('duplicating a scene carries its Grid to the copy', () => {
+  const store = storeWithOneScene();
+  drive(store, [{ type: 'scene/set-grid', id: 'id2', grid: { type: 'hex', cell: 80 } }]);
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  assert.equal(state.campaigns[0].scenes[1].grid.type, 'hex');
+  assert.equal(state.campaigns[0].scenes[1].grid.cell, 80);
+});
+
 // --- Presenting -------------------------------------------------------------
 
 test('presenting an existing scene sets it as the Presented Scene', () => {

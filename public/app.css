@@ -260,7 +260,7 @@ body {
 
 .app {
   display: grid;
-  grid-template-columns: 300px 1fr;
+  grid-template-columns: 300px 1fr 300px;
   height: calc(100vh - 52px);
 }
 
@@ -699,6 +699,235 @@ body {
   margin: 0;
   color: var(--ink-muted);
   font-size: var(--text-sm);
+}
+
+/* --- Grid layer (DM View + Viewer share the same lines) --------------------- */
+
+/* The Grid is one SVG whose viewBox is Scene Space, so it lines up with the map
+   and crops to the Camera on the Viewer. It never eats pointer events — the
+   Camera frame above it stays draggable. Non-scaling strokes keep the lines a
+   crisp hairline whatever the zoom. */
+.grid-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.grid-lines {
+  fill: none;
+  stroke: oklch(1 0 0 / 0.3);
+  stroke-width: 1;
+}
+
+/* Hidden from the Viewer, the Grid still guides the DM — a dashed, fainter line
+   marks it as DM-only. (Azure is reserved for what IS live to players, so it is
+   not used here; the "Show grid on Viewer" switch carries that signal instead.) */
+.grid-layer[data-dm-only] .grid-lines {
+  stroke-opacity: 0.55;
+  stroke-dasharray: 4 5;
+}
+
+/* --- Inspector -------------------------------------------------------------- */
+
+.inspector {
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.inspector .panel-head {
+  border-bottom: 1px solid var(--border);
+}
+
+.inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-4);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-faint);
+  font-weight: 700;
+}
+
+.field .mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: var(--text-xs);
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+}
+
+.field-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+}
+
+.field--row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+/* Segmented control — the canonical enum picker; the selected segment glows in
+   the field's tone (ember for grid type/orientation). */
+.segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.seg {
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 6px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.seg:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+
+.seg.is-on {
+  color: var(--ember-ink);
+  background: var(--ember);
+  font-weight: 600;
+}
+
+.segmented[data-tone="live"] .seg.is-on {
+  color: var(--ember-ink);
+  background: var(--live);
+}
+
+.seg:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+/* Range with a mono readout (cell size, offsets). */
+.inspector input[type="range"] {
+  width: 100%;
+  accent-color: var(--ember);
+  cursor: pointer;
+}
+
+.num {
+  font: inherit;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  width: 4.5em;
+  padding: 6px var(--sp-2);
+  text-align: right;
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.num:focus-visible {
+  outline: none;
+  border-color: var(--ember);
+  box-shadow: 0 0 0 2px var(--ember-glow);
+}
+
+/* Switch — on/off; azure track when on = "live to the Viewer". */
+.switch-field {
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-4);
+}
+
+.switch {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+
+.switch-track {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  transition: background var(--dur) var(--ease-out);
+}
+
+.switch-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-full);
+  background: var(--ink-muted);
+  transition:
+    transform var(--dur) var(--ease-out),
+    background var(--dur) var(--ease-out);
+}
+
+.switch input:checked + .switch-track {
+  background: var(--live-tint);
+  border-color: var(--live);
+}
+
+.switch input:checked + .switch-track .switch-thumb {
+  transform: translateX(18px);
+  background: var(--live);
+}
+
+.switch input:focus-visible + .switch-track {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+.grid-hint {
+  margin: 0;
 }
 
 /* --- Viewer ----------------------------------------------------------------- */

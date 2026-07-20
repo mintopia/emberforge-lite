@@ -38,11 +38,15 @@
         <div class="scroll" id="library"><!-- rendered from state --></div>
       </aside>
 
-      <!-- Stage: for this ticket it just reflects which Scene is on air. Later
-           tickets fill it with the map, camera, grid and fog. -->
+      <!-- Stage: the Presented Scene's map, with the Camera frame and Grid
+           overlaid. Later tickets add fog and shared ephemerals. -->
       <main class="stage">
         <div class="stage-inner" id="stage"><!-- rendered from state --></div>
       </main>
+
+      <!-- Inspector: contextual controls for the Presented Scene. For this ticket
+           it configures the Grid; later tickets swap it per active tool. -->
+      <aside class="inspector" id="inspector" data-tool="grid"><!-- rendered from state --></aside>
     </div>
 
     <script type="module" src="app.js"></script>
