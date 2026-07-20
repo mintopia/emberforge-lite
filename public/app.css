@@ -31,6 +31,12 @@
 
   --danger: oklch(0.68 0.175 25);
 
+  /* Fog — two renderings of one mask (DESIGN.md). The DM preps through a cool
+     translucent tint; the Viewer sees solid black. The canvas fog layer computes
+     these per-pixel in JS (fog-canvas.js); kept here as the design-system record. */
+  --fog-dm: oklch(0.3 0.035 275 / 0.68);
+  --fog-viewer: oklch(0 0 0);
+
   /* Spacing (4px base), radius, type */
   --sp-1: 4px;
   --sp-2: 8px;
@@ -727,6 +733,33 @@ body {
 .grid-layer[data-dm-only] .grid-lines {
   stroke-opacity: 0.55;
   stroke-dasharray: 4 5;
+}
+
+/* --- Fog layer (DM sees a translucent tint; Viewer sees solid black) -------- */
+
+/* The Fog mask, drawn on a canvas at its reduced resolution and stretched over the
+   whole map. The browser's default (smooth) upscale gives the short soft edge the
+   brush already carries (ADR-0003). It sits above the grid, below the Camera frame,
+   and never eats pointer events — painting is handled on the scene canvas. On the
+   DM View it renders as a cool translucent tint (--fog-dm) the DM preps through;
+   the Viewer renders the same mask solid black. */
+.fog-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Painting Fog: the whole map is the brush surface, so the Camera frame steps
+   aside (like the Overlays edit mode) and the cursor reads as a brush. */
+.scene-canvas.is-fog-edit {
+  cursor: crosshair;
+  touch-action: none; /* pointer drags paint, they don't scroll the page */
+}
+
+.scene-canvas.is-fog-edit .camera {
+  pointer-events: none;
 }
 
 /* --- Inspector -------------------------------------------------------------- */

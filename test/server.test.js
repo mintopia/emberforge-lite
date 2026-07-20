@@ -580,3 +580,138 @@ test('editing an overlay on a non-presented scene broadcasts but changes no View
     await ctx.cleanup();
   }
 });
+
+// --- Fog of war (ticket 08) -------------------------------------------------
+
+function putFog(base, sceneId, { body = PNG_1x1, type = 'image/png' } = {}) {
+  return fetch(`${base}/api/scenes/${sceneId}/fog`, {
+    method: 'PUT',
+    headers: { 'Content-Type': type },
+    body,
+  });
+}
+
+test('a fresh scene fogged then given a background gets a fully-fogged descriptor', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    const msg = await viewer.next();
+    // ¼-scale mask, no painted file yet — the Scene starts fully covered.
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].fog, { file: null, w: 400, h: 250, rev: 0 });
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('putting a fog mask stores the PNG, records the file, and bumps the revision', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 }); // Scene Space → a fog descriptor
+    await viewer.next();
+
+    const res = await putFog(ctx.base, 's1');
+    assert.equal(res.status, 200);
+
+    const msg = await viewer.next(); // the fog/touch broadcast
+    const fog = msg.state.campaigns[0].scenes[0].fog;
+    assert.ok(fog.file, 'the painted mask now has a filename');
+    assert.equal(fog.rev, 1, 'the first save bumps the revision so clients re-fetch');
+
+    // The mask bytes are on disk in the Scene's own folder and serve back over HTTP.
+    const onDisk = await readFile(ctx.assets.resolve('c', 's1', fog.file));
+    assert.deepEqual(onDisk, PNG_1x1, 'the exact mask bytes were stored');
+    const served = await fetch(`${ctx.base}/assets/c/s1/${fog.file}`);
+    assert.equal(served.status, 200);
+    assert.deepEqual(Buffer.from(await served.arrayBuffer()), PNG_1x1);
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('putting a fog mask on a scene with no Scene Space is rejected', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const res = await putFog(ctx.base, 's1'); // s1 has no background
+    assert.equal(res.status, 409);
+    assert.equal(ctx.server.store.getState().campaigns[0].scenes[0].fog, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('a live fog stroke on the Presented Scene reaches the Viewer immediately', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  const viewer = new Client(ctx.url);
+  try {
+    await dm.next();
+    await viewer.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+    await viewer.next();
+    dm.send({ type: 'present', sceneId: 's1' });
+    await dm.next();
+    await viewer.next();
+
+    // The DM paints; the reveal must land on the Viewer live, as the stamp (no
+    // whole-mask transfer). The relay carries the message verbatim.
+    const stamps = [{ x: 800, y: 500, radius: 120, mode: 'reveal', hardness: 0.5 }];
+    dm.send({ type: 'fog/stroke', id: 's1', stamps });
+
+    const relayed = await viewer.next();
+    assert.equal(relayed.type, 'fog/stroke');
+    assert.equal(relayed.id, 's1');
+    assert.deepEqual(relayed.stamps, stamps);
+  } finally {
+    dm.close();
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('a fog stroke is not echoed back to the DM that painted it', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+
+    // The painter applied the stroke locally already; an echo would double it.
+    dm.send({ type: 'fog/stroke', id: 's1', stamps: [{ x: 10, y: 10, radius: 40, mode: 'reveal' }] });
+    // Follow with a message that does broadcast to the sender; the next thing the
+    // DM hears must be that state, proving no stroke echo slipped in between.
+    dm.send({ type: 'present', sceneId: 's1' });
+    const next = await dm.next();
+    assert.equal(next.type, 'state', 'the DM gets its present echo, not its own stroke back');
+    assert.equal(next.state.presentedSceneId, 's1');
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
+test('replacing a background retires the old fog mask file', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await putFog(ctx.base, 's1');
+    const first = ctx.server.store.getState().campaigns[0].scenes[0].fog.file;
+    assert.ok(first, 'a mask was painted');
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${first}`)).status, 200);
+
+    // A new background is new Scene Space → the old mask is stale and removed.
+    await uploadBackground(ctx.base, 's1', { w: 800, h: 600, type: 'image/jpeg' });
+    const fog = ctx.server.store.getState().campaigns[0].scenes[0].fog;
+    assert.equal(fog.file, null, 'the scene is re-fogged with no painted mask');
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${first}`)).status, 404, 'old mask gone');
+  } finally {
+    await ctx.cleanup();
+  }
+});

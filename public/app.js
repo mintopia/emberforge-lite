@@ -7,6 +7,8 @@ import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 import { normalizeGrid, gridPath } from './grid.js';
 import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
+import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
+import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -19,9 +21,15 @@ let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
-let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays'
+let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays' | 'fog'
 let selectedOverlayId = null; // the overlay being placed on the stage, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
+// The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
+// the DM's working truth while editing this Scene; it loads from the saved PNG on
+// scene switch and is repainted in place as the DM paints (see the fog section).
+const fogBrush = { mode: 'reveal', size: 90, hardness: DEFAULT_HARDNESS }; // size in Scene px radius
+let dmFog = { sceneId: null, mask: null }; // the loaded mask for the presented Scene
+let fogDrag = null; // in-flight brush stroke, or null when idle
 
 const sync = connectSync({
   onState(next) {
@@ -32,6 +40,9 @@ const sync = connectSync({
     statusEl.dataset.status = link;
     statusTextEl.textContent =
       link === 'connected' ? 'Connected' : link === 'disconnected' ? 'Reconnecting…' : 'Connecting…';
+  },
+  onMessage(msg) {
+    if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
   },
 });
 
@@ -168,10 +179,11 @@ function renderPresentStatus() {
 }
 
 function renderStage() {
-  // While the DM is dragging the Camera or an Overlay, the element under the
-  // pointer must not be torn down and rebuilt by the echoes of our own live
-  // messages — we update it in place instead (see the interaction sections below).
-  if (camDrag || ovDrag) return;
+  // While the DM is dragging the Camera or an Overlay, or painting Fog, the
+  // element under the pointer must not be torn down and rebuilt by the echoes of
+  // our own live messages — we update it in place instead (see the interaction
+  // sections below).
+  if (camDrag || ovDrag || fogDrag) return;
 
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
@@ -194,12 +206,18 @@ function renderStage() {
     const { file, w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
     const editingOverlays = activeTool === 'overlays';
+    const paintingFog = activeTool === 'fog';
+    // Fog is a persistent layer above the grid and below the Camera frame (DESIGN
+    // layer order); it renders in every tool. Only the Fog tool paints it, and then
+    // the Camera frame steps aside so the whole map is a paintable surface.
+    const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}" style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
+          ${fogCanvas}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
         </div>
@@ -210,6 +228,7 @@ function renderStage() {
           <button class="btn btn--ghost" data-action="replace-bg">Replace background</button>
         </div>
       </div>`;
+    if (scene.fog) ensureDmFog(scene, campaign);
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
@@ -283,19 +302,25 @@ function renderScene(scene, campaign) {
 function renderInspector() {
   if (gridSliding) return;
   inspectorEl.dataset.tool = activeTool;
+  const TOOL = {
+    grid: { title: 'Grid', empty: 'configure its Grid' },
+    overlays: { title: 'Overlays', empty: 'layer Overlays on it' },
+    fog: { title: 'Fog', empty: 'paint its Fog' },
+  };
+  const tool = TOOL[activeTool] ?? TOOL.grid;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
     inspectorEl.innerHTML = `${toolTabs()}
-      <div class="panel-head"><h2>${activeTool === 'overlays' ? 'Overlays' : 'Grid'}</h2></div>
-      <p class="empty">Present a Scene to ${
-        activeTool === 'overlays' ? 'layer Overlays on it' : 'configure its Grid'
-      }.</p>`;
+      <div class="panel-head"><h2>${tool.title}</h2></div>
+      <p class="empty">Present a Scene to ${tool.empty}.</p>`;
     return;
   }
   const panel =
     activeTool === 'overlays'
       ? overlaysPanel(presented.scene, presented.campaign)
-      : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+      : activeTool === 'fog'
+        ? fogControls(presented.scene)
+        : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
   inspectorEl.innerHTML = `${toolTabs()}${panel}`;
 }
 
@@ -306,7 +331,7 @@ function toolTabs() {
   const tab = (id, label) =>
     `<button type="button" class="tool-tab${activeTool === id ? ' is-on' : ''}"
        data-tool-tab="${id}" aria-pressed="${activeTool === id}">${label}</button>`;
-  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}</div>`;
+  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}</div>`;
 }
 
 // The Overlays panel: add an image, then manage the layered list — each row toggles
@@ -359,13 +384,15 @@ function overlayRow(o, i, count, campaign, scene) {
 }
 
 // A segmented control (the canonical enum picker): one button per option, the
-// selected one glowing in `tone`. `set` is the grid field each option writes.
-function segmented(label, set, tone, options, value) {
+// selected one glowing in `tone`. `set` is the field each option writes; `attr`
+// is the data-attribute the delegated handler reads ('grid-set' for the Grid,
+// 'fog-set' for the Fog brush), so one control serves several tools.
+function segmented(label, set, tone, options, value, attr = 'grid-set') {
   const segs = options
     .map(
       ([val, text]) =>
         `<button type="button" class="seg${val === value ? ' is-on' : ''}"
-           data-grid-set="${set}" data-value="${val}" aria-pressed="${val === value}">${text}</button>`,
+           data-${attr}="${set}" data-value="${val}" aria-pressed="${val === value}">${text}</button>`,
     )
     .join('');
   return `
@@ -375,14 +402,36 @@ function segmented(label, set, tone, options, value) {
     </div>`;
 }
 
-// A labelled range with a live mono readout, in Scene-Space pixels.
-function pxRange(id, label, name, value, min, max) {
+// A labelled range with a live mono readout. `attr`/`unit` let it drive either a
+// Grid field (server-persisted) or a view-local Fog brush setting.
+function pxRange(id, label, name, value, min, max, { attr = 'grid-range', unit = 'px' } = {}) {
   return `
     <div class="field">
       <label class="field-label" for="${id}">${label}
-        <span class="mono" data-readout="${name}">${Math.round(value)} px</span></label>
+        <span class="mono" data-readout="${name}">${Math.round(value)} ${unit}</span></label>
       <input id="${id}" type="range" min="${min}" max="${max}" step="1"
-             value="${Math.round(value)}" data-grid-range="${name}" />
+             value="${Math.round(value)}" data-${attr}="${name}" />
+    </div>`;
+}
+
+// The Fog inspector: choose the reveal/hide brush and its size and edge softness.
+// These are view-local brush settings (they send nothing); painting on the stage
+// is what edits the mask. The reveal/hide choice glows ember like the grid type —
+// azure stays reserved for the shared/live signal, and Fog is not that.
+function fogControls(scene) {
+  const softness = Math.round((1 - fogBrush.hardness) * 100);
+  return `
+    <div class="panel-head"><h2>Fog</h2></div>
+    <div class="inspector-body">
+      <p class="insp-sub">Paint the map hidden or revealed. Players see hidden areas as solid black; you see a translucent tint you can prep through.</p>
+      ${segmented('Brush', 'mode', 'ember', [['reveal', 'Reveal'], ['hide', 'Hide']], fogBrush.mode, 'fog-set')}
+      ${pxRange('fog-size', 'Brush size', 'size', fogBrush.size, 20, 400, { attr: 'fog-range', unit: 'px' })}
+      ${pxRange('fog-soft', 'Edge softness', 'softness', softness, 0, 100, { attr: 'fog-range', unit: '%' })}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Drag on the map to paint. Reveals on the presented Scene reach the Viewer live.'
+          : 'Add a background first — the Fog covers the whole map until you paint it away.'
+      }</p>
     </div>`;
 }
 
@@ -555,6 +604,29 @@ inspectorEl.addEventListener('change', (e) => {
   const vis = e.target.closest('[data-overlay-visible]');
   if (!vis) return;
   sendOverlay({ type: 'overlay/set-visible', overlayId: vis.dataset.overlayVisible, visible: vis.checked });
+});
+
+// --- fog inspector ----------------------------------------------------------
+
+// The Fog brush is view-local: these controls change how the next stroke paints,
+// they send nothing. The reveal/hide choice rebuilds the panel to move the glow;
+// the size/softness ranges just update the readout live under the pointer.
+inspectorEl.addEventListener('click', (e) => {
+  const seg = e.target.closest('[data-fog-set]');
+  if (!seg || !inspectorEl.contains(seg)) return;
+  fogBrush.mode = seg.dataset.value === 'hide' ? 'hide' : 'reveal';
+  renderInspector();
+});
+
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-fog-range]');
+  if (!range) return;
+  const name = range.dataset.fogRange;
+  const value = Number(range.value);
+  if (name === 'size') fogBrush.size = value;
+  else if (name === 'softness') fogBrush.hardness = 1 - value / 100;
+  const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
+  if (readout) readout.textContent = `${Math.round(value)} ${name === 'softness' ? '%' : 'px'}`;
 });
 
 // --- interaction -----------------------------------------------------------
@@ -925,6 +997,178 @@ function sendOverlayRect(drag) {
 // CSS.escape keeps the query robust regardless).
 function cssId(id) {
   return window.CSS?.escape ? CSS.escape(id) : id;
+}
+
+// --- fog painting -----------------------------------------------------------
+
+// The DM's live copy of the presented Scene's Fog mask is the working truth while
+// editing it: loaded from the saved PNG when switching to a Scene (or reset to
+// fully fogged when a new background resizes Scene Space), then repainted in place
+// as the DM paints. It is drawn onto the stage's <canvas> fog layer, which CSS
+// stretches over the whole map so the low-res mask upscales with a soft edge
+// (ADR-0003). Reveals stream to the Viewer as strokes; the finished stroke is
+// persisted as the authoritative PNG (ADR-0006).
+
+let fogLoadToken = 0; // guards a stale async mask load from overwriting a newer one
+let pendingStamps = []; // scene-space stamps awaiting the next relay send
+let fogSendScheduled = false;
+let fogRepaintScheduled = false;
+
+// Ensure dmFog holds the mask for `scene` and draw it onto the stage canvas. The
+// mask reloads only when the Scene changes or its Scene Space (mask dims) does —
+// not on the DM's own saves, since the live mask already carries those strokes.
+function ensureDmFog(scene, campaign) {
+  const fresh =
+    dmFog.sceneId !== scene.id ||
+    !dmFog.mask ||
+    dmFog.mask.w !== scene.fog.w ||
+    dmFog.mask.h !== scene.fog.h;
+  if (!fresh) {
+    paintDmFogCanvas();
+    return;
+  }
+  const token = ++fogLoadToken;
+  dmFog = { sceneId: scene.id, mask: null };
+  const url = scene.fog.file
+    ? `${bgUrl(campaign.id, scene.id, scene.fog.file)}?rev=${scene.fog.rev}`
+    : null;
+  loadFogMask(url, scene.fog.w, scene.fog.h).then((mask) => {
+    if (token !== fogLoadToken) return; // superseded by a newer scene/background
+    dmFog = { sceneId: scene.id, mask };
+    paintDmFogCanvas();
+  });
+}
+
+// Draw the current mask onto the stage's fog canvas as a translucent cool tint the
+// DM can prep through (spec, story 37).
+function paintDmFogCanvas() {
+  const canvas = stageEl.querySelector('[data-fog]');
+  if (canvas && dmFog.mask) drawFogMask(canvas, dmFog.mask, FOG_DM_STYLE);
+}
+
+// Screen point → Scene-Space point, using the on-screen canvas rect (the canvas
+// shows the whole Scene, so the scale is Scene size / canvas size per axis).
+function scenePoint(rect, scene, clientX, clientY) {
+  return {
+    x: ((clientX - rect.left) / rect.width) * scene.w,
+    y: ((clientY - rect.top) / rect.height) * scene.h,
+  };
+}
+
+// Points spaced ~radius/3 apart from `a` to `b` (inclusive of b), so a fast drag
+// paints a continuous stroke rather than dotted stamps.
+function interpolate(a, b, radius) {
+  const dist = Math.hypot(b.x - a.x, b.y - a.y);
+  const n = Math.max(1, Math.ceil(dist / Math.max(1, radius / 3)));
+  const pts = [];
+  for (let i = 1; i <= n; i++) {
+    pts.push({ x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n });
+  }
+  return pts;
+}
+
+// Stamp the brush at a screen point (interpolating from the last), applying to the
+// live mask and queuing the same Scene-Space stamps for the Viewer relay.
+function paintFogAt(clientX, clientY) {
+  const d = fogDrag;
+  const p = scenePoint(d.rect, d.scene, clientX, clientY);
+  const path = d.last ? interpolate(d.last, p, fogBrush.size) : [p];
+  for (const q of path) {
+    const stamp = { x: q.x, y: q.y, radius: fogBrush.size, mode: fogBrush.mode, hardness: fogBrush.hardness };
+    stampFog(dmFog.mask, sceneStampToMask(stamp, d.scene, dmFog.mask));
+    pendingStamps.push(stamp);
+  }
+  d.last = p;
+  scheduleFogRepaint();
+  scheduleFogSend();
+}
+
+function scheduleFogRepaint() {
+  if (fogRepaintScheduled) return;
+  fogRepaintScheduled = true;
+  requestAnimationFrame(() => {
+    fogRepaintScheduled = false;
+    paintDmFogCanvas();
+  });
+}
+
+function scheduleFogSend() {
+  if (fogSendScheduled) return;
+  fogSendScheduled = true;
+  requestAnimationFrame(() => {
+    fogSendScheduled = false;
+    flushFogStamps();
+  });
+}
+
+// Send the stamps painted since the last frame as one stroke; the server relays
+// them to the Viewer (and any other DM window), which replays them live.
+function flushFogStamps() {
+  if (!fogDrag || pendingStamps.length === 0) return;
+  const stamps = pendingStamps;
+  pendingStamps = [];
+  sync.send({ type: 'fog/stroke', id: fogDrag.sceneId, stamps });
+}
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (activeTool !== 'fog') return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const scene = presented?.scene;
+  if (!scene?.background || !scene.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return;
+
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface paints
+  }
+  fogDrag = { sceneId: scene.id, scene: scene.background, campaign: presented.campaign, rect, last: null };
+  e.preventDefault();
+  canvas.setPointerCapture?.(e.pointerId);
+  paintFogAt(e.clientX, e.clientY);
+  window.addEventListener('pointermove', onFogMove);
+  window.addEventListener('pointerup', onFogUp, { once: true });
+});
+
+function onFogMove(e) {
+  if (fogDrag) paintFogAt(e.clientX, e.clientY);
+}
+
+function onFogUp() {
+  window.removeEventListener('pointermove', onFogMove);
+  if (fogDrag) {
+    flushFogStamps(); // send the tail before we tear down
+    const drag = fogDrag;
+    fogDrag = null;
+    persistFog(drag.sceneId, drag.campaign); // save the finished stroke's authoritative mask
+  }
+  render(); // rebuild the stage cleanly now the stroke is done
+}
+
+// PUT the whole mask as the authoritative PNG. The server bumps fog.rev and
+// broadcasts; other clients re-fetch it, while we keep our live mask (it already
+// holds these strokes, so ensureDmFog won't reload it).
+async function persistFog(sceneId, campaign) {
+  if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
+  const blob = await fogMaskToPngBlob(dmFog.mask);
+  if (!blob) return;
+  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/fog`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'image/png' },
+    body: blob,
+  });
+}
+
+// A Fog stroke relayed from another DM window (the server never echoes our own):
+// replay it into our live mask so both windows stay in step.
+function onRelayedFogStroke(msg) {
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  if (!presented?.scene.background || msg.id !== presented.scene.id) return;
+  if (!dmFog.mask || dmFog.sceneId !== presented.scene.id) return;
+  for (const stamp of msg.stamps ?? []) {
+    stampFog(dmFog.mask, sceneStampToMask(stamp, presented.scene.background, dmFog.mask));
+  }
+  if (!fogDrag) paintDmFogCanvas();
 }
 
 // --- drag-and-drop reorder -------------------------------------------------

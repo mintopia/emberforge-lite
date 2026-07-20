@@ -142,8 +142,8 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     }
   }
 
-  function broadcast(message) {
-    for (const client of wss.clients) send(client, message);
+  function broadcast(message, except) {
+    for (const client of wss.clients) if (client !== except) send(client, message);
   }
 
   // Push the current library to every connected DM View and Viewer, and autosave
@@ -184,6 +184,11 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     if (mo && req.method === 'POST') {
       return uploadOverlay(req, res, decodeURIComponent(mo[1]), searchParams);
     }
+    // PUT /api/scenes/:sceneId/fog — persist the DM-painted Fog mask PNG.
+    const mf = pathname.match(/^\/api\/scenes\/([^/]+)\/fog$/);
+    if (mf && req.method === 'PUT') {
+      return uploadFog(req, res, decodeURIComponent(mf[1]));
+    }
     sendJson(res, 404, { error: 'not found' });
   }
 
@@ -213,6 +218,10 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
 
     const campaignId = located.campaign.id;
     const previous = located.scene.background?.file ?? null;
+    // A new background is new Scene Space, so the store re-fogs the Scene (fog.file
+    // → null). The old mask PNG is now stale; capture it to retire alongside the
+    // old background once the new state is the source of truth.
+    const previousFog = located.scene.fog?.file ?? null;
     // A fresh filename per upload means replacing a background can never be masked
     // by a cached URL — the client fetches a genuinely new path.
     const filename = `bg-${randomUUID().slice(0, 8)}.${ext}`;
@@ -228,8 +237,10 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     }
 
     commit(nextState);
-    // Only now retire the old image — after the new state is the source of truth.
+    // Only now retire the old image and stale fog mask — after the new state is
+    // the source of truth.
     if (previous && previous !== filename) await assets.remove(campaignId, sceneId, previous);
+    if (previousFog) await assets.remove(campaignId, sceneId, previousFog);
 
     sendJson(res, 200, { ok: true, background });
   }
@@ -286,6 +297,45 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     sendJson(res, 200, { ok: true, overlay });
   }
 
+  // Persist the DM-painted Fog mask. The browser authors the reduced-resolution
+  // mask as a PNG and PUTs it here (ADR-0006); the server stores it as an opaque
+  // per-Scene asset — it owns no PNG codec — and records the filename, bumping the
+  // Scene's fog `rev` so every client re-fetches the new authoritative mask. One
+  // mask per Scene, overwritten in place; `rev` (not the filename) busts caches.
+  // Needs Scene Space (a fog descriptor), which a background provides.
+  async function uploadFog(req, res, sceneId) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return sendJson(res, 404, { error: 'unknown scene' });
+    if (!located.scene.fog) return sendJson(res, 409, { error: 'scene has no Scene Space to fog' });
+
+    const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (mime !== 'image/png') return sendJson(res, 415, { error: 'fog mask must be image/png' });
+
+    let body;
+    try {
+      body = await readBody(req, MAX_UPLOAD_BYTES);
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: err.message });
+    }
+    if (body.length === 0) return sendJson(res, 400, { error: 'empty upload' });
+
+    const campaignId = located.campaign.id;
+    const filename = 'fog.png';
+    await assets.save(campaignId, sceneId, filename, body);
+
+    const nextState = store.apply({ type: 'fog/touch', id: sceneId, file: filename });
+    if (!nextState) {
+      // The scene (or its fog descriptor) vanished between lookup and apply.
+      await assets.remove(campaignId, sceneId, filename);
+      return sendJson(res, 409, { error: 'could not record fog mask' });
+    }
+
+    commit(nextState);
+    sendJson(res, 200, { ok: true, fog: locateSceneInState(nextState, sceneId).scene.fog });
+  }
+
   async function serveAsset(req, res) {
     if (!assets) return sendJson(res, 404, { error: 'not found' });
     const { pathname } = new URL(req.url, 'http://localhost');
@@ -317,6 +367,19 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
       } catch {
         return; // ignore malformed frames
       }
+      // A live Fog stroke is not a library edit — it mutates the reduced-resolution
+      // mask buffer, which each client keeps its own copy of and replays through the
+      // shared core (ADR-0006). So it never touches the store: relay it to every
+      // other client (the painter already applied it locally; an echo would double
+      // the stroke) so a reveal on the Presented Scene lands on the Viewer live. The
+      // authoritative mask is persisted separately by the PUT below.
+      if (message.type === 'fog/stroke') {
+        if (message.id && Array.isArray(message.stamps)) {
+          broadcast({ type: 'fog/stroke', id: message.id, stamps: message.stamps }, socket);
+        }
+        return;
+      }
+
       // Removing an overlay retires its image file — capture the filename from the
       // pre-change state, since the apply below drops the descriptor that names it.
       const overlayToPurge =

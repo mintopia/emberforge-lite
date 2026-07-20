@@ -4,10 +4,10 @@
 
 **Blocked by:** 05.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A new Scene is fully fogged.
-- [ ] Reveal and hide brushes with adjustable size and soft-falloff edges.
-- [ ] The DM sees hidden areas as a translucent tint; the Viewer sees solid black.
-- [ ] Live reveals on the Presented Scene broadcast to the Viewer; the mask persists and restores across restart.
-- [ ] Seam A tests cover reveal-then-hide round-trips and edge falloff on the mask buffer.
+- [x] A new Scene is fully fogged.
+- [x] Reveal and hide brushes with adjustable size and soft-falloff edges.
+- [x] The DM sees hidden areas as a translucent tint; the Viewer sees solid black.
+- [x] Live reveals on the Presented Scene broadcast to the Viewer; the mask persists and restores across restart.
+- [x] Seam A tests cover reveal-then-hide round-trips and edge falloff on the mask buffer.

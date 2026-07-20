@@ -24,8 +24,16 @@
       import { connectSync } from "./sync.js";
       import { cameraViewBox, defaultCamera } from "./camera.js";
       import { normalizeGrid, gridPath } from "./grid.js";
+      import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
+      import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
 
       const stageEl = document.getElementById("stage");
+
+      let currentState = { campaigns: [], presentedSceneId: null };
+      // The presented Scene's live Fog mask. `key` (scene id + file + rev) tells us
+      // when to re-fetch the authoritative PNG; between fetches we replay the DM's
+      // live strokes into `mask` so a reveal appears the instant it's painted.
+      let fog = { key: null, sceneId: null, mask: null };
 
       function presented(state) {
         if (!state.presentedSceneId) return null;
@@ -41,6 +49,23 @@
           /[&<>"']/g,
           (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]),
         );
+      }
+
+      // The mask to render right now: the live one if it's for this Scene, else a
+      // fresh fully-fogged mask so a just-presented Scene shows solid black at once,
+      // before the authoritative PNG has loaded.
+      function maskFor(scene) {
+        if (fog.mask && fog.sceneId === scene.id) return fog.mask;
+        return createFogMask(scene.fog.w, scene.fog.h);
+      }
+
+      function fogImage(scene) {
+        const { w, h } = scene.background;
+        const href = fogDisplayDataURL(maskFor(scene), FOG_VIEWER_STYLE);
+        // Solid-black fog is the top visible layer, sharing the Camera viewBox so it
+        // crops exactly like the map (spec, stories 38-39). Players see only cleared
+        // areas; everything else is black.
+        return `<image id="viewer-fog" href="${href}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
       }
 
       function render(state) {
@@ -69,14 +94,17 @@
           const gridSvg = grid.showOnViewer
             ? `<path class="grid-lines" d="${gridPath(grid, w, h)}" vector-effect="non-scaling-stroke" />`
             : "";
+          const fogSvg = p.scene.fog ? fogImage(p.scene) : "";
           stageEl.innerHTML = `
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
                 <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
                 ${overlaySvg}
                 ${gridSvg}
+                ${fogSvg}
               </svg>
             </div>`;
+          if (p.scene.fog) syncFogMask(p.scene, p.campaign);
         } else if (p) {
           // Presented but not yet given a background.
           stageEl.innerHTML = `<div class="viewer-note viewer-empty">Preparing ${esc(p.scene.name)}…</div>`;
@@ -85,7 +113,51 @@
         }
       }
 
-      connectSync({ onState: render });
+      // Repaint just the fog <image> in place from the current mask — for live
+      // strokes, without rebuilding the whole stage.
+      function repaintFog() {
+        const img = document.getElementById("viewer-fog");
+        if (img && fog.mask) img.setAttribute("href", fogDisplayDataURL(fog.mask, FOG_VIEWER_STYLE));
+      }
+
+      // Fetch the authoritative mask PNG whenever the Scene or its fog revision
+      // changes (the DM bumps `rev` on every save). This is the convergence point:
+      // a Viewer that joined mid-stroke or dropped a relayed stroke snaps back to
+      // exactly what the DM has, and it restores the mask after a reload (ADR-0006).
+      async function syncFogMask(scene, campaign) {
+        const key = `${scene.id}:${scene.fog.file}:${scene.fog.rev}`;
+        if (key === fog.key) return;
+        fog = { key, sceneId: scene.id, mask: null };
+        const url = scene.fog.file
+          ? `/assets/${campaign.id}/${scene.id}/${encodeURIComponent(scene.fog.file)}?rev=${scene.fog.rev}`
+          : null;
+        const mask = await loadFogMask(url, scene.fog.w, scene.fog.h);
+        if (fog.key !== key) return; // superseded while loading
+        fog.mask = mask;
+        repaintFog();
+      }
+
+      // A live Fog stroke from the DM: replay it into the mask for the presented
+      // Scene and repaint, so the reveal lands immediately (spec, story 39).
+      function onFogStroke(msg) {
+        const p = presented(currentState);
+        if (!p || !p.scene.background || msg.id !== p.scene.id) return;
+        if (!fog.mask || fog.sceneId !== p.scene.id) return;
+        for (const stamp of msg.stamps ?? []) {
+          stampFog(fog.mask, sceneStampToMask(stamp, p.scene.background, fog.mask));
+        }
+        repaintFog();
+      }
+
+      connectSync({
+        onState(state) {
+          currentState = state;
+          render(state);
+        },
+        onMessage(msg) {
+          if (msg.type === "fog/stroke") onFogStroke(msg);
+        },
+      });
     </script>
   </body>
 </html>

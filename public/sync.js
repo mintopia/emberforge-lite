@@ -4,7 +4,7 @@
 // window restores itself. The server is the source of truth; this never keeps
 // its own copy of the state.
 
-export function connectSync({ onState, onStatus } = {}) {
+export function connectSync({ onState, onStatus, onMessage } = {}) {
   let ws;
   let stopped = false;
 
@@ -28,7 +28,11 @@ export function connectSync({ onState, onStatus } = {}) {
       } catch {
         return;
       }
+      // A full state snapshot re-renders the library; other message types (live
+      // Fog strokes) are the server relaying an ephemeral change that never enters
+      // the persisted state — hand them straight to the caller.
       if (msg.type === 'state') onState?.(msg.state);
+      else onMessage?.(msg);
     });
 
     ws.addEventListener('close', () => {

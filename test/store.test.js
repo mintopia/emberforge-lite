@@ -420,6 +420,52 @@ test('duplicating a scene carries its Grid to the copy', () => {
   assert.equal(state.campaigns[0].scenes[1].grid.cell, 80);
 });
 
+// --- Fog (per-Scene reduced-resolution mask descriptor) ---------------------
+
+test('a fresh scene has no Fog until it has Scene Space to size the mask', () => {
+  assert.equal(storeWithOneScene().getState().campaigns[0].scenes[0].fog, null);
+});
+
+test('setting a background initializes a fully-fogged mask descriptor', () => {
+  const fog = storeWithBackground().getState().campaigns[0].scenes[0].fog;
+  // 1600×1000 at the ¼ fog scale → a 400×250 mask, no painted file yet.
+  assert.deepEqual(fog, { file: null, w: 400, h: 250, rev: 0 });
+});
+
+test('replacing the background re-fogs the scene (new Scene Space, fresh mask)', () => {
+  const store = storeWithBackground();
+  drive(store, [{ type: 'fog/touch', id: 'id2', file: 'fog.png' }]); // paint something
+  assert.equal(store.getState().campaigns[0].scenes[0].fog.file, 'fog.png');
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'small.png', w: 800, h: 600, mime: 'image/png' },
+  });
+  assert.deepEqual(state.campaigns[0].scenes[0].fog, { file: null, w: 200, h: 150, rev: 0 });
+});
+
+test('fog/touch records the painted file and bumps the revision', () => {
+  const store = storeWithBackground();
+  const first = store.apply({ type: 'fog/touch', id: 'id2', file: 'fog.png' });
+  assert.equal(first.campaigns[0].scenes[0].fog.file, 'fog.png');
+  assert.equal(first.campaigns[0].scenes[0].fog.rev, 1, 'first paint bumps rev to 1');
+  const second = store.apply({ type: 'fog/touch', id: 'id2', file: 'fog.png' });
+  assert.equal(second.campaigns[0].scenes[0].fog.rev, 2, 'each save bumps rev for re-fetch');
+});
+
+test('fog/touch on a scene with no Scene Space (or missing) is ignored', () => {
+  const store = storeWithOneScene(); // id2 has no background/fog yet
+  assert.equal(store.apply({ type: 'fog/touch', id: 'id2', file: 'fog.png' }), null);
+  assert.equal(store.apply({ type: 'fog/touch', id: 'ghost', file: 'fog.png' }), null);
+});
+
+test('duplicating a scene carries its Fog descriptor to the copy', () => {
+  const store = storeWithBackground();
+  drive(store, [{ type: 'fog/touch', id: 'id2', file: 'fog.png' }]);
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  assert.deepEqual(state.campaigns[0].scenes[1].fog, { file: 'fog.png', w: 400, h: 250, rev: 1 });
+});
+
 // --- Overlays (layered images) ----------------------------------------------
 
 // storeWithBackground's scene id2 is 1600×1000; overlay ids continue from the

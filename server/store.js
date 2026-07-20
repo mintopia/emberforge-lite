@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { defaultCamera, clampCamera } from '../public/camera.js';
 import { defaultGrid, normalizeGrid } from '../public/grid.js';
 import { defaultOverlay, normalizeOverlay } from '../public/overlays.js';
+import { fogMaskSize } from '../public/fog.js';
 
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
@@ -38,8 +39,21 @@ export function emptyLibrary() {
 // Scene's own asset folder; only this metadata is part of the library state.
 // Keeping the factory in one place means later tickets extend the shape here and
 // duplication/round-trips follow for free.
+// `fog` is the reduced-resolution Fog mask descriptor (spec, stories 32-40; ADR-
+// 0003). Like the Camera it needs Scene Space to size the mask, so it is null
+// until a background exists, then becomes { file, w, h, rev }: `w`/`h` the mask
+// dimensions, `file` the PNG the DM has painted (null means "not painted yet —
+// fully fogged"), and `rev` a counter bumped on every save so clients know to
+// re-fetch the authoritative mask (ADR-0006). The pixel bytes live on disk in the
+// Scene's asset folder, authored by the browser; only this descriptor is state.
 function newScene(id, name) {
-  return { id, name, background: null, camera: null, grid: defaultGrid(), overlays: [] };
+  return { id, name, background: null, camera: null, grid: defaultGrid(), overlays: [], fog: null };
+}
+
+// A fresh, fully-fogged Fog descriptor sized to a background's Scene Space.
+function initFog(background) {
+  const { w, h } = fogMaskSize(background);
+  return { file: null, w, h, rev: 0 };
 }
 
 // Validate the background metadata a set-background message carries. The image
@@ -236,8 +250,12 @@ export class Store {
         // a smaller map (spec, story 28).
         const prevCamera = found.scene.camera;
         const camera = prevCamera ? clampCamera(prevCamera, background) : defaultCamera(background);
+        // A new background is new Scene Space, so the Fog mask is re-sized and
+        // reset to fully fogged (its old PNG, if any, is retired by the server).
+        // The DM re-fogs a swapped map, which is the sane default (spec, story 32).
+        const fog = initFog(background);
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], background, camera };
+        scenes[found.si] = { ...scenes[found.si], background, camera, fog };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
@@ -284,6 +302,22 @@ export class Store {
         if (JSON.stringify(grid) === JSON.stringify(current)) return null;
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], grid };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'fog/touch': {
+        // The DM has saved a repainted Fog mask. The pixels were written to the
+        // Scene's asset folder by the server (the browser authored the PNG); this
+        // records the filename and bumps `rev` so every client re-fetches the new
+        // authoritative mask (ADR-0006). Needs Scene Space (a fog descriptor) to
+        // exist. Always an effective change (rev advances), so it always broadcasts.
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.fog) return null;
+        const fog = { ...found.scene.fog };
+        if (isNonEmptyString(message.file)) fog.file = message.file;
+        fog.rev = (fog.rev ?? 0) + 1;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], fog };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 

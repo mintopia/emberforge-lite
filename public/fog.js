@@ -1,0 +1,137 @@
+// The pure Fog core (Seam A). No DOM, no network, no disk — just the Fog mask:
+// a single-channel 8-bit raster over a Scene's Scene Space at reduced resolution
+// (ADR-0003), and the reveal/hide brush stamps that paint it.
+//
+// Like the Camera, Grid and Overlay cores, this one module is shared by the DM
+// View (which paints the mask and renders it as a translucent tint), the Viewer
+// (which replays live strokes and renders the mask solid black) and — indirectly
+// — anything that needs the mask geometry. It lives under public/ so the browser
+// can import it as a static asset (ADR-0005). The server owns no copy: the mask
+// PNG is authored and consumed entirely in the browser (ADR-0006), and the one
+// implementation of "what a brush stamp does to the buffer" lives here, so the
+// reveal the DM paints and the reveal players see can never diverge.
+//
+// A mask is { w, h, data } where `data` is a Uint8Array of length w*h in row-major
+// order. Each byte is the fog's opacity at that cell: FOGGED (255) is fully hidden,
+// REVEALED (0) fully clear. A fresh Scene is fully fogged (spec, story 32).
+
+export const FOGGED = 255; // fully hidden
+export const REVEALED = 0; // fully revealed
+
+// The mask's resolution as a fraction of Scene Space per axis, and a hard cap on
+// its longest side. A quarter-scale mask for a typical battlemap is a few tens of
+// kilobytes — cheap to store, transmit and repaint — while the cap keeps a giant
+// map from producing a huge buffer. Rendering scales the mask back up under
+// bilinear filtering, which (with the soft brush) gives the short fog falloff.
+export const FOG_SCALE = 0.25;
+export const FOG_MAX_DIM = 1024;
+
+// A sensible default brush hardness (fraction of the radius that is full strength
+// before the soft ring begins); the DM adjusts it. 0 is all-falloff, 1 hard-edged.
+export const DEFAULT_HARDNESS = 0.5;
+
+function clamp(value, lo, hi) {
+  return Math.max(lo, Math.min(hi, value));
+}
+
+// The mask dimensions for a Scene of the given Scene Space: FOG_SCALE per axis,
+// but never letting the longest side exceed FOG_MAX_DIM, and never below 1x1. The
+// same fraction is used on both axes, so the mask keeps the Scene's aspect.
+export function fogMaskSize(scene) {
+  const sw = Math.max(1, Math.floor(scene?.w) || 1);
+  const sh = Math.max(1, Math.floor(scene?.h) || 1);
+  const scale = Math.min(FOG_SCALE, FOG_MAX_DIM / Math.max(sw, sh));
+  return { w: Math.max(1, Math.round(sw * scale)), h: Math.max(1, Math.round(sh * scale)) };
+}
+
+// A fully-fogged mask of (w, h) mask-space cells — the state a Scene starts in.
+export function createFogMask(w, h) {
+  const width = Math.max(1, w | 0);
+  const height = Math.max(1, h | 0);
+  const data = new Uint8Array(width * height);
+  data.fill(FOGGED);
+  return { w: width, h: height, data };
+}
+
+function smoothstep(t) {
+  return t * t * (3 - 2 * t);
+}
+
+// The brush's strength at distance `dist` from its centre, in [0, 1]: full (1)
+// within the hard core (radius·hardness), zero at and beyond the radius, and a
+// smooth (smoothstep) falloff between — the "short soft edge" the spec asks for
+// (story 36). A hardness of 1 removes the falloff (a crisp brush); 0 makes the
+// whole radius a gradient.
+export function brushWeight(dist, radius, hardness) {
+  if (radius <= 0 || dist >= radius) return 0;
+  const inner = radius * clamp(hardness ?? DEFAULT_HARDNESS, 0, 1);
+  if (dist <= inner) return 1;
+  const t = (dist - inner) / (radius - inner); // 0 at the core edge → 1 at the radius
+  return 1 - smoothstep(t);
+}
+
+// Paint one brush stamp into the mask (mutating it, and returning it for chaining).
+// `stamp` is in mask space: { x, y, radius, mode, hardness }. `mode` 'hide' pushes
+// cells toward FOGGED; anything else reveals, pushing toward REVEALED. Each cell
+// moves toward the target by the brush weight, so overlapping passes accumulate.
+// At the brush core (weight 1) the move is total, so a reveal-then-hide there
+// round-trips exactly back to fully fogged; in the soft ring (weight < 1) the
+// blend is intentionally lossy — the natural, forgiving behaviour of a soft brush.
+export function stampFog(mask, stamp) {
+  const { data, w, h } = mask;
+  const { x, y, radius, mode, hardness } = stamp;
+  if (!(radius > 0)) return mask;
+
+  const hide = mode === 'hide';
+  const x0 = Math.max(0, Math.floor(x - radius));
+  const x1 = Math.min(w - 1, Math.ceil(x + radius));
+  const y0 = Math.max(0, Math.floor(y - radius));
+  const y1 = Math.min(h - 1, Math.ceil(y + radius));
+
+  for (let py = y0; py <= y1; py++) {
+    for (let px = x0; px <= x1; px++) {
+      const dist = Math.hypot(px - x, py - y);
+      const wgt = brushWeight(dist, radius, hardness);
+      if (wgt <= 0) continue;
+      const i = py * w + px;
+      const cur = data[i];
+      data[i] = hide
+        ? Math.round(cur + (FOGGED - cur) * wgt)
+        : Math.round(cur - cur * wgt); // toward REVEALED (0)
+    }
+  }
+  return mask;
+}
+
+// Convert a brush stamp expressed in Scene-Space pixels to the mask's own space,
+// so a stroke on the wire stays resolution-independent: the DM sends Scene-Space
+// stamps and every client scales them by its mask fraction. The mask keeps the
+// Scene's aspect, so x and y scale near-identically; the radius uses their mean.
+export function sceneStampToMask(stamp, scene, mask) {
+  const sx = mask.w / scene.w;
+  const sy = mask.h / scene.h;
+  return {
+    x: stamp.x * sx,
+    y: stamp.y * sy,
+    radius: stamp.radius * ((sx + sy) / 2),
+    mode: stamp.mode,
+    hardness: stamp.hardness,
+  };
+}
+
+// Render the mask into an RGBA pixel buffer (a Uint8ClampedArray, w*h*4) for a
+// canvas: a fixed colour with per-cell alpha driven by the fog opacity. The DM
+// passes a cool tint at partial `maxAlpha` (prep through it); the Viewer passes
+// black at full alpha (players learn nothing). Same mask, two renderings.
+export function fogToRGBA(mask, { r, g, b, maxAlpha = 255 }) {
+  const { data, w, h } = mask;
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < data.length; i++) {
+    const j = i * 4;
+    out[j] = r;
+    out[j + 1] = g;
+    out[j + 2] = b;
+    out[j + 3] = Math.round((data[i] / FOGGED) * maxAlpha);
+  }
+  return out;
+}
