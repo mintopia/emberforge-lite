@@ -31,6 +31,7 @@ const CONTENT_TYPES = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
 };
 
 // Background images the DM may upload, and the extension each is stored with.

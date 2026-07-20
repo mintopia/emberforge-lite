@@ -5,6 +5,68 @@
    indicator; the stage's real layers (map, camera, grid, fog) arrive later and
    will lean on these same tokens. */
 
+/* --- Fonts -----------------------------------------------------------------
+   Self-hosted (WOFF2, latin subset) so the type identity ships with the app and
+   survives offline — this is a local, account-free tool, so no CDN at runtime.
+   Hanken Grotesk (UI), JetBrains Mono (every number the DM reads), Cinzel
+   (wordmark only). font-display: swap keeps text visible while they load. */
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-500-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("fonts/hanken-grotesk-latin-700-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("fonts/jetbrains-mono-latin-500-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Cinzel";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("fonts/cinzel-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Cinzel";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("fonts/cinzel-latin-700-normal.woff2") format("woff2");
+}
+
 :root {
   /* Neutrals — near-black stone, a whisper of warm tint */
   --bg: oklch(0.16 0.005 45);
@@ -230,6 +292,9 @@ body {
 }
 
 .wordmark {
+  /* Cinzel: inscriptional roman caps — the one "engraved / forged" brand moment,
+     used only here, never in UI labels. */
+  font-family: "Cinzel", "Hanken Grotesk", serif;
   font-weight: 700;
   letter-spacing: 0.04em;
   color: var(--ember-bright);
@@ -237,7 +302,7 @@ body {
 
 .wordmark .lite {
   color: var(--ink-muted);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .vr {
@@ -266,8 +331,23 @@ body {
 
 .app {
   display: grid;
-  grid-template-columns: 300px 1fr 300px;
+  /* Rails flex within a range so the stage keeps room on smaller laptops; the
+     stage is minmax(0, 1fr) so its content can't blow the track out and push a
+     rail off-screen. A ~1200px breakpoint tightens the rails further. */
+  grid-template-columns:
+    minmax(240px, 300px)
+    minmax(0, 1fr)
+    minmax(288px, 340px);
   height: calc(100vh - 52px);
+}
+
+@media (max-width: 1200px) {
+  .app {
+    grid-template-columns:
+      minmax(200px, 240px)
+      minmax(0, 1fr)
+      minmax(260px, 300px);
+  }
 }
 
 .library {
@@ -968,12 +1048,16 @@ body {
 /* Inspector tool switch: which tool the contextual panel configures. */
 .tool-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--sp-1);
   padding: var(--sp-3) var(--sp-4) 0;
 }
 
 .tool-tab {
-  flex: 1;
+  /* Grow to fill the row, size to the label (not to an equal 0-basis track that
+     overflows the panel), and wrap to a second row before any label clips. */
+  flex: 1 1 auto;
+  min-width: max-content;
   padding: var(--sp-2) var(--sp-3);
   font: inherit;
   font-size: var(--text-sm);
