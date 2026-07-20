@@ -1,0 +1,165 @@
+# EmberForge Lite — Design System
+
+The durable visual language for EmberForge Lite. Ticket 01 established it as a
+throwaway clickable prototype (`.scratch/emberforge-lite-v1/prototype/`); this
+file is the part meant to **last**. Every client-facing ticket (Camera, Fog,
+Overlays, Grid, Measurement, Ping, Viewer) should adopt these tokens rather than
+reinvent them. Vocabulary follows `CONTEXT.md`.
+
+## The scene it's designed for
+
+A Dungeon Master at a table in a dimly-lit room at night. Their laptop shows the
+**DM View**; a TV or projector across the room shows the **Viewer**. That
+physical scene forces the core choices:
+
+- **Dark UI.** A control surface used for hours in low ambient light shouldn't
+  blast a room with white. Dark also lets the map imagery be the brightest thing
+  on screen, which is where the DM's attention belongs.
+- **Ember carries the brand.** "EmberForge" is firelight and the forge. A single
+  warm ember-orange is the primary color; the neutrals stay near-black so the
+  ember reads as glow, not decoration. (This is the "put warmth in the brand
+  color, not the surface" rule: neutrals are a whisper of warm tint at most.)
+- **Azure is a signal, not an accent.** The whole product turns on one
+  distinction: is a thing **DM-only** or **shared to the Viewer**? A cool azure
+  means "this is live to the players' screen" (shared measurements, pings, the
+  Viewer-live indicator, the "show grid on Viewer" state). It is never used
+  decoratively.
+
+## Color (OKLCH)
+
+All colors are OKLCH so lightness is perceptually even across the ramp.
+
+### Neutrals — near-black stone, warm tint ≈ chroma 0.006
+
+| Token | OKLCH | Role |
+|---|---|---|
+| `--bg` | `0.16 0.005 45` | App void, stage backdrop |
+| `--surface` | `0.205 0.006 45` | Panels (library, inspector, top bar) |
+| `--surface-2` | `0.245 0.007 45` | Inputs, raised rows |
+| `--surface-3` | `0.295 0.008 45` | Hover |
+| `--border` | `0.33 0.008 45` | Hairlines, dividers |
+| `--border-strong` | `0.44 0.010 45` | Emphasised borders, scrollbars |
+| `--ink` | `0.965 0.004 60` | Primary text |
+| `--ink-muted` | `0.80 0.006 60` | Secondary text (≥4.5:1 on `--surface`) |
+| `--ink-faint` | `0.66 0.007 60` | Labels, meta — large or non-body only |
+
+### Ember — the brand (primary actions, active tool, selection, camera)
+
+| Token | OKLCH | Role |
+|---|---|---|
+| `--ember` | `0.72 0.165 47` | Primary |
+| `--ember-bright` | `0.80 0.150 55` | Hover, glow, on-canvas strokes |
+| `--ember-dim` | `0.56 0.120 42` | Pressed, muted borders |
+| `--ember-ink` | `0.20 0.05 45` | Text/icon on an ember fill |
+| `--ember-tint` | `ember / 0.15` | Selection & active-tool backgrounds |
+| `--ember-glow` | `ember / 0.40` | Shadows, focus glow |
+
+### Azure — "live / shared to the Viewer"
+
+| Token | OKLCH | Role |
+|---|---|---|
+| `--live` | `0.78 0.125 225` | Shared/live indicators, shared measurements |
+| `--live-tint` | `live / 0.16` | Backgrounds for shared/live chips & fills |
+| `--live-glow` | `live / 0.45` | Glow on live elements |
+
+### Semantic & fog
+
+`--success 0.78 0.14 155` · `--warning 0.82 0.135 85` · `--danger 0.68 0.175 25`.
+
+Fog is a first-class layer with two renderings of the **same mask**:
+`--fog-dm` (`0.30 0.035 275 / 0.68`, a translucent cool tint the DM preps
+through) and `--fog-viewer` (solid black — players learn nothing).
+
+**Contrast.** Body text hits ≥4.5:1 on its surface; `--ink-faint` is reserved
+for uppercase labels and meta (large/non-body), never paragraph text.
+
+## Typography
+
+One UI family, one display face used only for the wordmark, one mono for numbers.
+
+- **UI — Hanken Grotesk.** A humanist grotesk with more warmth and character
+  than the default UI sans, still clean and legible at 13–14px in dense panels.
+- **Display — Cinzel** (wordmark only). Inscriptional roman caps that read as
+  *engraved / forged*. A brand moment in the top-bar lockup, never in UI labels.
+- **Mono — JetBrains Mono.** Every number the DM reads as a measurement:
+  feet, pixel coordinates, zoom %, cell size. Tabular, unambiguous.
+
+Fixed rem scale (product UIs view at consistent DPI; no fluid headings):
+
+| Token | Size | Use |
+|---|---|---|
+| `--text-xs` | 11px | Micro labels, chips, meta |
+| `--text-sm` | 13px | Secondary text, dense UI |
+| `--text-base` | 14px | UI default |
+| `--text-md` | 16px | Panel titles |
+| `--text-lg` | 20px | Section headings |
+| `--text-xl` | 24px | Rare |
+
+Line-height: `--lh-tight 1.15` for headings, `--lh-normal 1.5` for body. Cap
+prose at 65–75ch.
+
+## Spacing, radius, elevation
+
+- **Spacing** — 4px base: `--sp-1`…`--sp-12` = 4, 8, 12, 16, 20, 24, 32, 40, 48.
+  Vary it for rhythm; panels breathe at 16–24, dense rows at 8–12.
+- **Radius** — `--r-sm 6` · `--r-md 9` · `--r-lg 13` · `--r-full 999`.
+- **Elevation** — three dark shadows (`--shadow-1/2/3`) plus `--ring-focus`
+  (2px bg gap + 2px ember ring). Floating stage controls add `backdrop-filter`
+  blur over a translucent surface.
+
+## Motion & interaction language
+
+Product motion: **conveys state, never decorates.** 120–240ms, ease-out only.
+
+- `--ease-out: cubic-bezier(0.22, 1, 0.36, 1)` (exponential ease-out; no bounce).
+- Durations: `--dur-fast 120ms` (hover/press), `--dur 180ms` (toggles, panels),
+  `--dur-slow 240ms`.
+- **The two literal, domain motions** are allowed to loop because they *are* the
+  feature: the **ping** (an expanding ring that auto-expires ~2s, matching the
+  spec) and the **live pulse** dot on the "Viewer live" indicator.
+- Every animation has a `prefers-reduced-motion: reduce` fallback (crossfade or
+  instant). Looping ambient motion collapses to a static state.
+
+## Z-index scale
+
+Semantic, never arbitrary: `--z-canvas 0` → `controls 10` → `panel 20` →
+`dropdown 30` → `sticky 40` → `modal-backdrop 50` → `modal 60` → `toast 70` →
+`tooltip 80`.
+
+## Layout conventions
+
+- **DM View** — a three-column app grid: `library | stage | inspector`, with a
+  52px top bar spanning the top. The tool palette is a **floating rail** docked
+  to the stage's inner-left edge (Figma/Excalidraw idiom), so tools sit over the
+  canvas they act on. A contextual toolbar (top) and status strip (bottom) float
+  over the stage. The inspector is **contextual**: it swaps its panel to match
+  the active tool (`inspector[data-tool="…"]`).
+- **The stage is a stack of layers** in Scene Space, bottom to top: map →
+  overlays → grid → fog → ephemeral (measurements, pings) → camera frame. Each
+  layer is an SVG with `viewBox="0 0 1600 1000"` so it scales with the frame.
+- **Viewer** — a pure output surface. No chrome, no controls, `cursor: none`. It
+  renders **exactly the Camera crop** by giving every layer the same
+  `viewBox="<cam x y w h>"`, so cropping is declarative and identical across
+  layers. Fog fills black. Only shared/ephemeral elements appear.
+
+## Component vocabulary
+
+Standardised, consistent screen to screen:
+
+- **Buttons** — `.btn` (default), `.btn--primary` (ember gradient, for the one
+  primary action like *Open Viewer*), `.btn--ghost`, `.btn--icon`.
+- **Segmented control** — the canonical binary/enum picker. Carries a `data-tone`
+  so the selected segment can glow ember (reveal/hide, grid type) or azure
+  (DM-only / **Shared**).
+- **Chips** — `.chip--live` (azure, "Viewer live"), `.chip--presented` (ember,
+  "On air"), `.chip--dm` (neutral).
+- **Switch** — on/off (overlay visibility, show-grid-on-Viewer). **Range** with a
+  mono readout (brush size, zoom, falloff). **Tooltip** on `.tip[data-tip]`.
+- Every interactive element ships default / hover / focus-visible / active /
+  disabled states.
+
+## What this is not
+
+The prototype is throwaway and not wired to a server; these tokens and layout
+conventions are the reusable output. When real code lands, lift the token block
+from the prototype's `styles.css` into the client's stylesheet verbatim.

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmberForge Lite — Viewer (prototype)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500&family=Cinzel:wght@600&display=swap" rel="stylesheet">
+<style>
+  /* The Viewer is a pure OUTPUT surface. No chrome, no controls, no affordances.
+     A stray click or key on the shared screen must never change what players see.
+     It renders exactly the Camera's framed region of the Presented Scene, in
+     16:9, scaled to fill. Fog reads as SOLID BLACK here (players learn nothing). */
+  :root { --live: oklch(0.78 0.125 225); }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: #000; overflow: hidden; }
+  .viewer { position: fixed; inset: 0; display: grid; place-items: center; background: #000; cursor: none; }
+  /* 16:9 output region, filling the screen (letterbox only if the window is not 16:9) */
+  .out { position: relative; width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; overflow: hidden; background: #050405; }
+  .out svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* Reconnect state (story 46). Hidden unless ?state=reconnecting is present. */
+  .reconnect { position: fixed; inset: 0; display: none; place-items: center; background: oklch(0 0 0 / 0.72); backdrop-filter: blur(3px); z-index: 5; }
+  body[data-state="reconnecting"] .reconnect { display: grid; }
+  .reconnect .card { display: flex; align-items: center; gap: 14px; color: oklch(0.9 0.01 60); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 15px; letter-spacing: 0.02em; }
+  .reconnect .ring { width: 22px; height: 22px; border: 2px solid oklch(0.4 0.02 60); border-top-color: var(--live); border-radius: 50%; animation: spin 0.9s linear infinite; }
+
+  /* Ping ripple (always shared) */
+  @keyframes ring { 0% { r: 4; opacity: 0.95; } 100% { r: 70; opacity: 0; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pring { animation: ring 1.9s cubic-bezier(0.22,1,0.36,1) infinite; }
+  .pring2 { animation: ring 1.9s cubic-bezier(0.22,1,0.36,1) infinite; animation-delay: 0.55s; }
+
+  /* Tiny throwaway marker, corner, low-key so it doesn't pollute the "output" read */
+  .proto { position: fixed; bottom: 10px; right: 12px; z-index: 6; font: 600 10px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; color: oklch(0.6 0.02 60); background: oklch(0.15 0.01 60 / 0.6); padding: 4px 8px; border-radius: 999px; }
+  @media (prefers-reduced-motion: reduce) { .pring, .pring2, .ring { animation-duration: 0.001ms; } }
+</style>
+</head>
+<body>
+  <div class="viewer">
+    <!-- Everything renders through viewBox="480 240 896 504": the exact Camera crop -->
+    <div class="out">
+
+      <!-- Map background, cropped to the camera region -->
+      <svg viewBox="480 240 896 504" preserveAspectRatio="none" aria-label="Presented scene">
+        <image href="map.svg" x="0" y="0" width="1600" height="1000"/>
+      </svg>
+
+      <!-- Overlay layer (arcane portal, visible) -->
+      <svg viewBox="480 240 896 504" preserveAspectRatio="none" aria-hidden="true">
+        <g transform="translate(800 510)" opacity="0.92">
+          <circle r="70" fill="none" stroke="#b98cff" stroke-width="3" opacity="0.85"/>
+          <circle r="54" fill="#6a3fb0" opacity="0.3"/>
+          <circle r="54" fill="none" stroke="#d9c2ff" stroke-width="1.5" opacity="0.75"/>
+          <path d="M0 -66 L57 33 L-57 33 Z" fill="none" stroke="#c9a9ff" stroke-width="1.5" opacity="0.7"/>
+          <path d="M0 66 L57 -33 L-57 -33 Z" fill="none" stroke="#c9a9ff" stroke-width="1.5" opacity="0.7"/>
+        </g>
+      </svg>
+
+      <!-- Grid layer (shown to players by default) -->
+      <svg viewBox="480 240 896 504" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <pattern id="sq" width="80" height="80" patternUnits="userSpaceOnUse">
+            <path d="M80 0H0V80" fill="none" stroke="#e8d8c0" stroke-opacity="0.16" stroke-width="1"/>
+          </pattern>
+        </defs>
+        <rect x="480" y="240" width="896" height="504" fill="url(#sq)"/>
+      </svg>
+
+      <!-- Fog layer — SOLID BLACK over hidden areas -->
+      <svg viewBox="480 240 896 504" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <filter id="soft"><feGaussianBlur stdDeviation="14"/></filter>
+          <mask id="reveal">
+            <rect width="1600" height="1000" fill="#fff"/>
+            <g fill="#000" filter="url(#soft)">
+              <rect x="560" y="360" width="480" height="300" rx="40"/>
+              <rect x="650" y="90" width="300" height="230" rx="40"/>
+              <rect x="150" y="380" width="300" height="260" rx="40"/>
+              <rect x="440" y="470" width="140" height="70"/>
+              <rect x="760" y="315" width="80" height="70"/>
+            </g>
+          </mask>
+        </defs>
+        <rect width="1600" height="1000" fill="#000" mask="url(#reveal)"/>
+      </svg>
+
+      <!-- Ephemeral shared layer: a shared cone measurement + a ping -->
+      <svg viewBox="480 240 896 504" preserveAspectRatio="none" aria-hidden="true">
+        <!-- 30 ft cone, shared to players (azure) -->
+        <path d="M690 500 L905 392 L905 608 Z" fill="oklch(0.78 0.125 225 / 0.20)" stroke="var(--live)" stroke-width="3"/>
+        <circle cx="690" cy="500" r="5" fill="var(--live)"/>
+        <text x="915" y="500" font-family="JetBrains Mono, monospace" font-size="22" font-weight="600"
+              fill="#eaf3ff" paint-order="stroke" stroke="#000" stroke-opacity="0.7" stroke-width="5">30 ft</text>
+        <!-- Ping ring near the party -->
+        <g>
+          <circle cx="1000" cy="440" class="pring" fill="none" stroke="#ffb968" stroke-width="4"/>
+          <circle cx="1000" cy="440" class="pring2" fill="none" stroke="#ffb968" stroke-width="4"/>
+          <circle cx="1000" cy="440" r="4" fill="#ffcf8a"/>
+        </g>
+      </svg>
+    </div>
+
+    <div class="reconnect"><div class="card"><span class="ring"></span> Restoring the presented scene…</div></div>
+    <div class="proto">VIEWER · PROTOTYPE</div>
+  </div>
+
+  <script>
+    // Honour ?state=reconnecting to preview the resilience state (story 46).
+    const p = new URLSearchParams(location.search);
+    if (p.get("state") === "reconnecting") document.body.dataset.state = "reconnecting";
+  </script>
+</body>
+</html>

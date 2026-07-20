@@ -1,0 +1,5 @@
+# WebSocket sync, plain web client, Electron deferred
+
+The DM View and Viewer are both plain web clients of the local Node server and stay in sync over a WebSocket: the server holds the source of truth and broadcasts state changes (presented scene, camera, fog reveals, pings, measurements). The client is deliberately decoupled from packaging — it runs in a browser tab today (Viewer as a popout window the DM fullscreens on the projector) and can be wrapped in an Electron shell later with no client changes.
+
+WebSocket was chosen over `BroadcastChannel` because it keeps one source of truth on the server and allows the Viewer to be a separate device on the LAN (e.g. a tablet), not only a same-browser popout. Electron is deferred because its only wins here — native multi-window, targeting the projector display, programmatic fullscreen, double-click launch — are additive conveniences that can wrap an unchanged client once manual window handling proves annoying; committing up front adds a Chromium bundle and packaging step before the core works.

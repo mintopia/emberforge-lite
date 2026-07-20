@@ -1,0 +1,187 @@
+/* ============================================================================
+   DM View layout — library | stage | inspector, with a floating tool rail.
+   THROWAWAY prototype. Depends on styles.css tokens.
+   ============================================================================ */
+
+.app {
+  display: grid;
+  grid-template-columns: 264px 1fr 320px;
+  grid-template-rows: 52px 1fr;
+  grid-template-areas: "top top top" "library stage inspector";
+  height: 100vh;
+}
+
+/* ---------------------------------------------------------------- Top bar --- */
+.topbar {
+  grid-area: top; z-index: var(--z-sticky);
+  display: flex; align-items: center; gap: var(--sp-4);
+  padding: 0 var(--sp-4);
+  background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.wordmark { display: flex; align-items: center; gap: var(--sp-2); }
+.wordmark .spark { width: 22px; height: 22px; filter: drop-shadow(0 0 6px var(--ember-glow)); }
+.wordmark b { font-family: var(--font-display); font-weight: 600; font-size: 1.05rem; letter-spacing: -0.01em; }
+.wordmark b span { color: var(--ember-bright); }
+.wordmark small { color: var(--ink-faint); font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; margin-left: 2px; }
+.topbar .spacer { flex: 1; }
+.present-status { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--text-sm); color: var(--ink-muted); }
+.present-status .name { color: var(--ink); font-weight: 600; }
+
+/* ---------------------------------------------------------------- Library --- */
+.library { grid-area: library; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; padding: var(--sp-3) var(--sp-4); }
+.panel-head h2 { margin: 0; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-faint); font-weight: 700; }
+.library .scroll { overflow-y: auto; padding: 0 var(--sp-2) var(--sp-4); flex: 1; }
+
+.campaign { margin-bottom: var(--sp-2); }
+.campaign > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2); border-radius: var(--r-sm); color: var(--ink);
+  font-weight: 600; font-size: var(--text-sm);
+}
+.campaign > summary::-webkit-details-marker { display: none; }
+.campaign > summary:hover { background: var(--surface-2); }
+.campaign > summary .caret { transition: transform var(--dur) var(--ease-out); color: var(--ink-faint); }
+.campaign[open] > summary .caret { transform: rotate(90deg); }
+.campaign .count { margin-left: auto; color: var(--ink-faint); font-size: var(--text-xs); font-weight: 600; }
+
+.scene-list { display: flex; flex-direction: column; gap: 3px; padding: var(--sp-1) 0 var(--sp-2) var(--sp-4); }
+.scene {
+  display: grid; grid-template-columns: 44px 1fr auto; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-2); border-radius: var(--r-md); border: 1px solid transparent;
+  cursor: pointer; transition: background var(--dur-fast) var(--ease-out);
+}
+.scene:hover { background: var(--surface-2); }
+.scene[aria-selected="true"] { background: var(--surface-2); border-color: var(--border-strong); }
+.scene .thumb { width: 44px; height: 28px; border-radius: 5px; background-size: cover; background-position: center; border: 1px solid var(--border); position: relative; overflow: hidden; }
+.scene .meta { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.scene .meta .t { display: block; font-size: var(--text-sm); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scene .meta .s { display: block; font-size: var(--text-xs); color: var(--ink-muted); }
+.scene .grip { color: var(--ink-faint); opacity: 0; transition: opacity var(--dur-fast); }
+.scene:hover .grip { opacity: 1; }
+.scene.is-presented { background: var(--ember-tint); border-color: transparent; }
+.scene.is-presented .thumb { border-color: var(--ember-dim); box-shadow: 0 0 0 1px var(--ember-glow); }
+.scene.is-presented .meta .t { color: var(--ember-bright); }
+
+.new-scene { display: flex; align-items: center; gap: var(--sp-2); width: calc(100% - var(--sp-4)); margin-left: var(--sp-4); margin-top: 4px; padding: var(--sp-2); border: 1px dashed var(--border-strong); border-radius: var(--r-md); background: transparent; color: var(--ink-faint); font-size: var(--text-sm); }
+.new-scene:hover { color: var(--ink); border-color: var(--ember-dim); }
+
+/* ------------------------------------------------------------------ Stage --- */
+.stage { grid-area: stage; position: relative; background:
+  radial-gradient(120% 100% at 50% 0%, oklch(0.19 0.006 45), var(--bg));
+  overflow: hidden; display: grid; place-items: center; }
+
+/* The scene, sized to the map aspect (1600x1000) and scaled to fit the stage */
+.scene-frame {
+  position: relative; width: min(92%, 1120px); aspect-ratio: 16 / 10;
+  border-radius: var(--r-md); overflow: hidden;
+  box-shadow: var(--shadow-3), 0 0 0 1px var(--border);
+}
+.layer { position: absolute; inset: 0; }
+.layer-map { background: #0c0809 center/cover no-repeat; }
+.layer-grid { pointer-events: none; opacity: 0.9; }
+.layer-fog { pointer-events: none; }
+.layer-overlay { pointer-events: none; }
+.layer-controls { }
+
+/* Camera frame (16:9) sitting over the 16:10 scene */
+.camera {
+  position: absolute; border: 2px solid var(--ember-bright);
+  box-shadow: 0 0 0 100vmax oklch(0 0 0 / 0.42), 0 0 18px var(--ember-glow) inset;
+  border-radius: 3px; cursor: move;
+}
+.camera .cam-label { position: absolute; top: -26px; left: -2px; display: flex; align-items: center; gap: 5px;
+  font-size: var(--text-xs); font-weight: 700; letter-spacing: 0.03em; color: var(--ember-bright);
+  background: var(--surface); padding: 2px 7px; border-radius: var(--r-sm); border: 1px solid var(--border); white-space: nowrap; }
+.camera .handle { position: absolute; width: 11px; height: 11px; background: var(--ember-bright); border: 2px solid var(--bg); border-radius: 2px; }
+.camera .handle.nw { top: -6px; left: -6px; cursor: nwse-resize; }
+.camera .handle.ne { top: -6px; right: -6px; cursor: nesw-resize; }
+.camera .handle.sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
+.camera .handle.se { bottom: -6px; right: -6px; cursor: nwse-resize; }
+.camera .handle.e  { top: 50%; right: -6px; transform: translateY(-50%); cursor: ew-resize; }
+.camera .handle.w  { top: 50%; left: -6px; transform: translateY(-50%); cursor: ew-resize; }
+
+/* Floating tool rail, docked to the stage's inner-left edge */
+.toolrail {
+  position: absolute; left: var(--sp-4); top: 50%; transform: translateY(-50%); z-index: var(--z-controls);
+  display: flex; flex-direction: column; gap: 4px; padding: var(--sp-2);
+  background: oklch(0.20 0.006 45 / 0.86); backdrop-filter: blur(8px);
+  border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow-2);
+}
+.tool { position: relative; width: 40px; height: 40px; display: grid; place-items: center; border-radius: var(--r-md); border: 1px solid transparent; background: transparent; color: var(--ink-muted); transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+.tool:hover { background: var(--surface-3); color: var(--ink); }
+.tool[aria-pressed="true"] { background: var(--ember-tint); color: var(--ember-bright); box-shadow: inset 0 0 0 1px var(--ember-glow); }
+.toolrail .sep { height: 1px; background: var(--border); margin: 4px 6px; }
+
+/* Contextual toolbar at the top of the stage — shows the active tool's quick options */
+.stage-toolbar {
+  position: absolute; top: var(--sp-4); left: 50%; transform: translateX(-50%); z-index: var(--z-controls);
+  display: flex; align-items: center; gap: var(--sp-3); padding: 7px var(--sp-3);
+  background: oklch(0.20 0.006 45 / 0.9); backdrop-filter: blur(8px);
+  border: 1px solid var(--border); border-radius: var(--r-full); box-shadow: var(--shadow-2);
+  font-size: var(--text-sm); color: var(--ink-muted);
+}
+.stage-toolbar strong { color: var(--ink); font-weight: 600; }
+.stage-toolbar .vr { width: 1px; height: 20px; background: var(--border); }
+
+/* Bottom status strip */
+.stage-status {
+  position: absolute; bottom: var(--sp-3); left: 50%; transform: translateX(-50%); z-index: var(--z-controls);
+  display: flex; align-items: center; gap: var(--sp-4); padding: 5px var(--sp-4);
+  background: oklch(0.18 0.006 45 / 0.85); backdrop-filter: blur(6px);
+  border: 1px solid var(--border); border-radius: var(--r-full);
+  font-family: var(--font-mono); font-size: var(--text-xs); color: var(--ink-muted);
+}
+.stage-status .save { display: flex; align-items: center; gap: 6px; color: var(--success); }
+
+/* Brush cursor preview (fog tool) */
+.brush-preview { position: absolute; border-radius: 50%; border: 1.5px solid var(--ember-bright); background: var(--ember-tint); pointer-events: none; transform: translate(-50%, -50%); box-shadow: 0 0 12px var(--ember-glow); }
+
+/* Ping ripple */
+.ping { position: absolute; transform: translate(-50%, -50%); pointer-events: none; }
+.ping i { position: absolute; inset: 0; border: 2px solid var(--ember-bright); border-radius: 50%; transform: translate(-50%, -50%); animation: ping-ring 1.9s var(--ease-out) infinite; }
+.ping i:nth-child(2) { animation-delay: 0.5s; }
+@keyframes ping-ring { 0% { width: 6px; height: 6px; opacity: 0.9; } 100% { width: 92px; height: 92px; opacity: 0; } }
+
+/* Measurement label */
+.measure-label { fill: var(--ink); font-family: var(--font-mono); font-size: 15px; font-weight: 600; paint-order: stroke; stroke: oklch(0 0 0 / 0.75); stroke-width: 4px; }
+
+/* --------------------------------------------------------------- Inspector - */
+.inspector { grid-area: inspector; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+.inspector .scroll { overflow-y: auto; padding: var(--sp-2) var(--sp-4) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-5); }
+.insp-title { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--text-md); font-weight: 600; }
+.insp-title .icon { color: var(--ember-bright); }
+.insp-sub { font-size: var(--text-sm); color: var(--ink-muted); margin-top: -8px; }
+
+.group { display: flex; flex-direction: column; gap: var(--sp-3); }
+.group > h3 { margin: 0; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.07em; color: var(--ink-faint); font-weight: 700; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.row > .lbl { font-size: var(--text-sm); color: var(--ink-muted); }
+.hr { height: 1px; background: var(--border); }
+
+/* Tool panels toggle by [data-tool] on the inspector */
+.tool-panel { display: none; flex-direction: column; gap: var(--sp-5); }
+.inspector[data-tool="camera"]  .tool-panel[data-for="camera"],
+.inspector[data-tool="fog"]     .tool-panel[data-for="fog"],
+.inspector[data-tool="measure"] .tool-panel[data-for="measure"],
+.inspector[data-tool="ping"]    .tool-panel[data-for="ping"],
+.inspector[data-tool="grid"]    .tool-panel[data-for="grid"],
+.inspector[data-tool="overlay"] .tool-panel[data-for="overlay"] { display: flex; }
+
+/* Overlay list rows */
+.ov-item { display: grid; grid-template-columns: 40px 1fr auto; align-items: center; gap: var(--sp-3); padding: var(--sp-2); border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border); }
+.ov-item .th { width: 40px; height: 26px; border-radius: 4px; background: var(--surface-3) center/cover; border: 1px solid var(--border); }
+.ov-item .nm { font-size: var(--text-sm); }
+.ov-item .z { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--ink-faint); }
+
+.help { font-size: var(--text-xs); color: var(--ink-muted); line-height: 1.5; }
+
+/* Shape picker (measurement shapes) */
+.shape-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-2); }
+.shape { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: var(--sp-3) var(--sp-2); border-radius: var(--r-md); border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-muted); font-size: var(--text-xs); }
+.shape:hover { color: var(--ink); border-color: var(--border-strong); }
+.shape[aria-pressed="true"] { color: var(--ember-bright); border-color: var(--ember-dim); background: var(--ember-tint); }
+
+@media (max-width: 1100px) {
+  .app { grid-template-columns: 220px 1fr 280px; }
+}

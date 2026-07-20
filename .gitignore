@@ -1,0 +1,13 @@
+# Dependencies / build
+node_modules/
+dist/
+*.log
+
+# Local agent & tooling state (per-developer, not shared)
+.claude/settings.local.json
+.codex/
+.impeccable/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
