@@ -122,6 +122,7 @@
   --dur: 180ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
+  --z-controls: 10;
   --z-topbar: 40;
   --z-toast: 70;
 
@@ -631,10 +632,68 @@ body {
 }
 
 .stage-inner {
+  position: relative; /* positioning context for the floating tool rail */
   width: 100%;
   height: 100%;
   display: grid;
   place-items: center;
+}
+
+/* The tool palette: a floating rail docked to the stage's inner-left edge
+   (Figma/Excalidraw idiom, DESIGN.md §Layout) so tools sit over the canvas they
+   act on. It is the tool switcher — the inspector is purely its contextual panel.
+   Mirrors the active tool; the active one glows ember like every other selection. */
+.tool-rail {
+  position: absolute;
+  left: var(--sp-4);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: var(--z-controls);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: oklch(0.205 0.006 45 / 0.82);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-2, 0 8px 24px oklch(0 0 0 / 0.45));
+}
+
+.tool-rail .tool {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.tool-rail .tool:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+
+.tool-rail .tool.is-on {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+  border-color: var(--ember-dim);
+}
+
+.tool-rail .tool:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
 }
 
 /* The Presented Scene shows whole and undistorted; the DM frames a 16:9 Camera
@@ -1061,50 +1120,6 @@ body {
 }
 
 /* --- Overlays --------------------------------------------------------------- */
-
-/* Inspector tool switch: which tool the contextual panel configures. */
-.tool-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
-  padding: var(--sp-3) var(--sp-4) 0;
-}
-
-.tool-tab {
-  /* Grow to fill the row, size to the label (not to an equal 0-basis track that
-     overflows the panel), and wrap to a second row before any label clips. */
-  flex: 1 1 auto;
-  min-width: max-content;
-  padding: var(--sp-2) var(--sp-3);
-  font: inherit;
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--ink-muted);
-  background: transparent;
-  border: 1px solid transparent;
-  border-bottom: 2px solid transparent;
-  border-radius: var(--r-sm) var(--r-sm) 0 0;
-  cursor: pointer;
-  transition:
-    color var(--dur) var(--ease-out),
-    border-color var(--dur) var(--ease-out);
-}
-
-.tool-tab:hover {
-  color: var(--ink);
-}
-
-.tool-tab.is-on {
-  color: var(--ember-bright);
-  border-bottom-color: var(--ember);
-}
-
-.tool-tab:focus-visible {
-  outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
-}
 
 .insp-sub {
   margin: 0;

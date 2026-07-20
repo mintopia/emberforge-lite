@@ -329,6 +329,7 @@ function renderStage() {
     // the Camera frame steps aside so the whole map is a paintable surface.
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
+      ${toolRail()}
       <div class="stage-scene">
         <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
@@ -351,6 +352,7 @@ function renderStage() {
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
+      ${toolRail()}
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
         <span class="chip chip--presented">On air</span>
         <h1 class="stage-title">Add a background</h1>
@@ -431,7 +433,7 @@ function renderInspector() {
   const tool = TOOL[activeTool] ?? TOOL.grid;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
-    inspectorEl.innerHTML = `${toolTabs()}
+    inspectorEl.innerHTML = `
       <div class="panel-head"><h2>${tool.title}</h2></div>
       <p class="empty">Present a Scene to ${tool.empty}.</p>`;
     return;
@@ -446,35 +448,77 @@ function renderInspector() {
           : activeTool === 'ping'
             ? pingControls(presented.scene)
             : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
-  inspectorEl.innerHTML = `${toolTabs()}${panel}`;
+  inspectorEl.innerHTML = panel;
 }
 
-// The inspector is contextual (DESIGN.md): a two-tab switch chooses which tool it
-// configures. This ticket adds Overlays alongside the Grid; later tickets extend
-// the row. Purely a view-local choice — it selects a panel, sends nothing.
-function toolTabs() {
-  // A tablist: the selected tab carries aria-selected and is the only one in the
-  // tab order (roving tabindex); Arrow keys move between them (see the keydown
-  // handler), matching the WAI-ARIA tabs pattern.
-  const tab = (id, label) =>
-    `<button type="button" role="tab" class="tool-tab${activeTool === id ? ' is-on' : ''}"
-       data-tool-tab="${id}" aria-selected="${activeTool === id}" tabindex="${activeTool === id ? '0' : '-1'}">${label}</button>`;
-  return `<div class="tool-tabs" role="tablist" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}${tab('ping', 'Ping')}</div>`;
+// The tools, in rail/keyboard order. Each has a mnemonic hotkey and a glyph for
+// the floating rail. Switching a tool is view-local — it selects the inspector's
+// contextual panel and sends nothing.
+const TOOLS = [
+  { id: 'grid', label: 'Grid', key: 'G', icon: '▦' },
+  { id: 'overlays', label: 'Overlays', key: 'O', icon: '▧' },
+  { id: 'fog', label: 'Fog', key: 'F', icon: '☁' },
+  { id: 'measure', label: 'Measure', key: 'M', icon: '⊿' },
+  { id: 'ping', label: 'Ping', key: 'P', icon: '◎' },
+];
+const TOOL_ORDER = TOOLS.map((t) => t.id);
+const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
+
+// The tool palette (DESIGN.md §Layout): a floating rail docked to the stage's
+// inner-left edge so tools sit over the canvas they act on. A WAI-ARIA tablist —
+// the active tool carries aria-selected and is the only one in the tab order;
+// Arrow/Home/End move between them (see the stage keydown handler).
+function toolRail() {
+  const btn = (t) =>
+    `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}"
+       data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
+       title="${t.label} (${t.key})" aria-label="${t.label} tool, shortcut ${t.key}"><span aria-hidden="true">${t.icon}</span></button>`;
+  return `<div class="tool-rail" role="tablist" aria-label="Tools">${TOOLS.map(btn).join('')}</div>`;
 }
 
-// The tool order, shared by the tab click/arrow-key handlers and (later) the
-// stage tool rail. Switching a tool is view-local: it selects a panel, sends
-// nothing. `focusTab` refocuses the newly-active tab after the re-render, so
-// keyboard arrow-navigation keeps focus on the tablist.
-const TOOL_ORDER = ['grid', 'overlays', 'fog', 'measure', 'ping'];
+// Switch the active tool. `focusTab` refocuses the newly-active rail button after
+// the re-render, so keyboard arrow-navigation keeps focus on the rail.
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     activeTool = tool;
     if (activeTool !== 'overlays') selectedOverlayId = null;
     render();
   }
-  if (focusTab) inspectorEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
+  if (focusTab) stageEl.querySelector(`.tool-rail [data-tool-tab="${tool}"]`)?.focus();
 }
+
+// Rail interaction: click a tool to switch it; Arrow/Home/End navigate the
+// tablist with focus following. The rail lives in the stage, so these listen on
+// stageEl (registered once; the rail is re-rendered inside it each render).
+stageEl.addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-tool-tab]');
+  if (tab) setActiveTool(tab.dataset.toolTab); // arrow keys handle keyboard focus
+});
+
+stageEl.addEventListener('keydown', (e) => {
+  if (!e.target.closest('[data-tool-tab]')) return;
+  let idx = TOOL_ORDER.indexOf(activeTool);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') idx = (idx + 1) % TOOL_ORDER.length;
+  else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') idx = (idx - 1 + TOOL_ORDER.length) % TOOL_ORDER.length;
+  else if (e.key === 'Home') idx = 0;
+  else if (e.key === 'End') idx = TOOL_ORDER.length - 1;
+  else return;
+  e.preventDefault();
+  setActiveTool(TOOL_ORDER[idx], { focusTab: true });
+});
+
+// Letter hotkeys switch tools (Figma/Excalidraw idiom): G Grid, O Overlays,
+// F Fog, M Measure, P Ping. Ignored while typing, while a modifier is held (so
+// Ctrl-Z etc. are untouched), and when nothing is presented.
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  const tool = TOOL_KEYS.get(e.key.toLowerCase());
+  if (!tool || !state.presentedSceneId) return;
+  e.preventDefault();
+  setActiveTool(tool);
+});
 
 // The Overlays panel: add an image, then manage the layered list — each row toggles
 // visibility (live during play), re-orders z, or deletes. The list shows topmost
@@ -751,30 +795,9 @@ function sendOverlay(message) {
   if (id) sync.send({ ...message, id });
 }
 
-// Arrow-key navigation for the tool tablist (WAI-ARIA tabs pattern): Left/Right
-// (and Up/Down) move between tools, Home/End jump to the ends, keeping focus on
-// the tablist as selection follows.
-inspectorEl.addEventListener('keydown', (e) => {
-  if (!e.target.closest('[data-tool-tab]')) return;
-  let idx = TOOL_ORDER.indexOf(activeTool);
-  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % TOOL_ORDER.length;
-  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + TOOL_ORDER.length) % TOOL_ORDER.length;
-  else if (e.key === 'Home') idx = 0;
-  else if (e.key === 'End') idx = TOOL_ORDER.length - 1;
-  else return;
-  e.preventDefault();
-  setActiveTool(TOOL_ORDER[idx], { focusTab: true });
-});
-
-// The tool tabs and the overlay list actions. Kept separate from the grid
-// handlers above so each tool's wiring stays self-contained.
+// The overlay list actions. Kept separate from the grid handlers above so each
+// tool's wiring stays self-contained. (Tool switching lives on the stage rail.)
 inspectorEl.addEventListener('click', (e) => {
-  const tab = e.target.closest('[data-tool-tab]');
-  if (tab) {
-    setActiveTool(tab.dataset.toolTab);
-    return;
-  }
-
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl || !inspectorEl.contains(actionEl)) return;
   const { action, id, value } = actionEl.dataset;
