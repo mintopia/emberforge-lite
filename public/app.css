@@ -224,6 +224,11 @@ body {
   color: var(--ink-muted);
 }
 
+.btn--sm {
+  padding: 4px 10px;
+  font-size: var(--text-sm);
+}
+
 .chip {
   display: inline-flex;
   align-items: center;
@@ -620,11 +625,14 @@ body {
 
 /* --- Stage ------------------------------------------------------------------ */
 
+/* The stage stacks the map area over a status bar; the map area clips the panned
+   /zoomed canvas, so a magnified Scene never bleeds over the rails. */
 .stage {
-  display: grid;
-  place-items: center;
-  padding: var(--sp-6);
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* Highlight the stage while an image is dragged over it. */
@@ -635,11 +643,22 @@ body {
 }
 
 .stage-inner {
-  position: relative; /* positioning context for the floating tool rail */
-  width: 100%;
-  height: 100%;
+  position: relative; /* positioning context for the floating tool rail & badge */
+  flex: 1;
+  min-height: 0;
   display: grid;
   place-items: center;
+  padding: var(--sp-6);
+  overflow: hidden; /* clips the pan/zoom transform on the Scene canvas */
+}
+
+/* Space held (or mid-pan) turns the whole stage into a grabbable surface. */
+.stage-inner.is-pan-ready {
+  cursor: grab;
+}
+.stage.is-panning .stage-inner,
+.stage-inner.is-panning {
+  cursor: grabbing;
 }
 
 /* The tool palette: a contextual toolbar floating along the top of the stage
@@ -730,6 +749,10 @@ body {
   overflow: hidden;
   box-shadow: 0 8px 30px oklch(0 0 0 / 0.5);
   outline: 1px solid var(--border);
+  /* The DM's pan/zoom is a transform written here from JS. Centre origin so the
+     un-zoomed Scene sits fit-to-view; will-change keeps the scale smooth. */
+  transform-origin: 50% 50%;
+  will-change: transform;
 }
 
 .stage-bg {
@@ -1656,4 +1679,272 @@ body.viewer {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* --- DM View improvements --------------------------------------------------- */
+
+/* The stage's floating On-air badge (top-left): live status, or the hand-off that
+   puts the edited Scene on air. Distinct from the tool bar (top-centre). */
+.stage-badge {
+  position: absolute;
+  top: var(--sp-4);
+  left: var(--sp-4);
+  z-index: var(--z-controls);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.stage-badge--off {
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: oklch(0.205 0.006 45 / 0.82);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-2, 0 8px 24px oklch(0 0 0 / 0.45));
+  font-size: var(--text-sm);
+}
+
+/* Status bar: cursor position (left) and zoom controls (right). */
+.statusbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  min-height: 34px;
+}
+.statusbar[hidden] {
+  display: none;
+}
+.statusbar .spacer {
+  flex: 1;
+}
+.sb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-ico {
+  color: var(--ink-faint);
+}
+.sb-pos .mono {
+  color: var(--ink);
+  min-width: 6ch;
+  text-align: right;
+}
+.sb-unit {
+  color: var(--ink-faint);
+}
+.sb-zoom {
+  gap: 2px;
+}
+.sb-btn {
+  font: inherit;
+  font-size: var(--text-xs);
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+.sb-btn:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+.sb-btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+#zoom-pct {
+  min-width: 46px;
+  font-variant-numeric: tabular-nums;
+}
+.sb-fit {
+  min-width: auto;
+  padding: 0 8px;
+}
+
+/* Library collapse: fold the rail to a zero track; a slim tab re-opens it. */
+.library-expand {
+  display: none;
+}
+/* Collapsed: the library is out of flow (display:none) and the re-open tab is
+   absolutely positioned, so only the stage + inspector remain in the grid — two
+   tracks, not three, or the stage would land on the zero-width column. */
+.app.library-collapsed {
+  grid-template-columns: minmax(0, 1fr) minmax(288px, 340px);
+}
+.app.library-collapsed .library {
+  display: none;
+}
+.app.library-collapsed .library-expand {
+  position: absolute;
+  left: 0;
+  top: calc(52px + var(--sp-3));
+  z-index: var(--z-controls);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 40px;
+  padding: 0;
+  color: var(--ink-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: none;
+  border-radius: 0 var(--r-md) var(--r-md) 0;
+  cursor: pointer;
+}
+.app.library-collapsed .library-expand:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+.app {
+  position: relative; /* anchor the re-open tab */
+}
+.panel-head-actions {
+  display: inline-flex;
+  gap: var(--sp-1);
+}
+
+/* The library row currently open on the stage (edit target) — a quiet selection,
+   distinct from the ember On-air state. */
+.scene.is-editing {
+  background: var(--surface-3);
+  outline: 1px solid var(--ember-dim);
+}
+.scene .go-live {
+  opacity: 0;
+  color: var(--ink-faint);
+}
+.scene:hover .go-live,
+.scene:focus-within .go-live {
+  opacity: 1;
+}
+.scene .go-live:hover {
+  color: var(--ember-bright);
+}
+
+/* Inspector Scene header: identity, On-air hand-off, background picker, Camera lock. */
+.scene-head {
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.scene-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.scene-head-id {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.scene-head-name {
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scene-head-dim {
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+}
+.scene-head-bg {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.scene-head-thumb {
+  flex: 0 0 auto;
+  width: 56px;
+  height: 40px;
+  border-radius: var(--r-sm);
+  background-size: cover;
+  background-position: center;
+  background-color: var(--surface-3);
+  outline: 1px solid var(--border);
+}
+.scene-head-thumb.is-empty {
+  display: grid;
+  place-items: center;
+}
+.scene-head-bgbtn {
+  flex: 1;
+}
+.scene-head-lock {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  cursor: pointer;
+}
+.scene-head-lock-label {
+  font-size: var(--text-sm);
+  color: var(--ink);
+}
+
+/* A locked Camera: dimmed, dashed frame, no grab cursor. */
+.camera.is-locked {
+  cursor: default;
+  border-style: dashed;
+  opacity: 0.85;
+}
+.camera .cam-lock {
+  font-size: 11px;
+}
+
+/* A locked Overlay frame in edit mode: dashed, non-interactive, no handles. */
+.overlay-frame.is-locked {
+  cursor: default;
+  border-style: dashed;
+  opacity: 0.7;
+}
+.ov-item.is-locked .th {
+  opacity: 0.7;
+}
+.ov-item [data-action="overlay-lock"].is-on {
+  color: var(--ember-bright);
+}
+
+/* The Fog brush ring: a fixed-position circle centred on the cursor, sized to the
+   brush's on-screen radius. Ember for reveal, cool for hide. */
+.fog-cursor {
+  position: fixed;
+  z-index: var(--z-toast);
+  transform: translate(-50%, -50%);
+  border-radius: var(--r-full);
+  border: 1.5px solid var(--ember-bright);
+  box-shadow:
+    0 0 0 1px oklch(0 0 0 / 0.5),
+    inset 0 0 0 1px oklch(0 0 0 / 0.4);
+  background: var(--ember-tint);
+  pointer-events: none;
+}
+.fog-cursor.is-hide {
+  border-color: var(--live);
+  background: var(--live-tint);
+}
+.fog-cursor[hidden] {
+  display: none;
 }

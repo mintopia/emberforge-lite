@@ -26,22 +26,50 @@
       <aside class="library">
         <div class="panel-head">
           <h2>Campaigns</h2>
-          <button
-            class="btn btn--ghost btn--icon"
-            data-action="new-campaign"
-            title="New campaign"
-            aria-label="New campaign"
-          >
-            +
-          </button>
+          <span class="panel-head-actions">
+            <button
+              class="btn btn--ghost btn--icon"
+              data-action="new-campaign"
+              title="New campaign"
+              aria-label="New campaign"
+            >
+              +
+            </button>
+            <button
+              class="btn btn--ghost btn--icon"
+              id="library-collapse"
+              title="Collapse the library"
+              aria-label="Collapse the library"
+            >
+              «
+            </button>
+          </span>
         </div>
         <div class="scroll" id="library"><!-- rendered from state --></div>
       </aside>
 
-      <!-- Stage: the Presented Scene's map, with the Camera frame and Grid
-           overlaid. Later tickets add fog and shared ephemerals. -->
+      <!-- Slim tab to re-open the library once it's folded away. -->
+      <button class="library-expand" id="library-expand" title="Show the library" aria-label="Show the library">»</button>
+
+      <!-- Stage: the Scene under edit, with the Camera frame and Grid overlaid.
+           The editing Scene may differ from the one On Air. A status bar spans the
+           bottom with the cursor position and zoom controls. -->
       <main class="stage">
         <div class="stage-inner" id="stage"><!-- rendered from state --></div>
+        <div class="statusbar" id="statusbar" hidden>
+          <span class="sb-item sb-pos" title="Cursor position in Scene Space">
+            <span class="sb-ico" aria-hidden="true">✛</span>
+            <span class="mono" id="sb-pos">—</span>
+            <span class="sb-unit">px</span>
+          </span>
+          <span class="spacer"></span>
+          <span class="sb-item sb-zoom" role="group" aria-label="Zoom">
+            <button class="sb-btn" id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+            <button class="sb-btn mono" id="zoom-pct" title="Reset zoom to fit" aria-label="Zoom level; click to fit">100%</button>
+            <button class="sb-btn" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            <button class="sb-btn sb-fit" id="zoom-fit" title="Fit the Scene to the view" aria-label="Fit">Fit</button>
+          </span>
+        </div>
       </main>
 
       <!-- Inspector: contextual controls for the Presented Scene. For this ticket
@@ -61,6 +89,10 @@
         </div>
       </form>
     </dialog>
+
+    <!-- The Fog brush ring, tracking the cursor over the map at the true brush
+         radius. Fixed-positioned so the stage's pan/zoom transform never warps it. -->
+    <div class="fog-cursor" id="fog-cursor" hidden aria-hidden="true"></div>
 
     <!-- Non-blocking recovery surface shown while the socket to the local server
          is down; auto-reconnect keeps trying and this clears on reconnect. -->

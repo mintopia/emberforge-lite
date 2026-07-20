@@ -23,6 +23,27 @@ const confirmModal = document.getElementById('confirm-modal');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
+
+// The Scene the DM is looking at / editing in the DM View. This is deliberately
+// separate from state.presentedSceneId (what's On Air): switching Scenes in the
+// library only opens one for editing — a distinct "Put on air" presents it.
+let editingSceneId = null;
+
+// The DM's local pan/zoom of the stage — a pure view transform on the map, wholly
+// independent of the Camera (which frames the Viewer). Reset on Scene change.
+const view = { zoom: 1, panX: 0, panY: 0 };
+const ZOOM_MIN = 0.2;
+const ZOOM_MAX = 8;
+let spaceDown = false; // Space held → left-drag pans the stage (also middle-drag)
+let panDrag = null; // in-flight stage pan gesture, or null when idle
+
+// View-local locks (per DM window): the Camera frame and individual Overlays the
+// DM has pinned so they can't be dragged or resized. Not persisted — a safety
+// catch against nudging a framed shot, not a scene property.
+let cameraLocked = false;
+const lockedOverlays = new Set();
+
+let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
 let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays' | 'fog' | 'measure'
@@ -112,6 +133,36 @@ function findScene(sceneId) {
   return null;
 }
 
+// The Scene the DM View is currently showing (edit target), or null. Everything on
+// the stage and in the inspector works against this — only "Put on air" touches
+// what players see.
+function editingScene() {
+  return editingSceneId ? findScene(editingSceneId) : null;
+}
+
+// Keep editingSceneId pointing at a Scene that still exists. On first load, or when
+// the edited Scene is deleted, fall back to the Presented Scene, else the first
+// Scene in the library. A change of target resets the pan/zoom to a fresh fit.
+function reconcileEditing() {
+  if (editingSceneId && findScene(editingSceneId)) return;
+  const fallback =
+    (state.presentedSceneId && findScene(state.presentedSceneId) && state.presentedSceneId) ||
+    state.campaigns.find((c) => c.scenes.length)?.scenes[0]?.id ||
+    null;
+  editingSceneId = fallback;
+  resetView();
+}
+
+// Open a Scene for editing in the DM View (view-local; sends nothing). Presenting
+// it is a separate, explicit action.
+function openForEditing(sceneId) {
+  if (editingSceneId === sceneId) return;
+  editingSceneId = sceneId;
+  selectedOverlayId = null;
+  resetView();
+  render();
+}
+
 // The server serves each Scene's images from its own folder; the client only
 // composes the URL from ids it already holds (it never touches disk).
 function bgUrl(campaignId, sceneId, file) {
@@ -144,12 +195,16 @@ const cameraRectPercents = rectPercents;
 function cameraFrame(cam, scene) {
   const p = cameraRectPercents(cam, scene);
   const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
-  const handles = ['nw', 'ne', 'sw', 'se', 'e', 'w']
-    .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
-    .join('');
+  // A locked Camera can't be dragged or resized: drop the handles and flag it so
+  // the pointerdown handler bows out (view-local lock, ticket criterion 6).
+  const handles = cameraLocked
+    ? ''
+    : ['nw', 'ne', 'sw', 'se', 'e', 'w']
+        .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
+        .join('');
   return `
-    <div class="camera" data-camera style="${style}">
-      <span class="cam-label">Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
+    <div class="camera${cameraLocked ? ' is-locked' : ''}" data-camera style="${style}">
+      <span class="cam-label">${cameraLocked ? '<span class="cam-lock" aria-hidden="true">🔒</span> ' : ''}Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
       ${handles}
     </div>`;
 }
@@ -157,12 +212,14 @@ function cameraFrame(cam, scene) {
 // --- rendering -------------------------------------------------------------
 
 function render() {
+  reconcileEditing();
   syncMeasureScene();
   syncPingScene();
   renderPresentStatus();
   renderStage();
   renderInspector();
   renderLibrary();
+  renderStatusbar();
 }
 
 // Measurements belong to the Scene on air and are cleared when it changes (spec,
@@ -170,12 +227,12 @@ function render() {
 // were shared, tell the Viewer to drop them too so re-presenting the old Scene
 // never brings its stale Measurements back.
 function syncMeasureScene() {
-  if (state.presentedSceneId === measureSceneId) return;
+  if (editingSceneId === measureSceneId) return;
   if (measureSceneId && measurements.some((m) => m.shared)) {
     sync.send({ type: 'measure/set', id: measureSceneId, measurements: [] });
   }
   measurements = [];
-  measureSceneId = state.presentedSceneId;
+  measureSceneId = editingSceneId;
 }
 
 // Pings belong to the Scene they were dropped on. When the presented Scene
@@ -184,11 +241,11 @@ function syncMeasureScene() {
 // air. The Viewer clears its own on the same state change (like Measurements), and
 // there's no shared "set" to retract: a Ping is fire-and-forget.
 function syncPingScene() {
-  if (state.presentedSceneId === pingSceneId) return;
+  if (editingSceneId === pingSceneId) return;
   for (const t of pingTimers.values()) clearTimeout(t);
   pingTimers.clear();
   pings = [];
-  pingSceneId = state.presentedSceneId;
+  pingSceneId = editingSceneId;
 }
 
 // The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
@@ -220,7 +277,7 @@ function measureLayer(scene) {
 // The committed Measurements plus, mid-draw, the shape being dragged — the layer's
 // full contents, rebuilt in place during a gesture and on every render.
 function measureItemsSvg() {
-  const grid = normalizeGrid((state.presentedSceneId && findScene(state.presentedSceneId))?.scene.grid);
+  const grid = normalizeGrid(editingScene()?.scene.grid);
   const items = measurements.map((m) => measurementSvg(grid, m));
   if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
   return items.join('');
@@ -238,7 +295,7 @@ function pingLayer(scene) {
 }
 
 function pingItemsSvg() {
-  const grid = normalizeGrid((state.presentedSceneId && findScene(state.presentedSceneId))?.scene.grid);
+  const grid = normalizeGrid(editingScene()?.scene.grid);
   return pings.map((p) => pingSvg(grid, p)).join('');
 }
 
@@ -273,13 +330,16 @@ function overlayEditLayer(scene) {
   return (scene.overlays ?? [])
     .map((raw) => {
       const o = normalizeOverlay(raw);
-      const selected = o.id === selectedOverlayId;
+      const locked = lockedOverlays.has(o.id);
+      const selected = o.id === selectedOverlayId && !locked;
       const p = rectPercents(o, scene.background);
       const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+      // A locked Overlay shows no handles and its frame ignores drags (guarded in
+      // the pointerdown handler) — pinned in place (ticket criterion 6).
       const handles = selected
         ? handleNames.map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`).join('')
         : '';
-      return `<div class="overlay-frame${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}"
+      return `<div class="overlay-frame${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${locked ? ' is-locked' : ''}"
                 data-overlay="${o.id}" style="${style}">${handles}</div>`;
     })
     .join('');
@@ -298,26 +358,36 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || ovDrag || fogDrag || measureDrag) return;
+  if (camDrag || ovDrag || fogDrag || measureDrag || panDrag) return;
 
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
-  if (!presented) {
+  const editing = editingScene();
+  if (!editing) {
     stageEl.innerHTML = `
       <div class="stage-card stage-card--empty">
-        <h1 class="stage-title">Nothing presented</h1>
-        <p class="hint">Pick a Scene in the library to put it on air. Open the
-          Viewer and drag it onto the projector.</p>
+        <h1 class="stage-title">No Scene selected</h1>
+        <p class="hint">Create a Campaign and a Scene in the library, then pick one
+          to edit it. When it's ready, put it on air to send it to the Viewer.</p>
       </div>`;
     return;
   }
 
-  const { scene, campaign } = presented;
+  const { scene, campaign } = editing;
+  const onAir = scene.id === state.presentedSceneId;
+  // A floating badge, top-left of the stage: whether the edited Scene is what
+  // players see, and the one-click way to put it there. Switching Scenes no longer
+  // presents them — this is the explicit hand-off (ticket criterion 1).
+  const badge = onAir
+    ? `<span class="stage-badge chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
+    : `<span class="stage-badge stage-badge--off">
+         <span class="muted">Editing · off air</span>
+         <button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>
+       </span>`;
   if (scene.background) {
     // The whole Scene shows on the DM View at the Scene's own aspect; over it the
     // DM frames a 16:9 Camera rectangle — drag its body to pan, its handles to
     // zoom. The frame is positioned as a percentage of Scene Space so it tracks
     // the map at any display size (spec, stories 24-27). Drop a new image (or use
-    // Replace) to swap the background.
+    // Replace, in the inspector) to swap the background.
     const { file, w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
     const editingOverlays = activeTool === 'overlays';
@@ -326,12 +396,14 @@ function renderStage() {
     const dropping = activeTool === 'ping';
     // Fog is a persistent layer above the grid and below the Camera frame (DESIGN
     // layer order); it renders in every tool. Only the Fog tool paints it, and then
-    // the Camera frame steps aside so the whole map is a paintable surface.
+    // the Camera frame steps aside so the whole map is a paintable surface. The Fog
+    // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       ${toolbar()}
+      ${badge}
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
@@ -341,20 +413,15 @@ function renderStage() {
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
         </div>
-        <div class="stage-scene-bar">
-          <span class="chip chip--presented">On air</span>
-          <span class="stage-scene-name">${esc(scene.name)}</span>
-          <span class="stage-dim" title="Scene Space">${w} × ${h} px</span>
-          <button class="btn btn--ghost" data-action="replace-bg">Replace background</button>
-        </div>
       </div>`;
+    applyView();
     if (scene.fog) ensureDmFog(scene, campaign);
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
       ${toolbar()}
+      ${badge}
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
-        <span class="chip chip--presented">On air</span>
         <h1 class="stage-title">Add a background</h1>
         <p class="hint">Drag an image here, or click to choose a file. Its pixel
           size sets this Scene's Scene Space.</p>
@@ -395,17 +462,25 @@ function renderCampaign(campaign) {
 
 function renderScene(scene, campaign) {
   const presented = scene.id === state.presentedSceneId;
+  const editing = scene.id === editingSceneId; // the row open on the stage right now
   // The thumbnail previews the Scene's background once it has one.
   const thumbStyle = scene.background
     ? ` style="background-image:url('${bgUrl(campaign.id, scene.id, scene.background.file)}')"`
     : '';
+  // Clicking the row opens the Scene for editing (view-local); the On-air chip is a
+  // separate control that presents it. aria-selected tracks the edit selection, the
+  // "On air" chip carries the presentation state.
   return `
-    <div class="scene${presented ? ' is-presented' : ''}" role="option" aria-selected="${presented}"
-         draggable="true" data-id="${scene.id}" data-action="present" tabindex="0">
+    <div class="scene${editing ? ' is-editing' : ''}${presented ? ' is-presented' : ''}" role="option" aria-selected="${editing}"
+         draggable="true" data-id="${scene.id}" data-action="edit" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       <span class="thumb"${thumbStyle}></span>
       <span class="meta"><span class="t">${esc(scene.name)}</span></span>
-      ${presented ? '<span class="chip chip--presented">On air</span>' : ''}
+      ${
+        presented
+          ? '<span class="chip chip--presented">On air</span>'
+          : `<button class="btn btn--ghost btn--icon go-live" data-action="go-live" data-id="${scene.id}" title="Put on air" aria-label="Put on air">📡</button>`
+      }
       <span class="row-actions">
         <button class="btn btn--ghost btn--icon" data-action="scene-rename" data-id="${scene.id}" title="Rename scene" aria-label="Rename scene">✎</button>
         <button class="btn btn--ghost btn--icon" data-action="scene-duplicate" data-id="${scene.id}" title="Duplicate scene" aria-label="Duplicate scene">⧉</button>
@@ -431,25 +506,87 @@ function renderInspector() {
     ping: { title: 'Ping', empty: 'ping on it' },
   };
   const tool = TOOL[activeTool] ?? TOOL.grid;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
-  if (!presented) {
+  const editing = editingScene();
+  if (!editing) {
     inspectorEl.innerHTML = `
       <div class="panel-head"><h2>${tool.title}</h2></div>
-      <p class="empty">Present a Scene to ${tool.empty}.</p>`;
+      <p class="empty">Pick a Scene in the library to ${tool.empty}.</p>`;
     return;
   }
   const panel =
     activeTool === 'overlays'
-      ? overlaysPanel(presented.scene, presented.campaign)
+      ? overlaysPanel(editing.scene, editing.campaign)
       : activeTool === 'fog'
-        ? fogControls(presented.scene)
+        ? fogControls(editing.scene)
         : activeTool === 'measure'
-          ? measureControls(presented.scene)
+          ? measureControls(editing.scene)
           : activeTool === 'ping'
-            ? pingControls(presented.scene)
-            : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
-  inspectorEl.innerHTML = panel;
+            ? pingControls(editing.scene)
+            : gridControls(normalizeGrid(editing.scene.grid), editing.scene);
+  // The Scene header sits above the tool panel: identity, On-air hand-off, the
+  // background picker, and the Camera lock — the scene-level settings that used to
+  // live on the stage now anchor the inspector (ticket criteria 5 & 6).
+  inspectorEl.innerHTML = sceneHeader(editing.scene, editing.campaign) + panel;
 }
+
+// The persistent Scene header for the inspector: name, Scene-Space dimensions, the
+// On-air state with a Put-on-air hand-off, the background thumbnail + Set/Replace,
+// and the Camera lock toggle.
+function sceneHeader(scene, campaign) {
+  const onAir = scene.id === state.presentedSceneId;
+  const bg = scene.background;
+  const dims = bg ? `${bg.w} × ${bg.h} px` : 'No background';
+  const thumb = bg
+    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
+    : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
+  return `
+    <div class="scene-head">
+      <div class="scene-head-top">
+        <div class="scene-head-id">
+          <span class="scene-head-name">${esc(scene.name)}</span>
+          <span class="scene-head-dim mono" title="Scene Space">${dims}</span>
+        </div>
+        ${
+          onAir
+            ? `<span class="chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
+            : `<button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>`
+        }
+      </div>
+      <div class="scene-head-bg">
+        ${thumb}
+        <button class="btn btn--ghost btn--sm scene-head-bgbtn" data-action="${bg ? 'replace-bg' : 'pick-bg'}">
+          ${bg ? 'Replace background' : 'Set background'}
+        </button>
+      </div>
+      <label class="scene-head-lock">
+        <span class="switch">
+          <input type="checkbox"${cameraLocked ? ' checked' : ''} data-camera-lock />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+        <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
+      </label>
+    </div>`;
+}
+
+// Scene-header actions: present the edited Scene, open the background picker, or
+// toggle the Camera lock. These live alongside the tool panels in the inspector.
+inspectorEl.addEventListener('click', (e) => {
+  const live = e.target.closest('[data-action="go-live"]');
+  if (live) {
+    sync.send({ type: 'present', sceneId: live.dataset.id });
+    return;
+  }
+  if (e.target.closest('.scene-head [data-action="pick-bg"], .scene-head [data-action="replace-bg"]')) {
+    filePicker.click();
+  }
+});
+
+inspectorEl.addEventListener('change', (e) => {
+  const lock = e.target.closest('[data-camera-lock]');
+  if (!lock) return;
+  cameraLocked = lock.checked;
+  renderStage(); // repaint the frame with/without handles
+});
 
 // The tools, in rail/keyboard order. Each has a mnemonic hotkey and a glyph for
 // the floating rail. Switching a tool is view-local — it selects the inspector's
@@ -515,7 +652,7 @@ window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
   const tool = TOOL_KEYS.get(e.key.toLowerCase());
-  if (!tool || !state.presentedSceneId) return;
+  if (!tool || !editingSceneId) return;
   e.preventDefault();
   setActiveTool(tool);
 });
@@ -548,13 +685,16 @@ function overlaysPanel(scene, campaign) {
 // buttons is the target array index the reorder moves it to.
 function overlayRow(o, i, count, campaign, scene) {
   const selected = o.id === selectedOverlayId;
+  const locked = lockedOverlays.has(o.id);
   const thumb = `background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')`;
   return `
-    <div class="ov-item${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-off'}"
+    <div class="ov-item${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-off'}${locked ? ' is-locked' : ''}"
          data-action="overlay-select" data-id="${o.id}" role="button" tabindex="0" aria-pressed="${selected}">
       <span class="th" style="${thumb}"></span>
       <span class="nm">Overlay <span class="z">z ${i + 1}</span></span>
       <span class="ov-actions">
+        <button class="btn btn--ghost btn--icon${locked ? ' is-on' : ''}" data-action="overlay-lock" data-id="${o.id}"
+                title="${locked ? 'Unlock — allow moving' : 'Lock in place'}" aria-label="Lock overlay in place" aria-pressed="${locked}">${locked ? '🔒' : '🔓'}</button>
         <button class="btn btn--ghost btn--icon" data-action="overlay-up" data-id="${o.id}" data-value="${i + 1}"
                 title="Bring forward" aria-label="Bring forward"${i === count - 1 ? ' disabled' : ''}>▲</button>
         <button class="btn btn--ghost btn--icon" data-action="overlay-down" data-id="${o.id}" data-value="${i - 1}"
@@ -730,7 +870,7 @@ function gridControls(g, scene) {
 // Send a partial Grid patch for the Presented Scene; the server normalizes,
 // persists and (since it is the Presented Scene) mirrors it to the Viewer.
 function sendGrid(patch) {
-  const id = state.presentedSceneId;
+  const id = editingSceneId;
   if (id) sync.send({ type: 'scene/set-grid', id, grid: patch });
 }
 
@@ -792,7 +932,7 @@ inspectorEl.addEventListener('input', (e) => {
 // --- overlays inspector -----------------------------------------------------
 
 function sendOverlay(message) {
-  const id = state.presentedSceneId;
+  const id = editingSceneId;
   if (id) sync.send({ ...message, id });
 }
 
@@ -811,6 +951,14 @@ inspectorEl.addEventListener('click', (e) => {
         selectedOverlayId = id;
         render();
       }
+      break;
+    case 'overlay-lock':
+      if (lockedOverlays.has(id)) lockedOverlays.delete(id);
+      else {
+        lockedOverlays.add(id);
+        if (selectedOverlayId === id) selectedOverlayId = null; // drop the handles
+      }
+      render();
       break;
     case 'overlay-up':
     case 'overlay-down':
@@ -877,7 +1025,11 @@ libraryEl.addEventListener('click', async (e) => {
   const { action, id, campaign } = actionEl.dataset;
 
   switch (action) {
-    case 'present':
+    case 'edit':
+      openForEditing(id);
+      break;
+    case 'go-live':
+      e.stopPropagation();
       sync.send({ type: 'present', sceneId: id });
       break;
     case 'new-scene': {
@@ -971,7 +1123,7 @@ document.body.appendChild(filePicker);
 filePicker.addEventListener('change', () => {
   const file = filePicker.files[0];
   filePicker.value = ''; // let the same file be picked again later
-  if (file) uploadBackground(state.presentedSceneId, file);
+  if (file) uploadBackground(editingSceneId, file);
 });
 
 // A second hidden input for adding Overlay images (the Overlays panel's + Add).
@@ -985,7 +1137,7 @@ document.body.appendChild(overlayPicker);
 overlayPicker.addEventListener('change', () => {
   const file = overlayPicker.files[0];
   overlayPicker.value = '';
-  if (file) uploadOverlay(state.presentedSceneId, file);
+  if (file) uploadOverlay(editingSceneId, file);
 });
 
 // Read the image's native pixel dimensions in the browser — this is the Scene
@@ -1034,9 +1186,12 @@ async function uploadOverlay(sceneId, file) {
   });
 }
 
-// Clicking the empty-stage drop zone or the Replace button opens the picker.
+// Clicking the empty-stage drop zone or the Replace button opens the picker; the
+// floating "Put on air" badge presents the edited Scene.
 stageEl.addEventListener('click', (e) => {
   if (e.target.closest('[data-action="pick-bg"], [data-action="replace-bg"]')) filePicker.click();
+  const live = e.target.closest('[data-action="go-live"]');
+  if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
 stageEl.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-action="pick-bg"]')) {
@@ -1052,7 +1207,7 @@ function draggingFiles(e) {
   return [...(e.dataTransfer?.types ?? [])].includes('Files');
 }
 stageEl.addEventListener('dragover', (e) => {
-  if (!state.presentedSceneId || !draggingFiles(e)) return;
+  if (!editingSceneId || !draggingFiles(e)) return;
   e.preventDefault();
   stageEl.classList.add('is-drop');
 });
@@ -1060,16 +1215,16 @@ stageEl.addEventListener('dragleave', (e) => {
   if (e.target === stageEl || !stageEl.contains(e.relatedTarget)) stageEl.classList.remove('is-drop');
 });
 stageEl.addEventListener('drop', (e) => {
-  if (!state.presentedSceneId || !draggingFiles(e)) return;
+  if (!editingSceneId || !draggingFiles(e)) return;
   e.preventDefault();
   stageEl.classList.remove('is-drop');
   const file = e.dataTransfer.files[0];
   if (!file) return;
   // With the Overlays tool open on a Scene that already has a background, a drop
   // adds an Overlay; otherwise it sets/replaces the background.
-  const scene = findScene(state.presentedSceneId)?.scene;
-  if (activeTool === 'overlays' && scene?.background) uploadOverlay(state.presentedSceneId, file);
-  else uploadBackground(state.presentedSceneId, file);
+  const scene = findScene(editingSceneId)?.scene;
+  if (activeTool === 'overlays' && scene?.background) uploadOverlay(editingSceneId, file);
+  else uploadBackground(editingSceneId, file);
 });
 
 // --- camera framing ---------------------------------------------------------
@@ -1086,9 +1241,10 @@ stageEl.addEventListener('drop', (e) => {
 let camSendScheduled = false; // rAF-coalesced send, so we emit at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
+  if (cameraLocked || isPanGesture(e)) return; // locked frame / stage pan takes over
   const cameraEl = e.target.closest('.camera');
   if (!cameraEl || !stageEl.contains(cameraEl)) return;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   if (!presented?.scene.background) return;
 
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
@@ -1153,6 +1309,188 @@ function sendCamera(drag) {
   sync.send({ type: 'scene/set-camera', id: drag.sceneId, camera: drag.cam });
 }
 
+// --- stage view: pan & zoom -------------------------------------------------
+
+// The DM's own pan/zoom of the map — a CSS transform on the Scene canvas, wholly
+// separate from the Camera (which frames the Viewer). Every pointer tool measures
+// against the live getBoundingClientRect(), which is post-transform, so zoom/pan
+// needs no other changes: the coordinate math holds at any scale (criterion 2).
+
+const statusbarEl = document.getElementById('statusbar');
+const sbPosEl = document.getElementById('sb-pos');
+const sbZoomEl = document.getElementById('zoom-pct');
+const fogCursorEl = document.getElementById('fog-cursor');
+
+function clampZoom(z) {
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+}
+
+// Reset to a fresh fit (zoom 1, no pan) — on Scene change and on the Fit control.
+function resetView() {
+  view.zoom = 1;
+  view.panX = 0;
+  view.panY = 0;
+  applyView();
+}
+
+// Paint the current transform onto the live canvas and refresh the zoom readout.
+function applyView() {
+  const c = stageEl.querySelector('[data-canvas]');
+  if (c) c.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
+  if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+}
+
+// Zoom while keeping the point under the cursor fixed. Measuring the canvas before
+// and after the scale (getBoundingClientRect is post-transform) lets us solve for
+// the pan that pins that same fractional point — origin-independent and exact.
+function zoomAt(clientX, clientY, nextZoom) {
+  const c = stageEl.querySelector('[data-canvas]');
+  const z = clampZoom(nextZoom);
+  if (!c) {
+    view.zoom = z;
+    return;
+  }
+  const before = c.getBoundingClientRect();
+  const fx = (clientX - before.left) / before.width;
+  const fy = (clientY - before.top) / before.height;
+  view.zoom = z;
+  applyView();
+  const after = c.getBoundingClientRect();
+  view.panX += clientX - (after.left + fx * after.width);
+  view.panY += clientY - (after.top + fy * after.height);
+  applyView();
+}
+
+// Zoom by a factor about the viewport centre (used by the +/- buttons).
+function zoomBy(factor) {
+  const c = stageEl.querySelector('[data-canvas]');
+  const r = c?.getBoundingClientRect();
+  if (!r) return;
+  zoomAt(r.left + r.width / 2, r.top + r.height / 2, view.zoom * factor);
+}
+
+// A pan gesture: middle-button, or Space held with the primary button. The tool
+// pointerdown handlers call this to bow out so a pan never paints or draws.
+function isPanGesture(e) {
+  return e.button === 1 || (spaceDown && e.button === 0);
+}
+
+// Wheel over the map zooms toward the cursor.
+stageEl.addEventListener(
+  'wheel',
+  (e) => {
+    if (!stageEl.querySelector('[data-canvas]')) return;
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, view.zoom * Math.exp(-e.deltaY * 0.0015));
+  },
+  { passive: false },
+);
+
+// Space arms the pan affordance (grab cursor); ignored while typing or on a button.
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'Space' || spaceDown) return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select, button, [role="button"]') || t.isContentEditable)) return;
+  spaceDown = true;
+  stageEl.classList.add('is-pan-ready');
+});
+window.addEventListener('keyup', (e) => {
+  if (e.code !== 'Space') return;
+  spaceDown = false;
+  stageEl.classList.remove('is-pan-ready');
+});
+
+// Middle-drag or Space+drag pans the stage.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isPanGesture(e) || !stageEl.querySelector('[data-canvas]')) return;
+  e.preventDefault();
+  panDrag = { startX: e.clientX, startY: e.clientY, panX: view.panX, panY: view.panY };
+  stageEl.classList.add('is-panning');
+  window.addEventListener('pointermove', onPanMove);
+  window.addEventListener('pointerup', onPanUp, { once: true });
+});
+function onPanMove(e) {
+  if (!panDrag) return;
+  view.panX = panDrag.panX + (e.clientX - panDrag.startX);
+  view.panY = panDrag.panY + (e.clientY - panDrag.startY);
+  applyView();
+}
+function onPanUp() {
+  window.removeEventListener('pointermove', onPanMove);
+  panDrag = null;
+  stageEl.classList.remove('is-panning');
+}
+
+document.getElementById('zoom-in')?.addEventListener('click', () => zoomBy(1.25));
+document.getElementById('zoom-out')?.addEventListener('click', () => zoomBy(1 / 1.25));
+document.getElementById('zoom-fit')?.addEventListener('click', resetView);
+sbZoomEl?.addEventListener('click', resetView);
+
+// --- status bar & fog cursor ------------------------------------------------
+
+// The stage's bottom strip shows the cursor's Scene-Space pixel position and the
+// zoom controls; it's only relevant once a Scene with a background is on the stage.
+function renderStatusbar() {
+  if (statusbarEl) statusbarEl.hidden = !editingScene()?.scene.background;
+  if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+  if (activeTool !== 'fog' && fogCursorEl) fogCursorEl.hidden = true;
+}
+
+// Track the cursor over the map: read out its Scene-Space position (criterion 3)
+// and drive the Fog brush ring (criterion 7).
+stageEl.addEventListener('pointermove', (e) => {
+  const scene = editingScene()?.scene.background;
+  const canvas = stageEl.querySelector('[data-canvas]');
+  if (!scene || !canvas) {
+    if (sbPosEl) sbPosEl.textContent = '—';
+    updateFogCursor(null);
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const inside =
+    e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  if (sbPosEl) {
+    const p = inside ? scenePoint(rect, scene, e.clientX, e.clientY) : null;
+    sbPosEl.textContent = p ? `${Math.round(p.x)}, ${Math.round(p.y)}` : '—';
+  }
+  updateFogCursor(inside ? { rect, x: e.clientX, y: e.clientY, scene } : null);
+});
+stageEl.addEventListener('pointerleave', () => {
+  if (sbPosEl) sbPosEl.textContent = '—';
+  updateFogCursor(null);
+});
+
+// A ring that tracks the pointer over the map at the true brush radius (scaled to
+// the on-screen size of Scene Space), tinted for reveal vs hide — the DM sees
+// exactly what the next stamp covers. Fixed-positioned, so the stage transform
+// doesn't distort it.
+function updateFogCursor(at) {
+  if (!fogCursorEl) return;
+  if (activeTool !== 'fog' || !at) {
+    fogCursorEl.hidden = true;
+    return;
+  }
+  const scale = at.rect.width / at.scene.w; // Scene px → screen px at current zoom
+  const d = fogBrush.size * 2 * scale;
+  fogCursorEl.hidden = false;
+  fogCursorEl.classList.toggle('is-hide', fogBrush.mode === 'hide');
+  fogCursorEl.style.width = `${d}px`;
+  fogCursorEl.style.height = `${d}px`;
+  fogCursorEl.style.left = `${at.x}px`;
+  fogCursorEl.style.top = `${at.y}px`;
+}
+
+// --- library collapse -------------------------------------------------------
+
+// Fold the Campaign/Scene rail away to give the stage more room; a slim tab brings
+// it back (criterion 4). View-local, like the other DM-window preferences.
+function setLibraryCollapsed(collapsedNext) {
+  libraryCollapsed = collapsedNext;
+  document.querySelector('.app')?.classList.toggle('library-collapsed', libraryCollapsed);
+}
+document.getElementById('library-collapse')?.addEventListener('click', () => setLibraryCollapsed(true));
+document.getElementById('library-expand')?.addEventListener('click', () => setLibraryCollapsed(false));
+
 // --- overlay placement ------------------------------------------------------
 
 // With the Overlays tool open, the DM moves an overlay by dragging its frame body
@@ -1166,13 +1504,14 @@ function sendCamera(drag) {
 let ovSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'overlays') return;
+  if (activeTool !== 'overlays' || isPanGesture(e)) return;
   const frameEl = e.target.closest('.overlay-frame');
   if (!frameEl || !stageEl.contains(frameEl)) return;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const overlayId = frameEl.dataset.overlay;
+  if (lockedOverlays.has(overlayId)) return; // pinned in place (view-local lock)
+  const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background) return;
-  const overlayId = frameEl.dataset.overlay;
   const ov = (scene.overlays ?? []).map(normalizeOverlay).find((o) => o.id === overlayId);
   if (!ov) return;
 
@@ -1364,11 +1703,11 @@ function flushFogStamps() {
 }
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'fog') return;
+  if (activeTool !== 'fog' || isPanGesture(e)) return;
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a paint
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background || !scene.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return;
 
@@ -1426,7 +1765,7 @@ function pushFogUndo(sceneId) {
 // and persist the restored mask so the Viewer re-syncs to it. Returns whether an
 // undo actually happened, so the key handler only swallows Ctrl-Z when it did.
 function undoFog() {
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return false;
   let entry = null;
@@ -1457,7 +1796,7 @@ window.addEventListener('keydown', (e) => {
 // A Fog stroke relayed from another DM window (the server never echoes our own):
 // replay it into our live mask so both windows stay in step.
 function onRelayedFogStroke(msg) {
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   if (!presented?.scene.background || msg.id !== presented.scene.id) return;
   if (!dmFog.mask || dmFog.sceneId !== presented.scene.id) return;
   for (const stamp of msg.stamps ?? []) {
@@ -1500,7 +1839,7 @@ inspectorEl.addEventListener('click', (e) => {
 // touches the store, the server just relays it (like a Fog stroke). DM-only
 // Measurements are never included, so they never leave the DM View (spec, story 43).
 function broadcastSharedMeasurements() {
-  const id = state.presentedSceneId;
+  const id = editingSceneId;
   if (!id) return;
   const shared = measurements.filter((m) => m.shared).map((m) => normalizeMeasurement(m));
   sync.send({ type: 'measure/set', id, measurements: shared });
@@ -1518,11 +1857,11 @@ function paintMeasureLayer() {
 // adds it to the list (and, if shared, broadcasts the set). A zero-size draw (a
 // click that never moved) commits nothing.
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'measure') return;
+  if (activeTool !== 'measure' || isPanGesture(e)) return;
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a draw
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background) return;
 
@@ -1580,11 +1919,11 @@ window.addEventListener('keydown', (e) => {
 // spot, then auto-expires. We append the new ring to the layer in place rather than
 // re-rendering, so a second ping doesn't restart the first one's animation.
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'ping') return;
+  if (activeTool !== 'ping' || isPanGesture(e)) return;
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a ping drop
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
-  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background) return;
 
@@ -1600,7 +1939,7 @@ stageEl.addEventListener('pointerdown', (e) => {
 // relays it to the Viewer, never persisting it), append its ring to the layer, and
 // arm its expiry so it vanishes on both screens after the same couple of seconds.
 function dropPing(at) {
-  const sceneId = state.presentedSceneId;
+  const sceneId = editingSceneId;
   if (!sceneId) return;
   const grid = normalizeGrid(findScene(sceneId)?.scene.grid);
   const ping = normalizePing({ id: crypto.randomUUID(), at });
