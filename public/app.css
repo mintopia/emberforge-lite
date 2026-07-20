@@ -781,22 +781,28 @@ body {
 /* The Camera frame: an ember rectangle that dims everything outside it (a huge
    spread shadow), so the DM reads at a glance what players will and won't see.
    Its body pans; the handles zoom. Positioned in % of Scene Space by the client. */
+/* The Camera frame and its chrome are counter-scaled by 1/zoom (var(--zoom), set on
+   the canvas) so the border stays a hairline and the handles stay a constant
+   grab size no matter how far the DM zooms the map in or out. */
 .camera {
   position: absolute;
   box-sizing: border-box;
-  border: 2px solid var(--ember-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--ember-bright);
   box-shadow:
     0 0 0 100vmax oklch(0 0 0 / 0.45),
     0 0 18px var(--ember-glow) inset;
-  border-radius: 3px;
+  border-radius: calc(3px / var(--zoom, 1));
   cursor: move;
   touch-action: none; /* pointer drags shouldn't scroll/zoom the page */
 }
 
 .camera .cam-label {
   position: absolute;
-  top: -26px;
-  left: -2px;
+  bottom: 100%;
+  left: 0;
+  margin-bottom: calc(4px / var(--zoom, 1));
+  transform: scale(calc(1 / var(--zoom, 1)));
+  transform-origin: left bottom;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -817,22 +823,25 @@ body {
   color: var(--ink);
 }
 
+/* Handles are counter-scaled to a constant screen size, and pinned to their
+   corner/edge by centering on it with translate percentages (of their own size),
+   so shrinking or growing them never nudges them off the frame. */
 .camera .handle {
   position: absolute;
-  width: 12px;
-  height: 12px;
+  width: calc(12px / var(--zoom, 1));
+  height: calc(12px / var(--zoom, 1));
   background: var(--ember-bright);
-  border: 2px solid var(--bg);
-  border-radius: 2px;
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: calc(2px / var(--zoom, 1));
   touch-action: none;
 }
 
-.camera .handle.nw { top: -7px; left: -7px; cursor: nwse-resize; }
-.camera .handle.ne { top: -7px; right: -7px; cursor: nesw-resize; }
-.camera .handle.sw { bottom: -7px; left: -7px; cursor: nesw-resize; }
-.camera .handle.se { bottom: -7px; right: -7px; cursor: nwse-resize; }
-.camera .handle.e { top: 50%; right: -7px; transform: translateY(-50%); cursor: ew-resize; }
-.camera .handle.w { top: 50%; left: -7px; transform: translateY(-50%); cursor: ew-resize; }
+.camera .handle.nw { top: 0; left: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
+.camera .handle.ne { top: 0; right: 0; transform: translate(50%, -50%); cursor: nesw-resize; }
+.camera .handle.sw { bottom: 0; left: 0; transform: translate(-50%, 50%); cursor: nesw-resize; }
+.camera .handle.se { bottom: 0; right: 0; transform: translate(50%, 50%); cursor: nwse-resize; }
+.camera .handle.e { top: 50%; right: 0; transform: translate(50%, -50%); cursor: ew-resize; }
+.camera .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
 
 /* A floating strip over the map: what's on air, its Scene Space, and Replace. */
 .stage-scene-bar {
@@ -1282,11 +1291,13 @@ body {
 
 /* The transparent edit frame over each overlay: hairline bound for all, ember for
    the selected one, with resize handles. Its body pans; the handles scale. */
+/* Overlay edit chrome counter-scales with the map like the Camera's, so its frame
+   and handles stay hairline-thin and grabbable at any zoom. */
 .overlay-frame {
   position: absolute;
   box-sizing: border-box;
-  border: 1px solid var(--border-strong);
-  border-radius: 2px;
+  border: calc(1px / var(--zoom, 1)) solid var(--border-strong);
+  border-radius: calc(2px / var(--zoom, 1));
   cursor: move;
   touch-action: none;
 }
@@ -1296,28 +1307,28 @@ body {
 }
 
 .overlay-frame.is-selected {
-  border: 2px solid var(--ember-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--ember-bright);
   box-shadow: 0 0 12px var(--ember-glow) inset;
 }
 
 .overlay-frame .handle {
   position: absolute;
-  width: 12px;
-  height: 12px;
+  width: calc(12px / var(--zoom, 1));
+  height: calc(12px / var(--zoom, 1));
   background: var(--ember-bright);
-  border: 2px solid var(--bg);
-  border-radius: 2px;
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: calc(2px / var(--zoom, 1));
   touch-action: none;
 }
 
-.overlay-frame .handle.nw { top: -7px; left: -7px; cursor: nwse-resize; }
-.overlay-frame .handle.ne { top: -7px; right: -7px; cursor: nesw-resize; }
-.overlay-frame .handle.sw { bottom: -7px; left: -7px; cursor: nesw-resize; }
-.overlay-frame .handle.se { bottom: -7px; right: -7px; cursor: nwse-resize; }
-.overlay-frame .handle.e { top: 50%; right: -7px; transform: translateY(-50%); cursor: ew-resize; }
-.overlay-frame .handle.w { top: 50%; left: -7px; transform: translateY(-50%); cursor: ew-resize; }
-.overlay-frame .handle.n { left: 50%; top: -7px; transform: translateX(-50%); cursor: ns-resize; }
-.overlay-frame .handle.s { left: 50%; bottom: -7px; transform: translateX(-50%); cursor: ns-resize; }
+.overlay-frame .handle.nw { top: 0; left: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
+.overlay-frame .handle.ne { top: 0; right: 0; transform: translate(50%, -50%); cursor: nesw-resize; }
+.overlay-frame .handle.sw { bottom: 0; left: 0; transform: translate(-50%, 50%); cursor: nesw-resize; }
+.overlay-frame .handle.se { bottom: 0; right: 0; transform: translate(50%, 50%); cursor: nwse-resize; }
+.overlay-frame .handle.e { top: 50%; right: 0; transform: translate(50%, -50%); cursor: ew-resize; }
+.overlay-frame .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
+.overlay-frame .handle.n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
+.overlay-frame .handle.s { left: 50%; bottom: 0; transform: translate(-50%, 50%); cursor: ns-resize; }
 
 /* --- Viewer ----------------------------------------------------------------- */
 
@@ -1396,7 +1407,10 @@ body.viewer {
 .measure circle,
 .measure rect {
   vector-effect: non-scaling-stroke;
-  stroke-width: 3;
+  /* non-scaling-stroke fixes the width in the SVG's pixel space; dividing by the
+     DM zoom counters the canvas transform, so the ruler holds ~3px on screen at
+     any zoom (var(--zoom) is unset on the Viewer, so it stays plain 3px there). */
+  stroke-width: calc(3 / var(--zoom, 1));
   stroke-linejoin: round;
   stroke-linecap: round;
 }
@@ -1446,6 +1460,11 @@ body.viewer {
   stroke: oklch(0.16 0.005 45 / 0.9);
   stroke-width: 5px;
   paint-order: stroke fill;
+  /* Counter-scale the label glyphs about their anchor so the readout stays a
+     constant on-screen size as the map zooms (fill-box keeps it centred). */
+  transform: scale(calc(1 / var(--zoom, 1)));
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 .measure--shared .measure-label {

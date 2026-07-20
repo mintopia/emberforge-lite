@@ -1354,9 +1354,15 @@ function resetView() {
 }
 
 // Paint the current transform onto the live canvas and refresh the zoom readout.
+// `--zoom` is published so the chrome layered over the map (the Camera frame, its
+// grab handles, and Measurement rulers) can counter-scale by 1/zoom in CSS and
+// hold a constant on-screen size at any zoom.
 function applyView() {
   const c = stageEl.querySelector('[data-canvas]');
-  if (c) c.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
+  if (c) {
+    c.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
+    c.style.setProperty('--zoom', String(view.zoom));
+  }
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
 }
 

@@ -51,3 +51,13 @@ already supports editing a non-presented Scene — see `server/index.js:431`).
   the existing middle-drag / Space+drag). The map shows a grab cursor.
 - **Colour**: switch toggles are ember (were azure); Measurement rulers brightened
   (thicker stroke + glow, brighter labels) — ember for DM-only, azure for shared.
+
+## Follow-ups (round 3)
+- **Zoom-stable chrome.** The DM view zoom is one CSS `scale()` on the canvas, so
+  chrome layered over the map used to balloon/shrink with it (a grab handle went
+  12px → 29px at 244%). `applyView` now publishes `--zoom` on the canvas and the
+  Camera frame border, its grab handles, the Overlay edit handles, and the
+  Measurement ruler strokes + labels counter-scale by `calc(… / var(--zoom))` to
+  hold a constant on-screen size. Handles re-centre on their corner via translate
+  percentages so resizing them never nudges them off the frame. `var(--zoom, 1)`
+  fallback leaves the Viewer (no DM zoom) untouched.
