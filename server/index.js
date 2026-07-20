@@ -7,12 +7,13 @@
 
 import { createServer as createHttpServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, normalize } from 'node:path';
 import { WebSocketServer } from 'ws';
 
 import { Store } from './store.js';
-import { createPersistence } from './persistence.js';
+import { createPersistence, createAssetStore } from './persistence.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
@@ -25,8 +26,26 @@ const CONTENT_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.ico': 'image/x-icon',
 };
+
+// Background images the DM may upload, and the extension each is stored with.
+// Kept small and explicit (spec minimalism): the raster formats browsers decode
+// natively so the Viewer and DM View can render them with a plain <img>.
+const IMAGE_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+// A generous ceiling on an uploaded background so a stray huge request can't
+// exhaust memory; real battlemaps are comfortably under this.
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 function contentTypeFor(filePath) {
   const dot = filePath.lastIndexOf('.');
@@ -57,14 +76,64 @@ async function serveStatic(req, res) {
   }
 }
 
+function sendJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(payload));
+}
+
+// Buffer a request body up to `limit` bytes; reject (and abort the socket) if it
+// overflows, so an oversized upload can't grow our memory without bound.
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        const err = new Error('payload too large');
+        err.code = 'TOO_LARGE';
+        req.destroy();
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+// Find a scene and the campaign that owns it in a state snapshot — the server's
+// read-side twin of the store's private locateScene, used to route an upload to
+// the right on-disk Scene folder.
+function locateSceneInState(state, sceneId) {
+  for (const campaign of state.campaigns) {
+    const scene = campaign.scenes.find((s) => s.id === sceneId);
+    if (scene) return { campaign, scene };
+  }
+  return null;
+}
+
+// After a `scene/duplicate` applies, find the fresh copy: the reducer inserts it
+// immediately after the original within the same campaign. Returns the copy's id
+// and its campaign id (so its asset folder can be cloned), or null.
+function duplicatedScene(state, originalId) {
+  for (const campaign of state.campaigns) {
+    const i = campaign.scenes.findIndex((s) => s.id === originalId);
+    if (i !== -1 && campaign.scenes[i + 1]) {
+      return { id: campaign.scenes[i + 1].id, campaignId: campaign.id };
+    }
+  }
+  return null;
+}
+
 // Build the server without starting it, so tests can drive it on an ephemeral
 // port. Returns a small handle: `listen(port)` resolves to the bound port,
 // `close()` shuts everything down, and `store` exposes the state for assertions.
 //
 // `onChange(state)` fires after every applied change, before the broadcast — the
 // server uses it to autosave to disk; tests can inject their own or omit it.
-export function createServer({ store = new Store(), onChange } = {}) {
-  const http = createHttpServer(serveStatic);
+export function createServer({ store = new Store(), onChange, assets } = {}) {
+  const http = createHttpServer(handleRequest);
   const wss = new WebSocketServer({ server: http, path: '/ws' });
 
   function send(client, message) {
@@ -77,12 +146,106 @@ export function createServer({ store = new Store(), onChange } = {}) {
     for (const client of wss.clients) send(client, message);
   }
 
+  // Push the current library to every connected DM View and Viewer, and autosave
+  // it — the single path every applied change (from a socket message or an image
+  // upload) funnels through so the on-disk library and all windows stay in step.
+  function commit(nextState) {
+    onChange?.(nextState);
+    broadcast({ type: 'state', state: nextState });
+  }
+
+  function handleRequest(req, res) {
+    const url = req.url ?? '/';
+    if (url.startsWith('/api/')) return handleApi(req, res);
+    if (url.startsWith('/assets/')) return serveAsset(req, res);
+    return serveStatic(req, res);
+  }
+
+  // Data endpoints beyond what the WebSocket carries. Image bytes are binary and
+  // large, so a background upload is a plain HTTP POST rather than a socket frame;
+  // the resulting state change still flows back over the socket like any other.
+  function handleApi(req, res) {
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+    // POST /api/scenes/:sceneId/background — replace a Scene's background image.
+    const m = pathname.match(/^\/api\/scenes\/([^/]+)\/background$/);
+    if (m && req.method === 'POST') {
+      return uploadBackground(req, res, decodeURIComponent(m[1]), searchParams);
+    }
+    sendJson(res, 404, { error: 'not found' });
+  }
+
+  async function uploadBackground(req, res, sceneId, params) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return sendJson(res, 404, { error: 'unknown scene' });
+
+    const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    const ext = IMAGE_EXT[mime];
+    if (!ext) return sendJson(res, 415, { error: 'unsupported image type' });
+
+    const w = Number(params.get('w'));
+    const h = Number(params.get('h'));
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      return sendJson(res, 400, { error: 'missing or invalid image dimensions' });
+    }
+
+    let body;
+    try {
+      body = await readBody(req, MAX_UPLOAD_BYTES);
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: err.message });
+    }
+    if (body.length === 0) return sendJson(res, 400, { error: 'empty upload' });
+
+    const campaignId = located.campaign.id;
+    const previous = located.scene.background?.file ?? null;
+    // A fresh filename per upload means replacing a background can never be masked
+    // by a cached URL — the client fetches a genuinely new path.
+    const filename = `bg-${randomUUID().slice(0, 8)}.${ext}`;
+    await assets.save(campaignId, sceneId, filename, body);
+
+    const background = { file: filename, w: Math.round(w), h: Math.round(h), mime };
+    const nextState = store.apply({ type: 'scene/set-background', id: sceneId, background });
+    if (!nextState) {
+      // The scene vanished between our lookup and the apply (or bad metadata):
+      // don't leave the just-written orphan behind.
+      await assets.remove(campaignId, sceneId, filename);
+      return sendJson(res, 409, { error: 'could not set background' });
+    }
+
+    commit(nextState);
+    // Only now retire the old image — after the new state is the source of truth.
+    if (previous && previous !== filename) await assets.remove(campaignId, sceneId, previous);
+
+    sendJson(res, 200, { ok: true, background });
+  }
+
+  async function serveAsset(req, res) {
+    if (!assets) return sendJson(res, 404, { error: 'not found' });
+    const { pathname } = new URL(req.url, 'http://localhost');
+    // /assets/:campaignId/:sceneId/:filename
+    const parts = pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    if (parts.length !== 4) return sendJson(res, 404, { error: 'not found' });
+    const [, campaignId, sceneId, filename] = parts;
+    const path = assets.resolve(campaignId, sceneId, filename);
+    if (!path) return sendJson(res, 404, { error: 'not found' });
+    try {
+      const body = await readFile(path);
+      res
+        .writeHead(200, { 'Content-Type': contentTypeFor(path), 'Cache-Control': 'no-cache' })
+        .end(body);
+    } catch {
+      sendJson(res, 404, { error: 'not found' });
+    }
+  }
+
   wss.on('connection', (socket) => {
     // On connect/reconnect the server hands over the full current state, so a
     // freshly loaded DM View or Viewer restores exactly (spec, story 46).
     send(socket, { type: 'state', state: store.getState() });
 
-    socket.on('message', (data) => {
+    socket.on('message', async (data) => {
       let message;
       try {
         message = JSON.parse(data.toString());
@@ -90,18 +253,22 @@ export function createServer({ store = new Store(), onChange } = {}) {
         return; // ignore malformed frames
       }
       const nextState = store.apply(message);
-      if (nextState) {
-        // Autosave every persistent change before telling clients about it, so
-        // the on-disk library never lags behind what players are seeing.
-        onChange?.(nextState);
-        // The library is DM-facing metadata; one broadcast keeps every DM View
-        // in sync. The Viewer derives its output purely from the Presented
-        // Scene (see viewer.html), so a state frame from editing a non-presented
-        // Scene leaves the Viewer's rendering unchanged — the spec's "editing a
-        // non-presented Scene broadcasts nothing" concerns renderable Scene
-        // edits (camera, fog, overlays), which arrive with those later tickets.
-        broadcast({ type: 'state', state: nextState });
+      if (!nextState) return;
+
+      // Duplicating a Scene must bring its asset folder along, or the copy's
+      // background (which reuses the original's filename) would resolve to
+      // nothing. Do this before the broadcast so the copied file is on disk by
+      // the time any window renders the new Scene.
+      if (message.type === 'scene/duplicate' && assets) {
+        const copy = duplicatedScene(nextState, message.id);
+        if (copy) await assets.copyScene(copy.campaignId, message.id, copy.id);
       }
+
+      // Autosave then broadcast. The library is DM-facing metadata; one broadcast
+      // keeps every DM View in sync. The Viewer derives its output purely from the
+      // Presented Scene, so a state frame from editing a non-presented Scene
+      // leaves its rendering unchanged.
+      commit(nextState);
     });
   });
 
@@ -135,8 +302,13 @@ if (isMain) {
   // Restore the library from disk, then persist every change through the same
   // handle (autosave). This is the whole of ADR-0001's "survives a restart".
   const persistence = createPersistence(DATA_DIR);
+  const assets = createAssetStore(DATA_DIR);
   const store = new Store(await persistence.load());
-  const server = createServer({ store, onChange: (state) => persistence.save(state) });
+  const server = createServer({
+    store,
+    onChange: (state) => persistence.save(state),
+    assets,
+  });
 
   server.listen(port, host).then((bound) => {
     console.log(`EmberForge Lite — DM View: http://${host}:${bound}/`);

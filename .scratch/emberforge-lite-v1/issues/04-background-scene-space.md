@@ -4,9 +4,9 @@
 
 **Blocked by:** 03.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Drag-drop or file-pick a background; the image is copied into the Scene's storage on disk and persists across restart.
-- [ ] Replacing the background updates the Scene.
-- [ ] Scene Space equals the background's native pixel dimensions.
-- [ ] The Viewer renders the Presented Scene's background.
+- [x] Drag-drop or file-pick a background; the image is copied into the Scene's storage on disk and persists across restart.
+- [x] Replacing the background updates the Scene.
+- [x] Scene Space equals the background's native pixel dimensions.
+- [x] The Viewer renders the Presented Scene's background.

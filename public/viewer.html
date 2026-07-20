@@ -10,31 +10,49 @@
   <body class="viewer">
     <!-- Pure output surface: no controls of its own, so a stray click or key on
          the shared screen can't change what players see (spec, story 45). It
-         renders the Presented Scene; for this ticket that's the Scene's name,
-         and later tickets replace it with the framed map. -->
-    <div class="viewer-note viewer-empty" id="scene">Waiting for the DM…</div>
+         renders the Presented Scene's background filling the screen. Camera
+         framing (the 16:9 crop) arrives in a later ticket; for now the whole
+         background is shown. -->
+    <div class="viewer-stage" id="stage">
+      <div class="viewer-note viewer-empty">Waiting for the DM…</div>
+    </div>
 
     <script type="module">
       import { connectSync } from "./sync.js";
 
-      const sceneEl = document.getElementById("scene");
+      const stageEl = document.getElementById("stage");
 
-      function presentedName(state) {
-        if (!state.presentedSceneId) return "";
+      function presented(state) {
+        if (!state.presentedSceneId) return null;
         for (const c of state.campaigns ?? []) {
           const scene = c.scenes.find((s) => s.id === state.presentedSceneId);
-          if (scene) return scene.name;
+          if (scene) return { scene, campaign: c };
         }
-        return "";
+        return null;
       }
 
-      connectSync({
-        onState(state) {
-          const name = presentedName(state);
-          sceneEl.textContent = name === "" ? "Waiting for the DM…" : name;
-          sceneEl.classList.toggle("viewer-empty", name === "");
-        },
-      });
+      function esc(text) {
+        return String(text).replace(
+          /[&<>"']/g,
+          (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]),
+        );
+      }
+
+      function render(state) {
+        const p = presented(state);
+        if (p && p.scene.background) {
+          const { file } = p.scene.background;
+          const url = `/assets/${p.campaign.id}/${p.scene.id}/${encodeURIComponent(file)}`;
+          stageEl.innerHTML = `<img class="viewer-bg" src="${url}" alt="" />`;
+        } else if (p) {
+          // Presented but not yet given a background.
+          stageEl.innerHTML = `<div class="viewer-note viewer-empty">Preparing ${esc(p.scene.name)}…</div>`;
+        } else {
+          stageEl.innerHTML = `<div class="viewer-note viewer-empty">Waiting for the DM…</div>`;
+        }
+      }
+
+      connectSync({ onState: render });
     </script>
   </body>
 </html>

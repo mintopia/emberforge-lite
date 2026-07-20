@@ -43,6 +43,12 @@ function findScene(sceneId) {
   return null;
 }
 
+// The server serves each Scene's images from its own folder; the client only
+// composes the URL from ids it already holds (it never touches disk).
+function bgUrl(campaignId, sceneId, file) {
+  return `/assets/${campaignId}/${sceneId}/${encodeURIComponent(file)}`;
+}
+
 // --- rendering -------------------------------------------------------------
 
 function render() {
@@ -61,22 +67,39 @@ function renderPresentStatus() {
 
 function renderStage() {
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
-  if (presented) {
-    stageEl.innerHTML = `
-      <div class="stage-card">
-        <span class="chip chip--presented">On air</span>
-        <h1 class="stage-title">${esc(presented.scene.name)}</h1>
-        <p class="stage-sub">from ${esc(presented.campaign.name)}</p>
-        <p class="hint">This Scene is mirrored to the Viewer. Backgrounds, camera,
-          grid and fog arrive in later tickets — for now the Viewer shows the
-          Presented Scene's name.</p>
-      </div>`;
-  } else {
+  if (!presented) {
     stageEl.innerHTML = `
       <div class="stage-card stage-card--empty">
         <h1 class="stage-title">Nothing presented</h1>
         <p class="hint">Pick a Scene in the library to put it on air. Open the
           Viewer and drag it onto the projector.</p>
+      </div>`;
+    return;
+  }
+
+  const { scene, campaign } = presented;
+  if (scene.background) {
+    // The Presented Scene's background fills the stage; its native pixel size is
+    // the Scene Space. Drop a new image (or use Replace) to swap it.
+    const { file, w, h } = scene.background;
+    stageEl.innerHTML = `
+      <div class="stage-scene">
+        <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" />
+        <div class="stage-scene-bar">
+          <span class="chip chip--presented">On air</span>
+          <span class="stage-scene-name">${esc(scene.name)}</span>
+          <span class="stage-dim" title="Scene Space">${w} × ${h} px</span>
+          <button class="btn btn--ghost" data-action="replace-bg">Replace background</button>
+        </div>
+      </div>`;
+  } else {
+    // No background yet: the stage is the drop target for adding one.
+    stageEl.innerHTML = `
+      <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
+        <span class="chip chip--presented">On air</span>
+        <h1 class="stage-title">Add a background</h1>
+        <p class="hint">Drag an image here, or click to choose a file. Its pixel
+          size sets this Scene's Scene Space.</p>
       </div>`;
   }
 }
@@ -93,7 +116,7 @@ function renderLibrary() {
 
 function renderCampaign(campaign) {
   const open = collapsed.has(campaign.id) ? '' : ' open';
-  const scenes = campaign.scenes.map((s) => renderScene(s)).join('');
+  const scenes = campaign.scenes.map((s) => renderScene(s, campaign)).join('');
   return `
     <details class="campaign"${open} draggable="true" data-campaign="${campaign.id}">
       <summary>
@@ -112,13 +135,17 @@ function renderCampaign(campaign) {
     </details>`;
 }
 
-function renderScene(scene) {
+function renderScene(scene, campaign) {
   const presented = scene.id === state.presentedSceneId;
+  // The thumbnail previews the Scene's background once it has one.
+  const thumbStyle = scene.background
+    ? ` style="background-image:url('${bgUrl(campaign.id, scene.id, scene.background.file)}')"`
+    : '';
   return `
     <div class="scene${presented ? ' is-presented' : ''}" role="option" aria-selected="${presented}"
          draggable="true" data-id="${scene.id}" data-action="present" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
-      <span class="thumb"></span>
+      <span class="thumb"${thumbStyle}></span>
       <span class="meta"><span class="t">${esc(scene.name)}</span></span>
       ${presented ? '<span class="chip chip--presented">On air</span>' : ''}
       <span class="row-actions">
@@ -201,6 +228,86 @@ document.querySelector('[data-action="new-campaign"]').addEventListener('click',
 
 document.getElementById('open-viewer').addEventListener('click', () => {
   window.open('viewer.html', 'emberforge-viewer', 'width=1280,height=720');
+});
+
+// --- background upload ------------------------------------------------------
+
+// The DM sets a Scene's background by dropping an image on the stage or picking a
+// file. Image bytes are too big for the WebSocket, so this POSTs them to the
+// server, which copies the file into the Scene's folder and broadcasts the new
+// Scene state — the stage and Viewer then re-render from that, source-of-truth
+// style. The background always applies to the Presented Scene (what the stage
+// shows). One shared hidden input backs both the empty-stage and Replace pickers.
+const filePicker = document.createElement('input');
+filePicker.type = 'file';
+filePicker.accept = 'image/*';
+filePicker.hidden = true;
+document.body.appendChild(filePicker);
+
+filePicker.addEventListener('change', () => {
+  const file = filePicker.files[0];
+  filePicker.value = ''; // let the same file be picked again later
+  if (file) uploadBackground(state.presentedSceneId, file);
+});
+
+// Read the image's native pixel dimensions in the browser — this is the Scene
+// Space the server records. createImageBitmap decodes every format we accept.
+async function imageSize(file) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    return { w: bitmap.width, h: bitmap.height };
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+async function uploadBackground(sceneId, file) {
+  if (!sceneId || !file || !file.type.startsWith('image/')) return;
+  let size;
+  try {
+    size = await imageSize(file);
+  } catch {
+    return; // an undecodable file just does nothing
+  }
+  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/background?w=${size.w}&h=${size.h}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type },
+    body: file,
+  });
+  // No local state change: the server's broadcast re-renders the stage/thumb.
+}
+
+// Clicking the empty-stage drop zone or the Replace button opens the picker.
+stageEl.addEventListener('click', (e) => {
+  if (e.target.closest('[data-action="pick-bg"], [data-action="replace-bg"]')) filePicker.click();
+});
+stageEl.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-action="pick-bg"]')) {
+    e.preventDefault();
+    filePicker.click();
+  }
+});
+
+// Drag-and-drop an image file anywhere on the stage to set/replace the Presented
+// Scene's background. Only reacts to a file drag (not internal library reorders)
+// and only when something is presented to receive it.
+function draggingFiles(e) {
+  return [...(e.dataTransfer?.types ?? [])].includes('Files');
+}
+stageEl.addEventListener('dragover', (e) => {
+  if (!state.presentedSceneId || !draggingFiles(e)) return;
+  e.preventDefault();
+  stageEl.classList.add('is-drop');
+});
+stageEl.addEventListener('dragleave', (e) => {
+  if (e.target === stageEl || !stageEl.contains(e.relatedTarget)) stageEl.classList.remove('is-drop');
+});
+stageEl.addEventListener('drop', (e) => {
+  if (!state.presentedSceneId || !draggingFiles(e)) return;
+  e.preventDefault();
+  stageEl.classList.remove('is-drop');
+  const file = e.dataTransfer.files[0];
+  if (file) uploadBackground(state.presentedSceneId, file);
 });
 
 // --- drag-and-drop reorder -------------------------------------------------

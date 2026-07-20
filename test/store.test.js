@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Store, emptyLibrary } from '../server/store.js';
-import { createPersistence } from '../server/persistence.js';
+import { createPersistence, createAssetStore } from '../server/persistence.js';
 
 // A Store whose ids are stable (c1, c2, … / s1, s2, …) so tests can reference
 // what they create without reaching into internals.
@@ -192,6 +192,83 @@ test('reordering a scene downward to the last position works', () => {
   assert.deepEqual(state.campaigns[0].scenes.map((s) => s.name), ['Two', 'Three', 'One']);
 });
 
+// --- Background + Scene Space -----------------------------------------------
+
+// A campaign with one scene, ready to receive a background. Returns the store.
+function storeWithOneScene() {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+  ]);
+  return store;
+}
+
+test('a fresh scene starts with no background', () => {
+  const store = storeWithOneScene();
+  assert.equal(store.getState().campaigns[0].scenes[0].background, null);
+});
+
+test('setting a background records its file and pixel dimensions as Scene Space', () => {
+  const store = storeWithOneScene();
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-abc123.png', w: 1920, h: 1080, mime: 'image/png' },
+  });
+  assert.deepEqual(state.campaigns[0].scenes[0].background, {
+    file: 'bg-abc123.png',
+    w: 1920,
+    h: 1080,
+    mime: 'image/png',
+  });
+});
+
+test('replacing a background overwrites the previous descriptor', () => {
+  const store = storeWithOneScene();
+  drive(store, [
+    { type: 'scene/set-background', id: 'id2', background: { file: 'old.png', w: 800, h: 600, mime: 'image/png' } },
+  ]);
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'new.jpg', w: 2560, h: 1440, mime: 'image/jpeg' },
+  });
+  assert.deepEqual(state.campaigns[0].scenes[0].background, {
+    file: 'new.jpg',
+    w: 2560,
+    h: 1440,
+    mime: 'image/jpeg',
+  });
+});
+
+test('setting a background on a missing scene is ignored', () => {
+  const store = storeWithOneScene();
+  assert.equal(
+    store.apply({ type: 'scene/set-background', id: 'ghost', background: { file: 'x.png', w: 10, h: 10 } }),
+    null,
+  );
+});
+
+test('a background with non-positive or missing dimensions is rejected', () => {
+  const store = storeWithOneScene();
+  assert.equal(store.apply({ type: 'scene/set-background', id: 'id2', background: { file: 'x.png', w: 0, h: 10 } }), null);
+  assert.equal(store.apply({ type: 'scene/set-background', id: 'id2', background: { file: 'x.png', w: 10, h: -5 } }), null);
+  assert.equal(store.apply({ type: 'scene/set-background', id: 'id2', background: { file: '  ', w: 10, h: 10 } }), null);
+  assert.equal(store.apply({ type: 'scene/set-background', id: 'id2', background: null }), null);
+  assert.equal(store.getState().campaigns[0].scenes[0].background, null, 'scene untouched');
+});
+
+test('duplicating a scene carries its background descriptor to the copy', () => {
+  const store = storeWithOneScene();
+  drive(store, [
+    { type: 'scene/set-background', id: 'id2', background: { file: 'bg.png', w: 100, h: 50, mime: 'image/png' } },
+  ]);
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  const copy = state.campaigns[0].scenes[1];
+  assert.deepEqual(copy.background, { file: 'bg.png', w: 100, h: 50, mime: 'image/png' });
+});
+
 // --- Presenting -------------------------------------------------------------
 
 test('presenting an existing scene sets it as the Presented Scene', () => {
@@ -247,6 +324,7 @@ test('the library round-trips through disk unchanged', async () => {
       { type: 'campaign/create', name: 'Ashfall Reach' }, // id1
       { type: 'scene/create', campaignId: 'id1', name: 'Emberforge' }, // id2
       { type: 'scene/create', campaignId: 'id1', name: 'Cinder Bridge' }, // id3
+      { type: 'scene/set-background', id: 'id2', background: { file: 'bg-1.png', w: 1600, h: 1000, mime: 'image/png' } },
       { type: 'present', sceneId: 'id2' },
     ]);
 
@@ -255,9 +333,69 @@ test('the library round-trips through disk unchanged', async () => {
 
     const restored = await persistence.load();
     assert.deepEqual(restored, state, 'what we saved is exactly what we load back');
+    // The background descriptor (and its Scene Space) survives the round-trip.
+    assert.deepEqual(restored.campaigns[0].scenes[0].background, {
+      file: 'bg-1.png',
+      w: 1600,
+      h: 1000,
+      mime: 'image/png',
+    });
     // And the file is real, human-readable JSON on disk (ADR-0001).
     const onDisk = JSON.parse(await readFile(persistence.file, 'utf8'));
     assert.equal(onDisk.presentedSceneId, 'id2');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Asset store (Scene image files on disk) --------------------------------
+
+test('an asset saved for a scene lands in that scene\'s folder and reads back', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
+  try {
+    const assets = createAssetStore(dir);
+    await assets.save('c1', 's1', 'bg-abc.png', Buffer.from('PNGDATA'));
+    const path = assets.resolve('c1', 's1', 'bg-abc.png');
+    assert.equal(await readFile(path, 'utf8'), 'PNGDATA');
+    assert.ok(path.includes(join('campaigns', 'c1', 'scenes', 's1')), 'nested under campaign/scene');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolve refuses a filename that escapes the scene folder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
+  try {
+    const assets = createAssetStore(dir);
+    assert.equal(assets.resolve('c1', 's1', '../../secret.json'), null);
+    assert.equal(assets.resolve('c1', 's1', 'sub/evil.png'), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('copyScene duplicates a scene\'s asset folder for the new scene id', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
+  try {
+    const assets = createAssetStore(dir);
+    await assets.save('c1', 's1', 'bg.png', Buffer.from('MAP'));
+    await assets.copyScene('c1', 's1', 's2');
+    assert.equal(await readFile(assets.resolve('c1', 's2', 'bg.png'), 'utf8'), 'MAP');
+    // Copying a scene with no assets is a no-op, not an error.
+    await assets.copyScene('c1', 'has-nothing', 's3');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('remove deletes one asset and is idempotent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
+  try {
+    const assets = createAssetStore(dir);
+    await assets.save('c1', 's1', 'old.png', Buffer.from('OLD'));
+    await assets.remove('c1', 's1', 'old.png');
+    assert.equal(await readFile(assets.resolve('c1', 's1', 'old.png'), 'utf8').catch((e) => e.code), 'ENOENT');
+    await assets.remove('c1', 's1', 'old.png'); // removing again is fine
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -7,14 +7,14 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 
 import { createServer } from '../server/index.js';
 import { Store } from '../server/store.js';
-import { createPersistence } from '../server/persistence.js';
+import { createPersistence, createAssetStore } from '../server/persistence.js';
 
 // --- helpers ---------------------------------------------------------------
 
@@ -30,12 +30,21 @@ function seededStore() {
   return store;
 }
 
-// Start a fresh server on an OS-assigned port; return it plus its ws:// URL.
+// Start a fresh server on an OS-assigned port; return it plus its ws:// URL and
+// the http:// base (for the upload / asset-serving endpoints).
 async function startTestServer(opts) {
   const server = createServer(opts);
   const port = await server.listen(0);
-  return { server, url: `ws://127.0.0.1:${port}/ws` };
+  return { server, url: `ws://127.0.0.1:${port}/ws`, base: `http://127.0.0.1:${port}` };
 }
+
+// A tiny 1x1 PNG, enough to POST as real image bytes. (The server doesn't decode
+// the pixels — the client supplies the dimensions — so any bytes with the right
+// content-type exercise the upload path; using a valid PNG keeps it honest.)
+const PNG_1x1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+  'base64',
+);
 
 // A test client that buffers every frame from the moment it connects, so a test
 // never races the server's initial snapshot. `next()` resolves with the next
@@ -187,5 +196,159 @@ test('changes autosave to disk and reload into a new server (survives a restart)
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Background upload / asset serving (ticket 04) --------------------------
+
+// Start a server backed by a real temp dir for both the library and assets, so
+// upload tests assert against files actually on disk. Returns everything a test
+// needs plus a `cleanup()` that closes the server and removes the dir.
+async function startWithAssets() {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-bg-'));
+  const persistence = createPersistence(dir);
+  const assets = createAssetStore(dir);
+  const server = createServer({
+    store: seededStore(),
+    onChange: (state) => persistence.save(state),
+    assets,
+  });
+  const port = await server.listen(0);
+  return {
+    server,
+    dir,
+    assets,
+    persistence,
+    base: `http://127.0.0.1:${port}`,
+    url: `ws://127.0.0.1:${port}/ws`,
+    async cleanup() {
+      await server.close();
+      // Autosave is fire-and-forget in the request path; wait for the queue to
+      // drain so no write races the directory removal below.
+      await persistence.save(server.store.getState());
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function uploadBackground(base, sceneId, { w, h, body = PNG_1x1, type = 'image/png' } = {}) {
+  return fetch(`${base}/api/scenes/${sceneId}/background?w=${w}&h=${h}`, {
+    method: 'POST',
+    headers: { 'Content-Type': type },
+    body,
+  });
+}
+
+test('uploading a background copies the file to disk and broadcasts the new Scene Space', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next(); // initial snapshot
+
+    const res = await uploadBackground(ctx.base, 's1', { w: 1920, h: 1080 });
+    assert.equal(res.status, 200);
+
+    // The connected Viewer hears the new background over the socket.
+    const msg = await viewer.next();
+    const scene = msg.state.campaigns[0].scenes[0];
+    assert.ok(scene.background, 'scene now has a background');
+    assert.deepEqual(
+      [scene.background.w, scene.background.h, scene.background.mime],
+      [1920, 1080, 'image/png'],
+      'Scene Space equals the uploaded pixel dimensions',
+    );
+
+    // The image bytes are on disk in the Scene's own folder, and the descriptor
+    // was autosaved to the library.
+    const onDisk = await readFile(ctx.assets.resolve('c', 's1', scene.background.file));
+    assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
+    const saved = JSON.parse(await readFile(ctx.persistence.file, 'utf8'));
+    assert.equal(saved.campaigns[0].scenes[0].background.file, scene.background.file);
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('an uploaded background is served back over HTTP', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's2', { w: 800, h: 600 });
+    const file = ctx.server.store.getState().campaigns[0].scenes[1].background.file;
+
+    const res = await fetch(`${ctx.base}/assets/c/s2/${file}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.deepEqual(bytes, PNG_1x1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('replacing a background swaps the file and removes the old one', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 100, h: 100 });
+    const first = ctx.server.store.getState().campaigns[0].scenes[0].background.file;
+
+    await uploadBackground(ctx.base, 's1', { w: 200, h: 200, type: 'image/jpeg' });
+    const second = ctx.server.store.getState().campaigns[0].scenes[0].background.file;
+
+    assert.notEqual(second, first, 'a replacement gets a fresh filename');
+    assert.match(second, /\.jpg$/, 'stored with the new type\'s extension');
+    // The old file is gone; the new one serves.
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${first}`)).status, 404);
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${second}`)).status, 200);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('duplicating a scene with a background copies its image so the copy renders', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next();
+    await uploadBackground(ctx.base, 's1', { w: 640, h: 480 });
+    await dm.next(); // background broadcast
+
+    dm.send({ type: 'scene/duplicate', id: 's1' });
+    const msg = await dm.next();
+    const scenes = msg.state.campaigns[0].scenes;
+    const copy = scenes[1]; // inserted right after the original
+    assert.match(copy.name, /\(copy\)$/);
+    assert.deepEqual(copy.background, scenes[0].background, 'copy reuses the same descriptor');
+
+    // The duplicated scene's own asset folder holds the copied image.
+    const res = await fetch(`${ctx.base}/assets/c/${copy.id}/${copy.background.file}`);
+    assert.equal(res.status, 200, 'the copy\'s background is served from its own folder');
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
+test('uploading to an unknown scene is rejected and writes nothing', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const res = await uploadBackground(ctx.base, 'ghost', { w: 10, h: 10 });
+    assert.equal(res.status, 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('a non-image upload and bad dimensions are refused', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const wrongType = await uploadBackground(ctx.base, 's1', { w: 10, h: 10, type: 'text/plain' });
+    assert.equal(wrongType.status, 415);
+    const badDims = await uploadBackground(ctx.base, 's1', { w: 0, h: 10 });
+    assert.equal(badDims.status, 400);
+    // Nothing was recorded for the scene.
+    assert.equal(ctx.server.store.getState().campaigns[0].scenes[0].background, null);
+  } finally {
+    await ctx.cleanup();
   }
 });

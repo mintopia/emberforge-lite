@@ -11,12 +11,13 @@
 // truncated, unparseable library, and they are serialised through a single
 // promise chain so overlapping autosaves land in order without clobbering.
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, sep } from 'node:path';
 
 import { emptyLibrary } from './store.js';
 
 const LIBRARY_FILE = 'library.json';
+const ASSETS_ROOT = 'campaigns';
 
 // A persistence handle bound to one data directory. `load()` restores the saved
 // library (or a fresh empty one on first run / unreadable file); `save(state)`
@@ -60,4 +61,67 @@ async function writeAtomically(file, state) {
   const tmp = `${file}.${process.pid}.tmp`;
   await writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
   await rename(tmp, file); // atomic on the same filesystem
+}
+
+// The on-disk home for Scene assets (background images now; overlays and the fog
+// mask later). Each Scene owns a folder nested under its Campaign, so the library
+// is self-contained and portable as a tree of folders (spec, story 11; ADR-0001):
+//
+//   <dir>/campaigns/<campaignId>/scenes/<sceneId>/<filename>
+//
+// The server writes here after receiving an upload and reads here when serving an
+// asset back to the client; the client never touches disk. Ids are server-minted
+// UUIDs, but `resolve()` still refuses any filename that would escape the Scene's
+// folder, since it is handed a client-supplied path segment from an asset URL.
+export function createAssetStore(dir) {
+  const base = join(dir, ASSETS_ROOT);
+
+  function sceneDir(campaignId, sceneId) {
+    return join(base, seg(campaignId), 'scenes', seg(sceneId));
+  }
+
+  async function save(campaignId, sceneId, filename, bytes) {
+    const folder = sceneDir(campaignId, sceneId);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, seg(filename)), bytes);
+  }
+
+  async function remove(campaignId, sceneId, filename) {
+    try {
+      await unlink(join(sceneDir(campaignId, sceneId), seg(filename)));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err; // already gone is fine
+    }
+  }
+
+  // Duplicate a Scene's whole asset folder so the copy is self-contained and its
+  // descriptors (which reuse the same filenames) resolve. A Scene with no assets
+  // yet has no folder — nothing to copy, not an error.
+  async function copyScene(campaignId, fromSceneId, toSceneId) {
+    try {
+      await cp(sceneDir(campaignId, fromSceneId), sceneDir(campaignId, toSceneId), {
+        recursive: true,
+      });
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+
+  // Absolute path to an asset for serving, or null if `filename` tries to escape
+  // the Scene's folder. Callers still handle a missing file (a 404) themselves.
+  function resolve(campaignId, sceneId, filename) {
+    const folder = sceneDir(campaignId, sceneId);
+    const full = join(folder, filename);
+    if (full !== join(folder, seg(filename)) || !full.startsWith(folder + sep)) return null;
+    return full;
+  }
+
+  return { base, sceneDir, save, remove, copyScene, resolve };
+}
+
+// Collapse a path segment to something that can't traverse the tree: no
+// separators, no '..'. Server ids are safe UUIDs; this guards the one segment
+// (an asset filename) that originates from a client-controlled URL.
+function seg(value) {
+  return String(value).replace(/[/\\]/g, '').replace(/\.\.+/g, '.');
 }

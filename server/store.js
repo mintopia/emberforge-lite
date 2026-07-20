@@ -19,11 +19,31 @@ export function emptyLibrary() {
   return { campaigns: [], presentedSceneId: null, rev: 0 };
 }
 
-// A Scene carries only a name for now; the background, grid, camera, overlays
-// and fog arrive in later tickets. Keeping the factory in one place means those
-// tickets extend the shape here and duplication/round-trips follow for free.
+// A Scene carries a name and its background; grid, camera, overlays and fog
+// arrive in later tickets. `background` is null until the DM adds one — when set
+// it is `{ file, w, h, mime }`, where the pixel dimensions (w, h) define the
+// Scene's Scene Space (spec, story 9). The image bytes live on disk in the
+// Scene's own asset folder; only this metadata is part of the library state.
+// Keeping the factory in one place means later tickets extend the shape here and
+// duplication/round-trips follow for free.
 function newScene(id, name) {
-  return { id, name };
+  return { id, name, background: null };
+}
+
+// Validate the background metadata a set-background message carries. The image
+// bytes are written to disk by the server before this ever runs; the reducer
+// only records the descriptor, so it just checks the shape is sane (a real
+// filename and positive pixel dimensions) before trusting it as Scene Space.
+function validBackground(bg) {
+  return (
+    bg &&
+    typeof bg === 'object' &&
+    isNonEmptyString(bg.file) &&
+    Number.isFinite(bg.w) &&
+    Number.isFinite(bg.h) &&
+    bg.w > 0 &&
+    bg.h > 0
+  );
 }
 
 // Locate a scene and the campaign that owns it. Scene ids are globally unique,
@@ -186,6 +206,20 @@ export class Store {
         if (!found) return null;
         const scenes = reordered(found.campaign.scenes, message.id, message.toIndex);
         if (!scenes) return null;
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/set-background': {
+        // The server writes the image into the Scene's asset folder first, then
+        // applies this to record the descriptor — replacing whatever background
+        // the Scene had. The (w, h) become the Scene Space (spec, stories 9-11).
+        if (!validBackground(message.background)) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const { file, w, h, mime } = message.background;
+        const background = { file, w: w | 0, h: h | 0, mime: mime ?? '' };
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], background };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
