@@ -13,21 +13,25 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { defaultCamera, clampCamera } from '../public/camera.js';
+
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
 export function emptyLibrary() {
   return { campaigns: [], presentedSceneId: null, rev: 0 };
 }
 
-// A Scene carries a name and its background; grid, camera, overlays and fog
+// A Scene carries a name, its background and its Camera; grid, overlays and fog
 // arrive in later tickets. `background` is null until the DM adds one — when set
 // it is `{ file, w, h, mime }`, where the pixel dimensions (w, h) define the
-// Scene's Scene Space (spec, story 9). The image bytes live on disk in the
-// Scene's own asset folder; only this metadata is part of the library state.
-// Keeping the factory in one place means later tickets extend the shape here and
-// duplication/round-trips follow for free.
+// Scene's Scene Space (spec, story 9). `camera` is the 16:9 rect in Scene Space
+// the Viewer frames (spec, story 30); it is null until there is a background to
+// bound it, then defaults to the whole Scene and persists per Scene from there.
+// The image bytes live on disk in the Scene's own asset folder; only this
+// metadata is part of the library state. Keeping the factory in one place means
+// later tickets extend the shape here and duplication/round-trips follow for free.
 function newScene(id, name) {
-  return { id, name, background: null };
+  return { id, name, background: null, camera: null };
 }
 
 // Validate the background metadata a set-background message carries. The image
@@ -218,8 +222,40 @@ export class Store {
         if (!found) return null;
         const { file, w, h, mime } = message.background;
         const background = { file, w: w | 0, h: h | 0, mime: mime ?? '' };
+        // The Camera is bounded by Scene Space, so a new background sets it. With
+        // no Camera yet, frame the whole Scene; when replacing, keep the existing
+        // framing but re-clamp it to the new dimensions so it can never point off
+        // a smaller map (spec, story 28).
+        const prevCamera = found.scene.camera;
+        const camera = prevCamera ? clampCamera(prevCamera, background) : defaultCamera(background);
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], background };
+        scenes[found.si] = { ...scenes[found.si], background, camera };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/set-camera': {
+        // The DM pans/zooms the Camera. The client sends a rect it has already
+        // clamped with the shared core; the store clamps again as the authority,
+        // so a stray or stale message can never leave the Camera off the map or
+        // off 16:9. A no-op rect returns null so no needless broadcast fires.
+        const cam = message.camera;
+        if (!cam || typeof cam !== 'object') return null;
+        if (![cam.x, cam.y, cam.w, cam.h].every(Number.isFinite)) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.background) return null;
+        const camera = clampCamera(cam, found.scene.background);
+        const current = found.scene.camera;
+        if (
+          current &&
+          current.x === camera.x &&
+          current.y === camera.y &&
+          current.w === camera.w &&
+          current.h === camera.h
+        ) {
+          return null;
+        }
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], camera };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 

@@ -259,9 +259,11 @@ test('uploading a background copies the file to disk and broadcasts the new Scen
     );
 
     // The image bytes are on disk in the Scene's own folder, and the descriptor
-    // was autosaved to the library.
+    // was autosaved to the library. Autosave is fire-and-forget in the request
+    // path, so drain the persistence queue before reading the library file back.
     const onDisk = await readFile(ctx.assets.resolve('c', 's1', scene.background.file));
     assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
+    await ctx.persistence.save(ctx.server.store.getState());
     const saved = JSON.parse(await readFile(ctx.persistence.file, 'utf8'));
     assert.equal(saved.campaigns[0].scenes[0].background.file, scene.background.file);
   } finally {
@@ -326,6 +328,77 @@ test('duplicating a scene with a background copies its image so the copy renders
   } finally {
     dm.close();
     await ctx.cleanup();
+  }
+});
+
+// --- Camera framing (ticket 05) ---------------------------------------------
+
+test('uploading a background frames the whole Scene as the Camera and broadcasts it', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next(); // initial snapshot
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    const msg = await viewer.next();
+    // 16:10 map → width-limited default Camera, centred vertically.
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900 });
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('panning the Camera on the Presented Scene updates the Viewer live', async () => {
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const dm = new Client(url);
+  const viewer = new Client(url);
+  try {
+    await dm.next();
+    await viewer.next();
+    // Give s1 a background (so it has Scene Space), then present it.
+    dm.send({ type: 'scene/set-background', id: 's1', background: { file: 'm.png', w: 1600, h: 1000, mime: 'image/png' } });
+    await viewer.next();
+    dm.send({ type: 'present', sceneId: 's1' });
+    await viewer.next();
+
+    // The DM zooms/pans the Camera; the Viewer must hear the new frame live.
+    dm.send({ type: 'scene/set-camera', id: 's1', camera: { x: 400, y: 250, w: 800, h: 450 } });
+    const msg = await viewer.next();
+    assert.equal(msg.state.presentedSceneId, 's1');
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 400, y: 250, w: 800, h: 450 });
+  } finally {
+    dm.close();
+    viewer.close();
+    await server.close();
+  }
+});
+
+test('presenting a Scene restores its saved Camera to the Viewer', async () => {
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const dm = new Client(url);
+  try {
+    await dm.next();
+    // Give s1 a background and frame a specific Camera, without presenting it.
+    dm.send({ type: 'scene/set-background', id: 's1', background: { file: 'm.png', w: 1600, h: 1000, mime: 'image/png' } });
+    await dm.next();
+    dm.send({ type: 'scene/set-camera', id: 's1', camera: { x: 300, y: 250, w: 800, h: 450 } });
+    await dm.next();
+
+    // A Viewer that connects and then sees s1 presented must receive that exact
+    // saved framing — present resumes where the DM left off (spec, story 30).
+    const viewer = new Client(url);
+    try {
+      await viewer.next(); // snapshot (nothing presented yet)
+      dm.send({ type: 'present', sceneId: 's1' });
+      const msg = await viewer.next();
+      assert.equal(msg.state.presentedSceneId, 's1');
+      assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 300, y: 250, w: 800, h: 450 });
+    } finally {
+      viewer.close();
+    }
+  } finally {
+    dm.close();
+    await server.close();
   }
 });
 

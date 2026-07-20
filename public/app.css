@@ -534,8 +534,8 @@ body {
   place-items: center;
 }
 
-/* The Presented Scene's background fills the stage, whole and undistorted; the
-   Camera crop that trims it to 16:9 arrives in a later ticket. */
+/* The Presented Scene shows whole and undistorted; the DM frames a 16:9 Camera
+   over it (the frame the Viewer crops to). */
 .stage-scene {
   position: relative;
   width: 100%;
@@ -544,15 +544,83 @@ body {
   place-items: center;
 }
 
-.stage-bg {
+/* Sized to the Scene's own aspect (set inline) and fit within the stage, this is
+   the reference box the Camera frame is positioned inside — as a percentage of
+   Scene Space — and the surface pointer drags are measured against. */
+.scene-canvas {
+  position: relative;
   max-width: 100%;
   max-height: 100%;
-  object-fit: contain;
   border-radius: var(--r-md);
-  border: 1px solid var(--border);
-  background: var(--bg);
+  overflow: hidden;
   box-shadow: 0 8px 30px oklch(0 0 0 / 0.5);
+  outline: 1px solid var(--border);
 }
+
+.stage-bg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* The Camera frame: an ember rectangle that dims everything outside it (a huge
+   spread shadow), so the DM reads at a glance what players will and won't see.
+   Its body pans; the handles zoom. Positioned in % of Scene Space by the client. */
+.camera {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--ember-bright);
+  box-shadow:
+    0 0 0 100vmax oklch(0 0 0 / 0.45),
+    0 0 18px var(--ember-glow) inset;
+  border-radius: 3px;
+  cursor: move;
+  touch-action: none; /* pointer drags shouldn't scroll/zoom the page */
+}
+
+.camera .cam-label {
+  position: absolute;
+  top: -26px;
+  left: -2px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--ember-bright);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.camera .cam-label .mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: var(--ink);
+}
+
+.camera .handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--ember-bright);
+  border: 2px solid var(--bg);
+  border-radius: 2px;
+  touch-action: none;
+}
+
+.camera .handle.nw { top: -7px; left: -7px; cursor: nwse-resize; }
+.camera .handle.ne { top: -7px; right: -7px; cursor: nesw-resize; }
+.camera .handle.sw { bottom: -7px; left: -7px; cursor: nesw-resize; }
+.camera .handle.se { bottom: -7px; right: -7px; cursor: nwse-resize; }
+.camera .handle.e { top: 50%; right: -7px; transform: translateY(-50%); cursor: ew-resize; }
+.camera .handle.w { top: 50%; left: -7px; transform: translateY(-50%); cursor: ew-resize; }
 
 /* A floating strip over the map: what's on air, its Scene Space, and Replace. */
 .stage-scene-bar {
@@ -640,7 +708,8 @@ body.viewer {
   place-items: center;
   cursor: none; /* pure output surface: no controls, no cursor */
   overflow: hidden;
-  aspect-ratio: 16 / 9;
+  height: 100vh;
+  background: #000; /* letterbox bars around a non-16:9 window read as black */
 }
 
 .viewer-stage {
@@ -650,15 +719,24 @@ body.viewer {
   height: 100%;
 }
 
-/* The background fills the whole Viewer surface, shown whole (letterboxed on a
-   non-16:9 map) until the Camera crop lands in a later ticket. */
-.viewer-bg {
-  position: fixed;
+/* The 16:9 output box: the framed region scaled to fill it. It spans the Viewer
+   surface, which is itself forced to 16:9 (body.viewer), so on a 16:9 projector
+   it fills the screen edge to edge. The SVG layer crops the background to the
+   Camera's viewBox with no distortion or letterboxing (spec, story 29). */
+.viewer-out {
+  position: relative;
+  width: min(100vw, 177.78vh); /* 16:9, centred; letterboxed only off-aspect */
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: #000;
+}
+
+.viewer-layer {
+  position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  background: #000;
+  display: block;
 }
 
 .viewer-note {

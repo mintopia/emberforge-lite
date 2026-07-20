@@ -269,6 +269,81 @@ test('duplicating a scene carries its background descriptor to the copy', () => 
   assert.deepEqual(copy.background, { file: 'bg.png', w: 100, h: 50, mime: 'image/png' });
 });
 
+// --- Camera (per-Scene 16:9 framing) ----------------------------------------
+
+// A store with one scene that already has a background, so it has Scene Space to
+// bound a Camera. The 16:10 map is width-limited: its default Camera is 1600x900.
+function storeWithBackground() {
+  const store = storeWithOneScene();
+  store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg.png', w: 1600, h: 1000, mime: 'image/png' },
+  });
+  return store;
+}
+
+test('setting a background frames the whole Scene as the default Camera', () => {
+  const state = storeWithBackground().getState();
+  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900 });
+});
+
+test('a scene with no background has no Camera to frame', () => {
+  const store = storeWithOneScene();
+  assert.equal(store.getState().campaigns[0].scenes[0].camera, null);
+});
+
+test('panning the Camera stores a moved, clamped 16:9 rect', () => {
+  const store = storeWithBackground();
+  // Zoom in first, then push it past the right/bottom edges.
+  drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 200, y: 200, w: 800, h: 450 } }]);
+  const state = store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: 5000, y: 5000, w: 800, h: 450 } });
+  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 800, y: 550, w: 800, h: 450 });
+});
+
+test('a distorted or oversized Camera is snapped back to 16:9 within Scene Space', () => {
+  const store = storeWithBackground();
+  const state = store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: -100, y: -100, w: 99999, h: 12 } });
+  const cam = state.campaigns[0].scenes[0].camera;
+  assert.ok(Math.abs(cam.w / cam.h - 16 / 9) < 1e-9, 'clamped to 16:9');
+  assert.equal(cam.w, 1600, 'capped at the largest that fits');
+  assert.equal(cam.x, 0); // x:-100 clamped up to the left edge
+  assert.equal(cam.y, 0); // y:-100 clamped up to the top edge
+});
+
+test('setting the Camera on a backgroundless (or missing) scene is ignored', () => {
+  const store = storeWithOneScene(); // id2 has no background yet
+  assert.equal(store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: 0, y: 0, w: 100, h: 56.25 } }), null);
+  assert.equal(store.apply({ type: 'scene/set-camera', id: 'ghost', camera: { x: 0, y: 0, w: 100, h: 56.25 } }), null);
+});
+
+test('re-sending the same Camera is a no-op (no needless broadcast)', () => {
+  const store = storeWithBackground();
+  const cam = store.getState().campaigns[0].scenes[0].camera;
+  assert.equal(store.apply({ type: 'scene/set-camera', id: 'id2', camera: cam }), null);
+});
+
+test('replacing the background with a smaller map re-clamps the saved Camera', () => {
+  const store = storeWithBackground();
+  drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 900, y: 500, w: 700, h: 393.75 } }]);
+  // Swap in a much smaller Scene Space; the old framing can't point off it.
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'small.png', w: 640, h: 480, mime: 'image/png' },
+  });
+  const cam = state.campaigns[0].scenes[0].camera;
+  assert.ok(cam.x + cam.w <= 640 + 1e-9 && cam.y + cam.h <= 480 + 1e-9, 'inside the new Scene');
+  assert.ok(Math.abs(cam.w / cam.h - 16 / 9) < 1e-9, 'still 16:9');
+});
+
+test('duplicating a scene carries its Camera to the copy', () => {
+  const store = storeWithBackground();
+  drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 300, y: 200, w: 800, h: 450 } }]);
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  assert.deepEqual(state.campaigns[0].scenes[1].camera, { x: 300, y: 200, w: 800, h: 450 });
+});
+
 // --- Presenting -------------------------------------------------------------
 
 test('presenting an existing scene sets it as the Presented Scene', () => {

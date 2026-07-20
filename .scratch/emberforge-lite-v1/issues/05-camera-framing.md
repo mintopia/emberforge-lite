@@ -4,10 +4,19 @@
 
 **Blocked by:** 04.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The DM can move and resize the Camera on the DM View; it stays 16:9 and clamps within Scene Space.
-- [ ] The Viewer shows exactly the framed region scaled to fill, with no distortion or letterboxing.
-- [ ] Camera position persists per Scene and restores when the Scene is presented.
-- [ ] Live Camera changes on the Presented Scene update the Viewer.
-- [ ] Seam A tests cover 16:9 clamping on pan and resize and the scene→viewer transform.
+- [x] The DM can move and resize the Camera on the DM View; it stays 16:9 and clamps within Scene Space.
+- [x] The Viewer shows exactly the framed region scaled to fill, with no distortion or letterboxing.
+- [x] Camera position persists per Scene and restores when the Scene is presented.
+- [x] Live Camera changes on the Presented Scene update the Viewer.
+- [x] Seam A tests cover 16:9 clamping on pan and resize and the scene→viewer transform.
+
+## Comments
+
+Implemented on 2026-07-20. Camera math lives in a new pure Seam A module
+`public/camera.js` (`clampCamera`/`panCamera`/`resizeCamera`/`cameraViewBox`),
+shared by the DM View (interactive pan/resize), the server store (defensive
+re-clamp of `scene/set-camera`), and the Viewer (SVG `viewBox` crop). The
+server-imports-from-`public/` shared-core decision is recorded in ADR-0005.
+Verified end-to-end in the browser (pan, resize, live Viewer crop, persistence).

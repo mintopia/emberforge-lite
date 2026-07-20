@@ -4,6 +4,7 @@
 // concerns (which campaigns are collapsed) live here.
 
 import { connectSync } from './sync.js';
+import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -13,6 +14,7 @@ const statusTextEl = document.getElementById('status-text');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
+let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 
 const sync = connectSync({
   onState(next) {
@@ -49,6 +51,40 @@ function bgUrl(campaignId, sceneId, file) {
   return `/assets/${campaignId}/${sceneId}/${encodeURIComponent(file)}`;
 }
 
+// Camera zoom as a percentage: 100% is the widest 16:9 the Scene allows (fully
+// zoomed out), higher is tighter. A DM-facing readout, not used for any math.
+function zoomPct(cam, scene) {
+  return Math.round((maxCameraWidth(scene.w, scene.h) / cam.w) * 100);
+}
+
+// Where the Camera sits, as CSS percentages of Scene Space — the one place that
+// maps a Camera rect to on-screen position, shared by the initial render and the
+// in-place update during a drag so the two can never drift.
+function cameraRectPercents(cam, scene) {
+  return {
+    left: `${(cam.x / scene.w) * 100}%`,
+    top: `${(cam.y / scene.h) * 100}%`,
+    width: `${(cam.w / scene.w) * 100}%`,
+    height: `${(cam.h / scene.h) * 100}%`,
+  };
+}
+
+// The Camera frame overlaid on the Scene: a draggable 16:9 rectangle placed as a
+// percentage of Scene Space, with resize handles at its corners and side edges
+// (the DESIGN.md camera idiom). Its body pans; its handles zoom.
+function cameraFrame(cam, scene) {
+  const p = cameraRectPercents(cam, scene);
+  const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+  const handles = ['nw', 'ne', 'sw', 'se', 'e', 'w']
+    .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
+    .join('');
+  return `
+    <div class="camera" data-camera style="${style}">
+      <span class="cam-label">Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
+      ${handles}
+    </div>`;
+}
+
 // --- rendering -------------------------------------------------------------
 
 function render() {
@@ -66,6 +102,11 @@ function renderPresentStatus() {
 }
 
 function renderStage() {
+  // While the DM is dragging the Camera, the frame under the pointer must not be
+  // torn down and rebuilt by the echoes of our own live set-camera messages — we
+  // update it in place instead (see the camera interaction section below).
+  if (camDrag) return;
+
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
     stageEl.innerHTML = `
@@ -79,12 +120,19 @@ function renderStage() {
 
   const { scene, campaign } = presented;
   if (scene.background) {
-    // The Presented Scene's background fills the stage; its native pixel size is
-    // the Scene Space. Drop a new image (or use Replace) to swap it.
+    // The whole Scene shows on the DM View at the Scene's own aspect; over it the
+    // DM frames a 16:9 Camera rectangle — drag its body to pan, its handles to
+    // zoom. The frame is positioned as a percentage of Scene Space so it tracks
+    // the map at any display size (spec, stories 24-27). Drop a new image (or use
+    // Replace) to swap the background.
     const { file, w, h } = scene.background;
+    const cam = scene.camera ?? defaultCamera(scene.background);
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" />
+        <div class="scene-canvas" style="aspect-ratio:${w} / ${h}">
+          <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
+          ${cameraFrame(cam, scene.background)}
+        </div>
         <div class="stage-scene-bar">
           <span class="chip chip--presented">On air</span>
           <span class="stage-scene-name">${esc(scene.name)}</span>
@@ -309,6 +357,87 @@ stageEl.addEventListener('drop', (e) => {
   const file = e.dataTransfer.files[0];
   if (file) uploadBackground(state.presentedSceneId, file);
 });
+
+// --- camera framing ---------------------------------------------------------
+
+// The DM pans the Camera by dragging its body and zooms by dragging a handle.
+// Pointer movement is measured in the on-screen Scene canvas and converted to
+// Scene-Space pixels, then run through the shared pure core (panCamera /
+// resizeCamera) so the frame stays locked to 16:9 and clamped inside the Scene.
+// Each gesture streams `scene/set-camera` to the server, which is the source of
+// truth: the Viewer (and this stage, once the gesture ends) re-render from the
+// broadcast. During the gesture we move the frame in place — renderStage() bows
+// out while `camDrag` is set — so the element under the pointer is never rebuilt.
+
+let camSendScheduled = false; // rAF-coalesced send, so we emit at most one per frame
+
+stageEl.addEventListener('pointerdown', (e) => {
+  const cameraEl = e.target.closest('.camera');
+  if (!cameraEl || !stageEl.contains(cameraEl)) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  if (!presented?.scene.background) return;
+
+  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
+  const canvas = stageEl.querySelector('.scene-canvas').getBoundingClientRect();
+  camDrag = {
+    sceneId: presented.scene.id,
+    scene: presented.scene.background, // Scene Space (w, h) bounding the Camera
+    handle, // null → pan the whole frame; otherwise resize from that handle
+    startX: e.clientX,
+    startY: e.clientY,
+    startCam: presented.scene.camera ?? defaultCamera(presented.scene.background),
+    canvas,
+    el: cameraEl,
+    cam: presented.scene.camera ?? defaultCamera(presented.scene.background),
+  };
+  e.preventDefault();
+  cameraEl.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onCamMove);
+  window.addEventListener('pointerup', onCamUp, { once: true });
+});
+
+function onCamMove(e) {
+  if (!camDrag) return;
+  // Screen pixels dragged → Scene-Space pixels: the canvas shows the whole Scene,
+  // so the scale is (Scene width / canvas width) on each axis.
+  const dx = ((e.clientX - camDrag.startX) / camDrag.canvas.width) * camDrag.scene.w;
+  const dy = ((e.clientY - camDrag.startY) / camDrag.canvas.height) * camDrag.scene.h;
+
+  camDrag.cam = camDrag.handle
+    ? resizeCamera(camDrag.startCam, camDrag.handle, dx, dy, camDrag.scene)
+    : panCamera(camDrag.startCam, dx, dy, camDrag.scene);
+
+  paintCameraFrame(camDrag.el, camDrag.cam, camDrag.scene);
+  scheduleCamSend();
+}
+
+function onCamUp() {
+  window.removeEventListener('pointermove', onCamMove);
+  if (camDrag) sendCamera(camDrag); // flush the final position before releasing
+  camDrag = null;
+  render(); // rebuild the stage from the (soon-to-be-echoed) authoritative state
+}
+
+// Move the frame and update its zoom readout in place — no re-render, so the
+// dragged element stays alive under the pointer.
+function paintCameraFrame(el, cam, scene) {
+  Object.assign(el.style, cameraRectPercents(cam, scene));
+  const zoom = el.querySelector('[data-zoom]');
+  if (zoom) zoom.textContent = `${zoomPct(cam, scene)}%`;
+}
+
+function scheduleCamSend() {
+  if (camSendScheduled) return;
+  camSendScheduled = true;
+  requestAnimationFrame(() => {
+    camSendScheduled = false;
+    if (camDrag) sendCamera(camDrag);
+  });
+}
+
+function sendCamera(drag) {
+  sync.send({ type: 'scene/set-camera', id: drag.sceneId, camera: drag.cam });
+}
 
 // --- drag-and-drop reorder -------------------------------------------------
 
