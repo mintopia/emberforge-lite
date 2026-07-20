@@ -4,10 +4,10 @@
 
 **Blocked by:** None — can start immediately.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Running the server and opening the app serves the DM View in a browser.
-- [ ] The DM View can open the Viewer in a separate window.
-- [ ] A change made in the DM View appears in the Viewer over the WebSocket without a reload.
-- [ ] Reloading the Viewer (or DM View) restores the current shared state from the server.
-- [ ] `node --test` runs; a Seam B test asserts a connecting client receives current state and that a change is broadcast to other clients.
+- [x] Running the server and opening the app serves the DM View in a browser.
+- [x] The DM View can open the Viewer in a separate window.
+- [x] A change made in the DM View appears in the Viewer over the WebSocket without a reload.
+- [x] Reloading the Viewer (or DM View) restores the current shared state from the server.
+- [x] `node --test` runs; a Seam B test asserts a connecting client receives current state and that a change is broadcast to other clients.

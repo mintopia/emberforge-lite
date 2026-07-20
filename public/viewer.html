@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EmberForge Lite — Viewer</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body class="viewer">
+    <!-- Pure output surface: no controls of its own, so a stray click or key on
+         the shared screen can't change what players see (spec, story 45). -->
+    <div class="viewer-note viewer-empty" id="note">Waiting for the DM…</div>
+
+    <script type="module">
+      import { connectSync } from "./sync.js";
+
+      const noteEl = document.getElementById("note");
+
+      connectSync({
+        onState(state) {
+          const text = state.note ?? "";
+          noteEl.textContent = text === "" ? "Waiting for the DM…" : text;
+          noteEl.classList.toggle("viewer-empty", text === "");
+        },
+      });
+    </script>
+  </body>
+</html>

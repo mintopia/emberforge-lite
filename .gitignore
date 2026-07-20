@@ -4,6 +4,7 @@ dist/
 *.log
 
 # Local agent & tooling state (per-developer, not shared)
+.playwright-cli/
 .claude/settings.local.json
 .codex/
 .impeccable/

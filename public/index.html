@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EmberForge Lite — DM View</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="wordmark">EmberForge Lite</span>
+      <span class="spacer"></span>
+      <span class="chip" id="status" data-status="connecting">
+        <span class="dot"></span><span id="status-text">Connecting…</span>
+      </span>
+      <button class="btn btn--primary" id="open-viewer">Open Viewer</button>
+    </header>
+
+    <main>
+      <label class="label" for="note">Shared note (walking-skeleton payload)</label>
+      <textarea
+        class="note-input"
+        id="note"
+        placeholder="Type here — it appears live on the Viewer…"
+      ></textarea>
+      <p class="hint">
+        This trivial shared note proves the runtime pipe: the server owns it, the
+        Viewer mirrors it live over the WebSocket, and reloading either window
+        restores it. Real Scene state replaces it in later tickets.
+      </p>
+    </main>
+
+    <script type="module">
+      import { connectSync } from "./sync.js";
+
+      const note = document.getElementById("note");
+      const status = document.getElementById("status");
+      const statusText = document.getElementById("status-text");
+
+      const sync = connectSync({
+        onState(state) {
+          // Don't clobber the DM's own typing; sync the field only while it's
+          // unfocused (first load, or a change from another window).
+          if (document.activeElement !== note) {
+            note.value = state.note;
+          }
+        },
+        onStatus(state) {
+          status.dataset.status = state;
+          // Reflects this window's own link to the server — not whether a
+          // Viewer is attached — so keep the label about the connection.
+          statusText.textContent =
+            state === "connected"
+              ? "Connected"
+              : state === "disconnected"
+                ? "Reconnecting…"
+                : "Connecting…";
+        },
+      });
+
+      note.addEventListener("input", () => {
+        sync.set({ note: note.value });
+      });
+
+      document.getElementById("open-viewer").addEventListener("click", () => {
+        window.open("viewer.html", "emberforge-viewer", "width=1280,height=720");
+      });
+    </script>
+  </body>
+</html>

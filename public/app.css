@@ -1,0 +1,188 @@
+/* Walking-skeleton styling. A small, deliberate subset of the tokens in
+   DESIGN.md so both windows read as EmberForge (dark stone + ember, azure for
+   "live to the Viewer") without pulling in the full design system before the
+   client-facing tickets need it. */
+
+:root {
+  --bg: oklch(0.16 0.005 45);
+  --surface: oklch(0.205 0.006 45);
+  --surface-2: oklch(0.245 0.007 45);
+  --surface-3: oklch(0.295 0.008 45);
+  --border: oklch(0.33 0.008 45);
+  --ink: oklch(0.965 0.004 60);
+  --ink-muted: oklch(0.8 0.006 60);
+  --ink-faint: oklch(0.66 0.007 60);
+  --ember: oklch(0.72 0.165 47);
+  --ember-ink: oklch(0.2 0.05 45);
+  --live: oklch(0.78 0.125 225);
+
+  --r-md: 9px;
+  --r-full: 999px;
+
+  font-family: system-ui, "Hanken Grotesk", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+/* --- DM View --------------------------------------------------------------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 52px;
+  padding: 0 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.wordmark {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-full);
+  font-size: 12px;
+  color: var(--ink-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.chip .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-full);
+  background: var(--ink-faint);
+}
+
+.chip[data-status="connected"] {
+  color: var(--live);
+}
+
+.chip[data-status="connected"] .dot {
+  background: var(--live);
+}
+
+.btn {
+  font: inherit;
+  padding: 8px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.btn:hover {
+  background: var(--surface-3);
+  border-color: var(--ember);
+}
+
+.btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn--primary {
+  background: var(--ember);
+  border-color: var(--ember);
+  color: var(--ember-ink);
+  font-weight: 600;
+}
+
+.btn--primary:hover {
+  filter: brightness(1.08);
+}
+
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 32px 20px;
+}
+
+.label {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-faint);
+  margin-bottom: 8px;
+}
+
+.note-input {
+  width: 100%;
+  min-height: 160px;
+  resize: vertical;
+  font: inherit;
+  padding: 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.note-input:focus {
+  outline: none;
+  border-color: var(--ember);
+}
+
+.hint {
+  margin-top: 16px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* --- Viewer ---------------------------------------------------------------- */
+
+body.viewer {
+  display: grid;
+  place-items: center;
+  cursor: none; /* pure output surface: no controls, no cursor */
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+}
+
+.viewer-note {
+  max-width: 80vw;
+  padding: 0 6vw;
+  text-align: center;
+  font-size: clamp(24px, 6vw, 88px);
+  line-height: 1.2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.viewer-empty {
+  color: var(--ink-faint);
+  font-size: clamp(18px, 3vw, 32px);
+}
