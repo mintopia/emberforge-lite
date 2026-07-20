@@ -4,9 +4,9 @@
 
 **Blocked by:** 05.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The DM drops a Ping at a point on the DM View.
-- [ ] The Ping shows an expanding-ring animation and auto-expires after ~2 seconds.
-- [ ] The Ping is always shown on the Viewer.
-- [ ] Pings are never persisted.
+- [x] The DM drops a Ping at a point on the DM View.
+- [x] The Ping shows an expanding-ring animation and auto-expires after ~2 seconds.
+- [x] The Ping is always shown on the Viewer.
+- [x] Pings are never persisted.

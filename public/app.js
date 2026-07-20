@@ -10,6 +10,7 @@ import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import { normalizeMeasurement, measurementFeet, measurementSvg, measurementPixels } from './measure.js';
+import { normalizePing, pingSvg, PING_TTL_MS } from './ping.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -33,6 +34,13 @@ const measureTool = { shape: 'ruler', shared: false };
 let measurements = []; // { id, shape, origin, end, shared } for measureSceneId
 let measureSceneId = null; // the Scene the current measurements belong to
 let measureDrag = null; // in-flight draw gesture, or null when idle
+// Pings are ephemeral too (never persisted, never in server state), but unlike
+// Measurements they're fire-and-forget: the DM drops one, it rings for a couple of
+// seconds on both screens (always shared), then it auto-expires. `pings` holds the
+// live ones for the presented Scene; `pingTimers` holds each one's expiry timeout.
+let pings = []; // { id, at:{x,y} } currently ringing on pingSceneId
+let pingSceneId = null; // the Scene the current pings belong to
+const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on scene change
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
 // scene switch and is repainted in place as the DM paints (see the fog section).
@@ -118,6 +126,7 @@ function cameraFrame(cam, scene) {
 
 function render() {
   syncMeasureScene();
+  syncPingScene();
   renderPresentStatus();
   renderStage();
   renderInspector();
@@ -135,6 +144,19 @@ function syncMeasureScene() {
   }
   measurements = [];
   measureSceneId = state.presentedSceneId;
+}
+
+// Pings belong to the Scene they were dropped on. When the presented Scene
+// switches, drop any that are still ringing and cancel their expiry timers — a
+// Ping points at a spot on the old map, so it's meaningless once that map is off
+// air. The Viewer clears its own on the same state change (like Measurements), and
+// there's no shared "set" to retract: a Ping is fire-and-forget.
+function syncPingScene() {
+  if (state.presentedSceneId === pingSceneId) return;
+  for (const t of pingTimers.values()) clearTimeout(t);
+  pingTimers.clear();
+  pings = [];
+  pingSceneId = state.presentedSceneId;
 }
 
 // The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
@@ -170,6 +192,22 @@ function measureItemsSvg() {
   const items = measurements.map((m) => measurementSvg(grid, m));
   if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
   return items.join('');
+}
+
+// The Pings ringing over the whole Scene as one SVG layer whose viewBox is Scene
+// Space, so each ring sits at the map spot it was dropped on. It's the topmost
+// ephemeral layer (above Measurements, below the Camera frame — DESIGN layer
+// order) and is always present when there's a background, so a drop can append its
+// ring in place without a full re-render restarting the others' animations.
+function pingLayer(scene) {
+  return `
+    <svg class="ping-layer" data-ping-layer viewBox="0 0 ${scene.w} ${scene.h}"
+         preserveAspectRatio="none" aria-hidden="true">${pingItemsSvg()}</svg>`;
+}
+
+function pingItemsSvg() {
+  const grid = normalizeGrid((state.presentedSceneId && findScene(state.presentedSceneId))?.scene.grid);
+  return pings.map((p) => pingSvg(grid, p)).join('');
 }
 
 // The Overlay images layered over the background, in z-order (array order). A
@@ -253,18 +291,20 @@ function renderStage() {
     const editingOverlays = activeTool === 'overlays';
     const paintingFog = activeTool === 'fog';
     const drawingMeasure = activeTool === 'measure';
+    const dropping = activeTool === 'ping';
     // Fog is a persistent layer above the grid and below the Camera frame (DESIGN
     // layer order); it renders in every tool. Only the Fog tool paints it, and then
     // the Camera frame steps aside so the whole map is a paintable surface.
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}" style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
           ${fogCanvas}
           ${measureLayer(scene.background)}
+          ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
         </div>
@@ -354,6 +394,7 @@ function renderInspector() {
     overlays: { title: 'Overlays', empty: 'layer Overlays on it' },
     fog: { title: 'Fog', empty: 'paint its Fog' },
     measure: { title: 'Measure', empty: 'measure on it' },
+    ping: { title: 'Ping', empty: 'ping on it' },
   };
   const tool = TOOL[activeTool] ?? TOOL.grid;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
@@ -370,7 +411,9 @@ function renderInspector() {
         ? fogControls(presented.scene)
         : activeTool === 'measure'
           ? measureControls(presented.scene)
-          : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+          : activeTool === 'ping'
+            ? pingControls(presented.scene)
+            : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
   inspectorEl.innerHTML = `${toolTabs()}${panel}`;
 }
 
@@ -381,7 +424,7 @@ function toolTabs() {
   const tab = (id, label) =>
     `<button type="button" class="tool-tab${activeTool === id ? ' is-on' : ''}"
        data-tool-tab="${id}" aria-pressed="${activeTool === id}">${label}</button>`;
-  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}</div>`;
+  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}${tab('ping', 'Ping')}</div>`;
 }
 
 // The Overlays panel: add an image, then manage the layered list — each row toggles
@@ -526,6 +569,23 @@ function measureControls(scene) {
              <button class="btn btn--ghost measure-clear" data-measure-clear>Clear all</button>`
           : '<p class="empty measure-empty">No measurements yet.</p>'
       }
+    </div>`;
+}
+
+// The Ping inspector: there's nothing to configure — a Ping is always shared and
+// always the same expanding ring (spec, story 58). The panel just explains the
+// gesture; dropping one on the stage is the whole interaction. Like Measure it
+// sends nothing from here.
+function pingControls(scene) {
+  return `
+    <div class="panel-head"><h2>Ping</h2></div>
+    <div class="inspector-body">
+      <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
+          : 'Add a background first — Pings are dropped on the map.'
+      }</p>
     </div>`;
 }
 
@@ -1370,6 +1430,54 @@ window.addEventListener('keydown', (e) => {
     render();
   }
 });
+
+// --- pings -----------------------------------------------------------------
+
+// Drop a Ping: a single click on the map, no drag. The ring appears here and, since
+// every Ping is shared (spec, story 58), on the Viewer at the same Scene-Space
+// spot, then auto-expires. We append the new ring to the layer in place rather than
+// re-rendering, so a second ping doesn't restart the first one's animation.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (activeTool !== 'ping') return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const scene = presented?.scene;
+  if (!scene?.background) return;
+
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface drops a Ping
+  }
+  e.preventDefault();
+  dropPing(scenePoint(rect, scene.background, e.clientX, e.clientY));
+});
+
+// Commit a Ping at a Scene-Space point: keep it locally, broadcast it (the server
+// relays it to the Viewer, never persisting it), append its ring to the layer, and
+// arm its expiry so it vanishes on both screens after the same couple of seconds.
+function dropPing(at) {
+  const sceneId = state.presentedSceneId;
+  if (!sceneId) return;
+  const grid = normalizeGrid(findScene(sceneId)?.scene.grid);
+  const ping = normalizePing({ id: crypto.randomUUID(), at });
+  pings.push(ping);
+  pingSceneId = sceneId;
+  sync.send({ type: 'ping/drop', id: sceneId, ping });
+
+  const layer = stageEl.querySelector('[data-ping-layer]');
+  if (layer) layer.insertAdjacentHTML('beforeend', pingSvg(grid, ping));
+  else renderStage(); // no layer yet (e.g. first render race) — build the stage
+  pingTimers.set(ping.id, setTimeout(() => expirePing(ping.id), PING_TTL_MS));
+}
+
+// A Ping's life is up: forget it and remove just its ring, leaving any others still
+// ringing (and their animations) untouched.
+function expirePing(id) {
+  pingTimers.delete(id);
+  pings = pings.filter((p) => p.id !== id);
+  stageEl.querySelector(`[data-ping-layer] [data-ping="${id}"]`)?.remove();
+}
 
 // --- drag-and-drop reorder -------------------------------------------------
 

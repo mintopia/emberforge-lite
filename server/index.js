@@ -394,6 +394,20 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
         return;
       }
 
+      // A dropped Ping is likewise ephemeral (spec, story 57): a fire-and-forget
+      // attention marker, always shared (story 58), never persisted. Relay it to
+      // the other windows (the Viewer, chiefly) so the ring the DM dropped appears
+      // on the players' screen at the same spot. Like a Fog stroke the dropper
+      // already animates its own ring, so it's not echoed back. The store never
+      // sees it — a Ping is gone in a couple of seconds, so a client that joins
+      // mid-ring simply misses it.
+      if (message.type === 'ping/drop') {
+        if (message.id && message.ping) {
+          broadcast({ type: 'ping/drop', id: message.id, ping: message.ping }, socket);
+        }
+        return;
+      }
+
       // Removing an overlay retires its image file — capture the filename from the
       // pre-change state, since the apply below drops the descriptor that names it.
       const overlayToPurge =

@@ -697,6 +697,62 @@ test('a fog stroke is not echoed back to the DM that painted it', async () => {
   }
 });
 
+test('a dropped Ping on the Presented Scene reaches the Viewer immediately', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  const viewer = new Client(ctx.url);
+  try {
+    await dm.next();
+    await viewer.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+    await viewer.next();
+    dm.send({ type: 'present', sceneId: 's1' });
+    await dm.next();
+    await viewer.next();
+
+    // The DM drops a Ping; the ring must land on the Viewer live (always shared,
+    // spec story 58). The relay carries the drop verbatim.
+    const ping = { id: 'ping-1', at: { x: 800, y: 500 } };
+    dm.send({ type: 'ping/drop', id: 's1', ping });
+
+    const relayed = await viewer.next();
+    assert.equal(relayed.type, 'ping/drop');
+    assert.equal(relayed.id, 's1');
+    assert.deepEqual(relayed.ping, ping);
+  } finally {
+    dm.close();
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('a dropped Ping is ephemeral: not echoed to the dropper, never persisted', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+
+    // The dropper already animates its own ring; an echo would double it.
+    dm.send({ type: 'ping/drop', id: 's1', ping: { id: 'ping-1', at: { x: 10, y: 10 } } });
+    // Follow with a message that does broadcast to the sender; the next thing the
+    // DM hears must be that state, proving no ping echo slipped in between.
+    dm.send({ type: 'present', sceneId: 's1' });
+    const next = await dm.next();
+    assert.equal(next.type, 'state', 'the DM gets its present echo, not its own ping back');
+
+    // A Ping never touches the store (spec, story 57): nothing about it persists.
+    const scene = ctx.server.store.getState().campaigns[0].scenes[0];
+    assert.equal('ping' in scene, false, 'no ping state landed on the scene');
+    assert.equal('pings' in scene, false);
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
 test('replacing a background retires the old fog mask file', async () => {
   const ctx = await startWithAssets();
   try {

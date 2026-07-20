@@ -1328,9 +1328,80 @@ body.viewer {
   color: var(--ink-faint);
 }
 
+/* --- Pings (ephemeral expanding-ring attention marker) --------------------- */
+
+/* The Ping layer is the topmost ephemeral layer — above Measurements, below the
+   Camera frame (DESIGN layer order). On the DM View it's an absolute SVG over the
+   scene canvas; on the Viewer it's a <g> sharing the Camera viewBox. It never eats
+   pointer events — dropping is handled on the scene canvas, like Fog. */
+.ping-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* A Ping is always shared (spec, story 58), so it always glows azure — the one
+   colour reserved for "live to the players' screen" (DESIGN.md). Two rings expand
+   from the dropped point (r:0) out to the map-relative --ping-r the core carries,
+   staggered so the marker reads as a pulse; the stroke stays crisp at any zoom
+   (non-scaling-stroke, like the Grid and Measurements). The view removes the
+   element after PING_TTL_MS, so the loop only runs for the Ping's short life. */
+.ping-ring {
+  fill: none;
+  stroke: var(--live);
+  stroke-width: 2.5;
+  vector-effect: non-scaling-stroke;
+  animation: ping-ring 1.9s var(--ease-out) infinite;
+}
+
+.ping-ring--late {
+  animation-delay: 0.55s;
+}
+
+.ping-dot {
+  fill: var(--live);
+}
+
+@keyframes ping-ring {
+  0% {
+    r: 0;
+    opacity: 0.9;
+  }
+  100% {
+    r: var(--ping-r);
+    opacity: 0;
+  }
+}
+
+/* Dropping Pings: the whole map is the drop surface, so the Camera frame steps
+   aside and the cursor reads as a crosshair (like Fog, Overlay and Measure edit). */
+.scene-canvas.is-ping-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.scene-canvas.is-ping-edit .camera {
+  pointer-events: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;
     transition: none !important;
+  }
+
+  /* The rule above stops the ring's expansion, which would strand it at r:0 —
+     invisible. Show a single static ring at the Ping's full size instead, so the
+     marker still lands; it holds for the Ping's short life, then the view removes
+     it (DESIGN.md: looping motion collapses to a static state). */
+  .ping-ring {
+    r: var(--ping-r);
+    opacity: 0.75;
+  }
+
+  .ping-ring--late {
+    display: none;
   }
 }

@@ -27,6 +27,7 @@
       import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
       import { measurementSvg } from "./measure.js";
+      import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -35,6 +36,13 @@
       // (never in server state): kept keyed by scene id so a stale set never renders
       // over a different Scene, and dropped when the presented Scene changes.
       let measure = { sceneId: null, list: [] };
+      // The Pings ringing on the presented Scene, each relayed as the DM drops it
+      // (always shared, spec story 58). Ephemeral like Measurements — keyed by scene
+      // id so a stale ring never shows over a different Scene — but fire-and-forget:
+      // each auto-expires on its own timer after the same couple of seconds the DM's
+      // did, so the two screens clear it together.
+      let ping = { sceneId: null, list: [] };
+      const pingTimers = new Map(); // ping id → expiry timeout
       // The presented Scene's live Fog mask. `key` (scene id + file + rev) tells us
       // when to re-fetch the authoritative PNG; between fetches we replay the DM's
       // live strokes into `mask` so a reveal appears the instant it's painted.
@@ -108,6 +116,12 @@
             measure.sceneId === p.scene.id
               ? measure.list.map((m) => measurementSvg(grid, m)).join("")
               : "";
+          // Pings ring above everything (topmost ephemeral layer, DESIGN order), so
+          // a marker draws the eye even over fogged ground. Only the set for this
+          // Scene renders; a Ping never persists, so a Viewer that joined mid-ring
+          // just missed it (spec, stories 57-58).
+          const pingSvgStr =
+            ping.sceneId === p.scene.id ? ping.list.map((pg) => pingSvg(grid, pg)).join("") : "";
           stageEl.innerHTML = `
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
@@ -116,6 +130,7 @@
                 ${gridSvg}
                 ${fogSvg}
                 <g class="measure-layer">${measureSvg}</g>
+                <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;
           if (p.scene.fog) syncFogMask(p.scene, p.campaign);
@@ -173,6 +188,29 @@
         render(currentState);
       }
 
+      // A relayed Ping drop for the presented Scene: ring it here at the same spot
+      // the DM dropped it and arm its expiry. Append the ring in place so an earlier
+      // ping still ringing isn't restarted, and skip a Ping for any other Scene.
+      function onPingDrop(msg) {
+        const p = presented(currentState);
+        if (!p || !p.scene.background || msg.id !== p.scene.id) return;
+        const pg = normalizePing(msg.ping);
+        if (ping.sceneId !== p.scene.id) ping = { sceneId: p.scene.id, list: [] };
+        ping.list.push(pg);
+        const grid = normalizeGrid(p.scene.grid);
+        const layer = stageEl.querySelector("[data-ping-layer]");
+        if (layer) layer.insertAdjacentHTML("beforeend", pingSvg(grid, pg));
+        else render(currentState);
+        pingTimers.set(pg.id, setTimeout(() => expirePing(pg.id), PING_TTL_MS));
+      }
+
+      // A Ping's life is up: forget it and remove just its ring.
+      function expirePing(id) {
+        pingTimers.delete(id);
+        ping.list = ping.list.filter((p) => p.id !== id);
+        stageEl.querySelector(`[data-ping-layer] [data-ping="${id}"]`)?.remove();
+      }
+
       connectSync({
         onState(state) {
           currentState = state;
@@ -180,11 +218,18 @@
           if (measure.sceneId && measure.sceneId !== state.presentedSceneId) {
             measure = { sceneId: null, list: [] };
           }
+          // …and its Pings, cancelling their pending expiries so none fire late.
+          if (ping.sceneId && ping.sceneId !== state.presentedSceneId) {
+            for (const t of pingTimers.values()) clearTimeout(t);
+            pingTimers.clear();
+            ping = { sceneId: null, list: [] };
+          }
           render(state);
         },
         onMessage(msg) {
           if (msg.type === "fog/stroke") onFogStroke(msg);
           else if (msg.type === "measure/set") onMeasureSet(msg);
+          else if (msg.type === "ping/drop") onPingDrop(msg);
         },
       });
     </script>
