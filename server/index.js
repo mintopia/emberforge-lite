@@ -380,6 +380,20 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
         return;
       }
 
+      // A shared-Measurement set is likewise ephemeral (spec, story 44): the DM
+      // holds the working list, the store never sees it. Relay the shared set to
+      // the other windows (the Viewer, chiefly) so drawing, dismissing or clearing
+      // a shared Measurement lands live. DM-only Measurements are never sent.
+      if (message.type === 'measure/set') {
+        if (message.id && Array.isArray(message.measurements)) {
+          broadcast(
+            { type: 'measure/set', id: message.id, measurements: message.measurements },
+            socket,
+          );
+        }
+        return;
+      }
+
       // Removing an overlay retires its image file — capture the filename from the
       // pre-change state, since the apply below drops the descriptor that names it.
       const overlayToPurge =

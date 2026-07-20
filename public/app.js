@@ -9,6 +9,7 @@ import { normalizeGrid, gridPath } from './grid.js';
 import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
+import { normalizeMeasurement, measurementFeet, measurementSvg, measurementPixels } from './measure.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -21,9 +22,17 @@ let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
-let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays' | 'fog'
+let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays' | 'fog' | 'measure'
 let selectedOverlayId = null; // the overlay being placed on the stage, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
+// Measurements are ephemeral (never persisted, never in server state): the DM's
+// working list for the presented Scene, cleared when the presented Scene changes.
+// `measureTool` is the view-local choice — shape, and DM-only vs shared — the next
+// drawn Measurement takes. Shared ones broadcast to the Viewer; DM-only never do.
+const measureTool = { shape: 'ruler', shared: false };
+let measurements = []; // { id, shape, origin, end, shared } for measureSceneId
+let measureSceneId = null; // the Scene the current measurements belong to
+let measureDrag = null; // in-flight draw gesture, or null when idle
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
 // scene switch and is repainted in place as the DM paints (see the fog section).
@@ -108,10 +117,24 @@ function cameraFrame(cam, scene) {
 // --- rendering -------------------------------------------------------------
 
 function render() {
+  syncMeasureScene();
   renderPresentStatus();
   renderStage();
   renderInspector();
   renderLibrary();
+}
+
+// Measurements belong to the Scene on air and are cleared when it changes (spec,
+// story 44). When the presented Scene switches, drop the working list; if any
+// were shared, tell the Viewer to drop them too so re-presenting the old Scene
+// never brings its stale Measurements back.
+function syncMeasureScene() {
+  if (state.presentedSceneId === measureSceneId) return;
+  if (measureSceneId && measurements.some((m) => m.shared)) {
+    sync.send({ type: 'measure/set', id: measureSceneId, measurements: [] });
+  }
+  measurements = [];
+  measureSceneId = state.presentedSceneId;
 }
 
 // The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
@@ -125,6 +148,28 @@ function gridLayer(grid, scene) {
          aria-hidden="true"${g.showOnViewer ? '' : ' data-dm-only'}>
       <path class="grid-lines" d="${gridPath(g, scene.w, scene.h)}" vector-effect="non-scaling-stroke" />
     </svg>`;
+}
+
+// The Measurements drawn over the whole Scene as one SVG layer whose viewBox is
+// Scene Space, so each shape lines up with the map at any display size. It sits
+// above the Fog and below the Camera frame (DESIGN layer order: ephemeral over
+// fog), and renders whenever there are Measurements or the Measure tool is open
+// (so an in-progress draw has a layer to paint into). DM-only ones glow ember,
+// shared ones azure — the same markup the Viewer renders for the shared set.
+function measureLayer(scene) {
+  if (measurements.length === 0 && activeTool !== 'measure') return '';
+  return `
+    <svg class="measure-layer" data-measure-layer viewBox="0 0 ${scene.w} ${scene.h}"
+         preserveAspectRatio="none" aria-hidden="true">${measureItemsSvg()}</svg>`;
+}
+
+// The committed Measurements plus, mid-draw, the shape being dragged — the layer's
+// full contents, rebuilt in place during a gesture and on every render.
+function measureItemsSvg() {
+  const grid = normalizeGrid((state.presentedSceneId && findScene(state.presentedSceneId))?.scene.grid);
+  const items = measurements.map((m) => measurementSvg(grid, m));
+  if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
+  return items.join('');
 }
 
 // The Overlay images layered over the background, in z-order (array order). A
@@ -183,7 +228,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || ovDrag || fogDrag) return;
+  if (camDrag || ovDrag || fogDrag || measureDrag) return;
 
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
@@ -207,17 +252,19 @@ function renderStage() {
     const cam = scene.camera ?? defaultCamera(scene.background);
     const editingOverlays = activeTool === 'overlays';
     const paintingFog = activeTool === 'fog';
+    const drawingMeasure = activeTool === 'measure';
     // Fog is a persistent layer above the grid and below the Camera frame (DESIGN
     // layer order); it renders in every tool. Only the Fog tool paints it, and then
     // the Camera frame steps aside so the whole map is a paintable surface.
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}" style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
           ${fogCanvas}
+          ${measureLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
         </div>
@@ -306,6 +353,7 @@ function renderInspector() {
     grid: { title: 'Grid', empty: 'configure its Grid' },
     overlays: { title: 'Overlays', empty: 'layer Overlays on it' },
     fog: { title: 'Fog', empty: 'paint its Fog' },
+    measure: { title: 'Measure', empty: 'measure on it' },
   };
   const tool = TOOL[activeTool] ?? TOOL.grid;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
@@ -320,7 +368,9 @@ function renderInspector() {
       ? overlaysPanel(presented.scene, presented.campaign)
       : activeTool === 'fog'
         ? fogControls(presented.scene)
-        : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+        : activeTool === 'measure'
+          ? measureControls(presented.scene)
+          : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
   inspectorEl.innerHTML = `${toolTabs()}${panel}`;
 }
 
@@ -331,7 +381,7 @@ function toolTabs() {
   const tab = (id, label) =>
     `<button type="button" class="tool-tab${activeTool === id ? ' is-on' : ''}"
        data-tool-tab="${id}" aria-pressed="${activeTool === id}">${label}</button>`;
-  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}</div>`;
+  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}</div>`;
 }
 
 // The Overlays panel: add an image, then manage the layered list — each row toggles
@@ -432,6 +482,50 @@ function fogControls(scene) {
           ? 'Drag on the map to paint. Reveals on the presented Scene reach the Viewer live.'
           : 'Add a background first — the Fog covers the whole map until you paint it away.'
       }</p>
+    </div>`;
+}
+
+// The Measure inspector: pick the shape and whether the next Measurement is
+// DM-only or shared, then draw it on the map. The shape/share choice is view-local
+// (it sends nothing) — drawing on the stage is what creates a Measurement. The
+// share picker glows azure (data-tone="live"): this is exactly the DM-only vs
+// shared-to-the-Viewer distinction the azure signal is reserved for (DESIGN.md).
+function measureControls(scene) {
+  const grid = normalizeGrid(scene.grid);
+  const rows = measurements
+    .map((m, i) => {
+      const feet = Math.round(measurementFeet(grid, m));
+      const label = m.shape[0].toUpperCase() + m.shape.slice(1);
+      const tag = m.shared
+        ? '<span class="chip chip--live measure-chip">Shared</span>'
+        : '<span class="chip chip--dm measure-chip">DM-only</span>';
+      return `
+        <li class="measure-row">
+          <span class="measure-row-name">${label}</span>
+          <span class="mono measure-row-size">${feet} ft</span>
+          ${tag}
+          <button class="btn btn--ghost btn--icon" data-measure-dismiss="${i}" title="Dismiss" aria-label="Dismiss measurement">✕</button>
+        </li>`;
+    })
+    .reverse()
+    .join('');
+  return `
+    <div class="panel-head"><h2>Measure</h2></div>
+    <div class="inspector-body">
+      <p class="insp-sub">Draw a ruler, cone, circle or square. Each is sized in feet via the Grid scale; shared ones show live on the Viewer.</p>
+      ${segmented('Shape', 'shape', 'ember', [['ruler', 'Ruler'], ['cone', 'Cone'], ['circle', 'Circle'], ['square', 'Square']], measureTool.shape, 'measure-set')}
+      ${segmented('Visibility', 'shared', 'live', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Drag on the map to draw. Measurements are ephemeral — dismiss them below or clear all; they vanish on scene change.'
+          : 'Add a background first — Measurements are drawn on the map.'
+      }</p>
+      ${
+        measurements.length
+          ? `<ul class="measure-list">${rows}</ul>
+             <button class="btn btn--ghost measure-clear" data-measure-clear>Clear all</button>`
+          : '<p class="empty measure-empty">No measurements yet.</p>'
+      }
     </div>`;
 }
 
@@ -1170,6 +1264,112 @@ function onRelayedFogStroke(msg) {
   }
   if (!fogDrag) paintDmFogCanvas();
 }
+
+// --- measurements -----------------------------------------------------------
+
+// The Measure inspector controls: pick the shape or the DM-only/shared choice the
+// next draw takes, dismiss one Measurement, or clear them all. View-local, except
+// that dismissing or clearing a shared one re-broadcasts the shared set so the
+// Viewer drops it too.
+inspectorEl.addEventListener('click', (e) => {
+  const seg = e.target.closest('[data-measure-set]');
+  if (seg && inspectorEl.contains(seg)) {
+    if (seg.dataset.measureSet === 'shape') measureTool.shape = seg.dataset.value;
+    else measureTool.shared = seg.dataset.value === 'shared';
+    renderInspector();
+    return;
+  }
+  const dismiss = e.target.closest('[data-measure-dismiss]');
+  if (dismiss) {
+    const [removed] = measurements.splice(Number(dismiss.dataset.measureDismiss), 1);
+    if (removed?.shared) broadcastSharedMeasurements();
+    render();
+    return;
+  }
+  if (e.target.closest('[data-measure-clear]')) {
+    const hadShared = measurements.some((m) => m.shared);
+    measurements = [];
+    if (hadShared) broadcastSharedMeasurements();
+    render();
+  }
+});
+
+// Broadcast the presented Scene's shared Measurements to the Viewer — sent whenever
+// the shared set changes (one drawn, dismissed, or cleared). Ephemeral: it never
+// touches the store, the server just relays it (like a Fog stroke). DM-only
+// Measurements are never included, so they never leave the DM View (spec, story 43).
+function broadcastSharedMeasurements() {
+  const id = state.presentedSceneId;
+  if (!id) return;
+  const shared = measurements.filter((m) => m.shared).map((m) => normalizeMeasurement(m));
+  sync.send({ type: 'measure/set', id, measurements: shared });
+}
+
+// Rebuild just the measure layer in place during a draw — renderStage bows out
+// while measureDrag is set, like the other live gestures.
+function paintMeasureLayer() {
+  const layer = stageEl.querySelector('[data-measure-layer]');
+  if (layer) layer.innerHTML = measureItemsSvg();
+}
+
+// Draw a Measurement: press on the map to set the origin, drag to size it, release
+// to commit. The in-progress shape previews live in the measure layer; a commit
+// adds it to the list (and, if shared, broadcasts the set). A zero-size draw (a
+// click that never moved) commits nothing.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (activeTool !== 'measure') return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const scene = presented?.scene;
+  if (!scene?.background) return;
+
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface draws
+  }
+  measureDrag = {
+    scene: scene.background,
+    rect,
+    origin: scenePoint(rect, scene.background, e.clientX, e.clientY),
+    preview: null,
+  };
+  e.preventDefault();
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onMeasureMove);
+  window.addEventListener('pointerup', onMeasureUp, { once: true });
+});
+
+function onMeasureMove(e) {
+  if (!measureDrag) return;
+  measureDrag.preview = normalizeMeasurement({
+    shape: measureTool.shape,
+    origin: measureDrag.origin,
+    end: scenePoint(measureDrag.rect, measureDrag.scene, e.clientX, e.clientY),
+    shared: measureTool.shared,
+  });
+  paintMeasureLayer();
+}
+
+function onMeasureUp() {
+  window.removeEventListener('pointermove', onMeasureMove);
+  const drag = measureDrag;
+  measureDrag = null;
+  if (drag?.preview && measurementPixels(drag.preview) > 0) {
+    measurements.push({ ...drag.preview, id: crypto.randomUUID() });
+    if (drag.preview.shared) broadcastSharedMeasurements();
+  }
+  render(); // rebuild the stage cleanly now the draw is done
+}
+
+// Escape cancels an in-progress draw, dropping the preview without committing.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && measureDrag) {
+    window.removeEventListener('pointermove', onMeasureMove);
+    measureDrag = null;
+    render();
+  }
+});
 
 // --- drag-and-drop reorder -------------------------------------------------
 

@@ -1198,6 +1198,136 @@ body.viewer {
   font-size: clamp(18px, 3vw, 32px);
 }
 
+/* --- Measurements (ephemeral ruler / cone / circle / square) ---------------- */
+
+/* The Measure layer sits above the Fog and below the Camera frame (DESIGN layer
+   order: ephemeral over fog). It never eats pointer events — drawing is handled on
+   the scene canvas, like Fog. On the Viewer the same shapes render inside a
+   <g class="measure-layer"> that shares the Camera viewBox. */
+.measure-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* A Measurement's outline. Stroke stays crisp at any zoom (non-scaling-stroke,
+   like the Grid). DM-only glows ember; shared glows azure — the one colour
+   reserved for "live to the players' screen" (DESIGN.md). Area shapes carry a
+   faint fill so a cone or circle reads as a region, not just an edge; the ruler
+   is a bare line. */
+.measure line,
+.measure polygon,
+.measure circle,
+.measure rect {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.measure polygon,
+.measure circle,
+.measure rect {
+  fill: var(--ember);
+  fill-opacity: 0.12;
+}
+
+.measure--dm line,
+.measure--dm polygon,
+.measure--dm circle,
+.measure--dm rect {
+  stroke: var(--ember-bright);
+}
+
+.measure--shared polygon,
+.measure--shared circle,
+.measure--shared rect {
+  fill: var(--live);
+}
+
+.measure--shared line,
+.measure--shared polygon,
+.measure--shared circle,
+.measure--shared rect {
+  stroke: var(--live);
+}
+
+/* The size readout: mono numerals (every measured number is mono, DESIGN.md), with
+   a dark stroke drawn under the fill (paint-order) so it stays legible over any
+   map. Tinted to match its Measurement's ember/azure signal. */
+.measure-label {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-weight: 600;
+  fill: var(--ember-bright);
+  stroke: oklch(0.16 0.005 45 / 0.8);
+  stroke-width: 4px;
+  paint-order: stroke fill;
+}
+
+.measure--shared .measure-label {
+  fill: var(--live);
+}
+
+/* Drawing Measurements: the whole map is the draw surface, so the Camera frame
+   steps aside and the cursor reads as a crosshair (like Fog and Overlay edit). */
+.scene-canvas.is-measure-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.scene-canvas.is-measure-edit .camera {
+  pointer-events: none;
+}
+
+/* The active-Measurement list in the inspector: one row per Measurement with its
+   shape, size in feet, DM-only/shared tag, and a dismiss button. */
+.chip--dm {
+  color: var(--ink-muted);
+  background: var(--surface-2);
+}
+
+.measure-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.measure-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.measure-row-name {
+  font-size: var(--text-sm);
+}
+
+.measure-row-size {
+  margin-left: auto;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.measure-chip {
+  flex: none;
+}
+
+.measure-clear {
+  align-self: flex-start;
+}
+
+.measure-empty {
+  color: var(--ink-faint);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;

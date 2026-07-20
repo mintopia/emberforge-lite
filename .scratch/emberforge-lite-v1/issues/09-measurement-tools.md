@@ -4,10 +4,10 @@
 
 **Blocked by:** 06.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Ruler, cone, circle, and square tools, each showing its size in feet using the Grid scale.
-- [ ] Per-instance DM-only vs shared chosen as drawn; DM-only never reaches the Viewer.
-- [ ] Shared Measurements render on the Viewer live.
-- [ ] Measurements are ephemeral, dismissable, and cleared on scene change.
-- [ ] Seam A tests cover each shape's size-in-feet computation.
+- [x] Ruler, cone, circle, and square tools, each showing its size in feet using the Grid scale.
+- [x] Per-instance DM-only vs shared chosen as drawn; DM-only never reaches the Viewer.
+- [x] Shared Measurements render on the Viewer live.
+- [x] Measurements are ephemeral, dismissable, and cleared on scene change.
+- [x] Seam A tests cover each shape's size-in-feet computation.
