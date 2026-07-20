@@ -329,7 +329,7 @@ function renderStage() {
     // the Camera frame steps aside so the whole map is a paintable surface.
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
-      ${toolRail()}
+      ${toolbar()}
       <div class="stage-scene">
         <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
@@ -352,7 +352,7 @@ function renderStage() {
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
-      ${toolRail()}
+      ${toolbar()}
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
         <span class="chip chip--presented">On air</span>
         <h1 class="stage-title">Add a background</h1>
@@ -464,27 +464,27 @@ const TOOLS = [
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 
-// The tool palette (DESIGN.md §Layout): a floating rail docked to the stage's
-// inner-left edge so tools sit over the canvas they act on. A WAI-ARIA tablist —
+// The tool palette (DESIGN.md §Layout): a contextual toolbar floating along the
+// top of the stage, so tools sit over the canvas they act on. A WAI-ARIA tablist —
 // the active tool carries aria-selected and is the only one in the tab order;
 // Arrow/Home/End move between them (see the stage keydown handler).
-function toolRail() {
+function toolbar() {
   const btn = (t) =>
     `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}"
        data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
-       title="${t.label} (${t.key})" aria-label="${t.label} tool, shortcut ${t.key}"><span aria-hidden="true">${t.icon}</span></button>`;
-  return `<div class="tool-rail" role="tablist" aria-label="Tools">${TOOLS.map(btn).join('')}</div>`;
+       title="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span><span class="tool-label">${t.label}</span></button>`;
+  return `<div class="tool-bar" role="tablist" aria-label="Tools">${TOOLS.map(btn).join('')}</div>`;
 }
 
-// Switch the active tool. `focusTab` refocuses the newly-active rail button after
-// the re-render, so keyboard arrow-navigation keeps focus on the rail.
+// Switch the active tool. `focusTab` refocuses the newly-active toolbar button
+// after the re-render, so keyboard arrow-navigation keeps focus on the toolbar.
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     activeTool = tool;
     if (activeTool !== 'overlays') selectedOverlayId = null;
     render();
   }
-  if (focusTab) stageEl.querySelector(`.tool-rail [data-tool-tab="${tool}"]`)?.focus();
+  if (focusTab) stageEl.querySelector(`.tool-bar [data-tool-tab="${tool}"]`)?.focus();
 }
 
 // Rail interaction: click a tool to switch it; Arrow/Home/End navigate the
@@ -623,9 +623,10 @@ function fogControls(scene) {
 
 // The Measure inspector: pick the shape and whether the next Measurement is
 // DM-only or shared, then draw it on the map. The shape/share choice is view-local
-// (it sends nothing) — drawing on the stage is what creates a Measurement. The
-// share picker glows azure (data-tone="live"): this is exactly the DM-only vs
-// shared-to-the-Viewer distinction the azure signal is reserved for (DESIGN.md).
+// (it sends nothing) — drawing on the stage is what creates a Measurement. Azure is
+// reserved for "shared to the Viewer" (DESIGN.md), so the Visibility picker glows
+// azure ONLY on Shared; the private DM-only choice stays neutral. The tone follows
+// the active value, matching the Shared/DM-only chips on each drawn row.
 function measureControls(scene) {
   const grid = normalizeGrid(scene.grid);
   const rows = measurements
@@ -650,7 +651,7 @@ function measureControls(scene) {
     <div class="inspector-body">
       <p class="insp-sub">Draw a ruler, cone, circle or square. Each is sized in feet via the Grid scale; shared ones show live on the Viewer.</p>
       ${segmented('Shape', 'shape', 'ember', [['ruler', 'Ruler'], ['cone', 'Cone'], ['circle', 'Circle'], ['square', 'Square']], measureTool.shape, 'measure-set')}
-      ${segmented('Visibility', 'shared', 'live', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
+      ${segmented('Visibility', 'shared', measureTool.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
       <p class="hint grid-hint">${
         scene.background
           ? 'Drag on the map to draw. Measurements are ephemeral — dismiss them below or clear all; they vanish on scene change.'
@@ -1364,6 +1365,7 @@ function flushFogStamps() {
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (activeTool !== 'fog') return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a paint
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
@@ -1517,6 +1519,7 @@ function paintMeasureLayer() {
 // click that never moved) commits nothing.
 stageEl.addEventListener('pointerdown', (e) => {
   if (activeTool !== 'measure') return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a draw
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
@@ -1578,6 +1581,7 @@ window.addEventListener('keydown', (e) => {
 // re-rendering, so a second ping doesn't restart the first one's animation.
 stageEl.addEventListener('pointerdown', (e) => {
   if (activeTool !== 'ping') return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a ping drop
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
