@@ -89,7 +89,9 @@
 
   /* Azure — "live / shared to the Viewer" */
   --live: oklch(0.78 0.125 225);
+  --live-bright: oklch(0.86 0.15 222);
   --live-tint: oklch(0.78 0.125 225 / 0.16);
+  --live-glow: oklch(0.78 0.125 225 / 0.45);
 
   --success: oklch(0.78 0.14 155);
   --warning: oklch(0.82 0.135 85);
@@ -652,35 +654,47 @@ body {
   overflow: hidden; /* clips the pan/zoom transform on the Scene canvas */
 }
 
-/* Space held (or mid-pan) turns the whole stage into a grabbable surface. */
+/* Space held (or mid-pan) turns the whole stage into a grabbable surface. With the
+   Grid tool the map itself invites a left-drag pan, so it shows the grab cursor. */
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.stage.is-panning .stage-inner,
-.stage-inner.is-panning {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit) {
+  cursor: grab;
+}
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit)
+  .camera:not(.is-locked) {
+  cursor: move;
+}
+.stage-inner.is-panning,
+.stage-inner.is-panning .scene-canvas,
+.stage-inner.is-panning .camera {
   cursor: grabbing;
 }
 
-/* The tool palette: a contextual toolbar floating along the top of the stage
-   (DESIGN.md §Layout) so tools sit over the canvas they act on, mirroring the
-   status strip at the bottom. It is the tool switcher — the inspector is purely
-   its contextual panel. The active tool glows ember like every other selection. */
+/* The tool palette: a toolbar docked across the top of the stage (DESIGN.md
+   §Layout), mirroring the status strip at the bottom. It is the tool switcher —
+   the inspector is purely its contextual panel. The active tool glows ember like
+   every other selection. */
+.toolbar-dock {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.toolbar-dock[hidden] {
+  display: none;
+}
+.toolbar-spacer {
+  flex: 1;
+}
 .tool-bar {
-  position: absolute;
-  top: var(--sp-4);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: var(--z-controls);
   display: flex;
   flex-direction: row;
   gap: var(--sp-1);
-  padding: var(--sp-1);
-  max-width: calc(100% - var(--sp-6));
-  border: 1px solid var(--border);
-  border-radius: var(--r-full);
-  background: oklch(0.205 0.006 45 / 0.82);
-  backdrop-filter: blur(8px);
-  box-shadow: var(--shadow-2, 0 8px 24px oklch(0 0 0 / 0.45));
 }
 
 .tool-bar .tool {
@@ -1144,13 +1158,13 @@ body {
 }
 
 .switch input:checked + .switch-track {
-  background: var(--live-tint);
-  border-color: var(--live);
+  background: var(--ember-tint);
+  border-color: var(--ember);
 }
 
 .switch input:checked + .switch-track .switch-thumb {
   transform: translateX(18px);
-  background: var(--live);
+  background: var(--ember-bright);
 }
 
 .switch input:focus-visible + .switch-track {
@@ -1382,7 +1396,7 @@ body.viewer {
 .measure circle,
 .measure rect {
   vector-effect: non-scaling-stroke;
-  stroke-width: 2;
+  stroke-width: 3;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
@@ -1391,9 +1405,14 @@ body.viewer {
 .measure circle,
 .measure rect {
   fill: var(--ember);
-  fill-opacity: 0.12;
+  fill-opacity: 0.16;
 }
 
+/* A glow lifts the outline off any map so the shape reads bright at a glance —
+   ember for DM-only, azure for shared (the reserved "live to players" colour). */
+.measure--dm {
+  filter: drop-shadow(0 0 3px var(--ember-glow));
+}
 .measure--dm line,
 .measure--dm polygon,
 .measure--dm circle,
@@ -1401,17 +1420,20 @@ body.viewer {
   stroke: var(--ember-bright);
 }
 
+.measure--shared {
+  filter: drop-shadow(0 0 3px var(--live-glow));
+}
 .measure--shared polygon,
 .measure--shared circle,
 .measure--shared rect {
-  fill: var(--live);
+  fill: var(--live-bright);
 }
 
 .measure--shared line,
 .measure--shared polygon,
 .measure--shared circle,
 .measure--shared rect {
-  stroke: var(--live);
+  stroke: var(--live-bright);
 }
 
 /* The size readout: mono numerals (every measured number is mono, DESIGN.md), with
@@ -1419,15 +1441,15 @@ body.viewer {
    map. Tinted to match its Measurement's ember/azure signal. */
 .measure-label {
   font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-weight: 600;
+  font-weight: 700;
   fill: var(--ember-bright);
-  stroke: oklch(0.16 0.005 45 / 0.8);
-  stroke-width: 4px;
+  stroke: oklch(0.16 0.005 45 / 0.9);
+  stroke-width: 5px;
   paint-order: stroke fill;
 }
 
 .measure--shared .measure-label {
-  fill: var(--live);
+  fill: var(--live-bright);
 }
 
 /* Drawing Measurements: the whole map is the draw surface, so the Camera frame
@@ -1683,24 +1705,15 @@ body.viewer {
 
 /* --- DM View improvements --------------------------------------------------- */
 
-/* The stage's floating On-air badge (top-left): live status, or the hand-off that
-   puts the edited Scene on air. Distinct from the tool bar (top-centre). */
+/* The On-air badge, docked at the right end of the toolbar: live status, or the
+   hand-off that puts the edited Scene on air. */
 .stage-badge {
-  position: absolute;
-  top: var(--sp-4);
-  left: var(--sp-4);
-  z-index: var(--z-controls);
   display: inline-flex;
   align-items: center;
   gap: var(--sp-2);
+  flex: none;
 }
 .stage-badge--off {
-  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-full);
-  background: oklch(0.205 0.006 45 / 0.82);
-  backdrop-filter: blur(8px);
-  box-shadow: var(--shadow-2, 0 8px 24px oklch(0 0 0 / 0.45));
   font-size: var(--text-sm);
 }
 

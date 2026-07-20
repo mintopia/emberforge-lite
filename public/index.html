@@ -55,6 +55,9 @@
            The editing Scene may differ from the one On Air. A status bar spans the
            bottom with the cursor position and zoom controls. -->
       <main class="stage">
+        <!-- Docked tool bar across the top of the stage: the tool switcher plus the
+             On-air state. Rendered from state; hidden when no Scene is open. -->
+        <div class="toolbar-dock" id="toolbar" hidden><!-- rendered from state --></div>
         <div class="stage-inner" id="stage"><!-- rendered from state --></div>
         <div class="statusbar" id="statusbar" hidden>
           <span class="sb-item sb-pos" title="Cursor position in Scene Space">

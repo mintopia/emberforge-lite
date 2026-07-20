@@ -36,8 +36,18 @@ already supports editing a non-presented Scene — see `server/index.js:431`).
    reveal vs hide.
 
 ## Notes
-- Locks and pan/zoom are view-local (per DM window, reset on reload / Scene
-  change). No schema/server change.
+- Pan/zoom is view-local (per DM window, reset on reload / Scene change).
 - Measurements & Pings re-key to `editingSceneId`; broadcasts tagged with that id
   are ignored by the Viewer unless that Scene is also the Presented Scene, which
   is the correct behaviour (you only reach players with what's On Air).
+
+## Follow-ups (round 2)
+- **Locks are now persistent**, not view-local. `scene.cameraLocked` +
+  `scene/set-camera-lock`, and `overlay.locked` + `overlay/set-lock` — persisted
+  per Scene and mirrored across DM windows (edit-only; never changes the Viewer).
+- **Docked toolbar**: the floating tool pill is now a bar docked across the top of
+  the stage (tools left, On-air/Put-on-air right), out of the map's pointer area.
+- **Panning fix**: plain left-drag on the map now pans with the Grid tool (plus
+  the existing middle-drag / Space+drag). The map shows a grab cursor.
+- **Colour**: switch toggles are ember (were azure); Measurement rulers brightened
+  (thicker stroke + glow, brighter labels) — ember for DM-only, azure for shared.

@@ -59,6 +59,10 @@ export function normalizeOverlay(overlay) {
     w: Math.max(MIN_OVERLAY, num(o.w, MIN_OVERLAY)),
     h: Math.max(MIN_OVERLAY, num(o.h, MIN_OVERLAY)),
     visible: o.visible !== false,
+    // `locked` pins the overlay in place so it can't be dragged or scaled at edit
+    // time; defaults off. Persisted like `visible` (a Scene property, not a view
+    // preference), so a locked prop stays locked across reloads and windows.
+    locked: o.locked === true,
   };
 }
 

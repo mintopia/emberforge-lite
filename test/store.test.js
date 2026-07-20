@@ -533,6 +533,35 @@ test('toggling overlay visibility flips it; re-toggling to the same value is a n
   assert.equal(store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id }), null); // non-boolean
 });
 
+test('locking an overlay persists the flag; re-locking to the same value is a no-op', () => {
+  const store = storeWithBackground();
+  const added = addOverlay(store, 'id2');
+  const id = added.campaigns[0].scenes[0].overlays[0].id;
+  assert.equal(added.campaigns[0].scenes[0].overlays[0].locked, false, 'defaults unlocked');
+
+  const locked = store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id, locked: true });
+  assert.equal(locked.campaigns[0].scenes[0].overlays[0].locked, true);
+  // A move still applies while locked (the flag only gates the UI), and it keeps the lock.
+  const moved = store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 5 } });
+  assert.equal(moved.campaigns[0].scenes[0].overlays[0].locked, true, 'lock survives an update');
+
+  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id, locked: true }), null); // no-op
+  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id }), null); // non-boolean
+  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: 'nope', locked: true }), null); // unknown
+});
+
+test('locking the Camera persists per Scene; re-locking to the same value is a no-op', () => {
+  const store = storeWithBackground();
+  assert.equal(store.getState().campaigns[0].scenes[0].cameraLocked, false, 'defaults unlocked');
+
+  const locked = store.apply({ type: 'scene/set-camera-lock', id: 'id2', locked: true });
+  assert.equal(locked.campaigns[0].scenes[0].cameraLocked, true);
+
+  assert.equal(store.apply({ type: 'scene/set-camera-lock', id: 'id2', locked: true }), null); // no-op
+  assert.equal(store.apply({ type: 'scene/set-camera-lock', id: 'id2' }), null); // non-boolean
+  assert.equal(store.apply({ type: 'scene/set-camera-lock', id: 'ghost', locked: true }), null); // unknown scene
+});
+
 test('reordering overlays changes z-order (array order)', () => {
   const store = storeWithBackground();
   addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');

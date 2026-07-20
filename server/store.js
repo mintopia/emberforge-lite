@@ -47,7 +47,16 @@ export function emptyLibrary() {
 // re-fetch the authoritative mask (ADR-0006). The pixel bytes live on disk in the
 // Scene's asset folder, authored by the browser; only this descriptor is state.
 function newScene(id, name) {
-  return { id, name, background: null, camera: null, grid: defaultGrid(), overlays: [], fog: null };
+  return {
+    id,
+    name,
+    background: null,
+    camera: null,
+    cameraLocked: false,
+    grid: defaultGrid(),
+    overlays: [],
+    fog: null,
+  };
 }
 
 // A fresh, fully-fogged Fog descriptor sized to a background's Scene Space.
@@ -285,6 +294,19 @@ export class Store {
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
+      case 'scene/set-camera-lock': {
+        // Pin or release the Camera frame so it can't be dragged/resized. A DM
+        // convenience persisted per Scene; edit-only, so it never changes what the
+        // Viewer renders. No-op if the flag is unchanged.
+        if (typeof message.locked !== 'boolean') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        if ((found.scene.cameraLocked === true) === message.locked) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], cameraLocked: message.locked };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
       case 'scene/set-grid': {
         // The DM configures the Scene's Grid — type, cell size, offset, hex
         // orientation, feet-per-cell, and whether it shows on the Viewer. Messages
@@ -387,6 +409,25 @@ export class Store {
         if (current.visible === message.visible) return null;
         const nextOverlays = overlays.slice();
         nextOverlays[oi] = { ...current, visible: message.visible };
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/set-lock': {
+        // Pin or release an overlay so it can't be dragged/scaled at edit time.
+        // Persistent per Scene like visibility; edit-only, so it never reaches the
+        // Viewer's rendering. No-op for a missing id or an unchanged flag.
+        if (typeof message.locked !== 'boolean') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const overlays = found.scene.overlays ?? [];
+        const oi = overlays.findIndex((o) => o.id === message.overlayId);
+        if (oi === -1) return null;
+        const current = normalizeOverlay(overlays[oi]);
+        if (current.locked === message.locked) return null;
+        const nextOverlays = overlays.slice();
+        nextOverlays[oi] = { ...current, locked: message.locked };
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };

@@ -14,6 +14,7 @@ import { normalizePing, pingSvg, PING_TTL_MS } from './ping.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
+const toolbarEl = document.getElementById('toolbar');
 const inspectorEl = document.getElementById('inspector');
 const presentStatusEl = document.getElementById('present-status');
 const statusEl = document.getElementById('status');
@@ -37,11 +38,17 @@ const ZOOM_MAX = 8;
 let spaceDown = false; // Space held → left-drag pans the stage (also middle-drag)
 let panDrag = null; // in-flight stage pan gesture, or null when idle
 
-// View-local locks (per DM window): the Camera frame and individual Overlays the
-// DM has pinned so they can't be dragged or resized. Not persisted — a safety
-// catch against nudging a framed shot, not a scene property.
-let cameraLocked = false;
-const lockedOverlays = new Set();
+// Locks (the Camera frame and individual Overlays the DM has pinned so they can't
+// be dragged or resized) are Scene state now — persisted on the server, so they
+// survive reloads and hold across every DM window. Read them off the edited Scene.
+function cameraLockedNow() {
+  return editingScene()?.scene.cameraLocked === true;
+}
+function overlayLocked(id) {
+  const scene = editingScene()?.scene;
+  const ov = (scene?.overlays ?? []).find((o) => o.id === id);
+  return ov ? normalizeOverlay(ov).locked : false;
+}
 
 let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
@@ -197,14 +204,15 @@ function cameraFrame(cam, scene) {
   const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
   // A locked Camera can't be dragged or resized: drop the handles and flag it so
   // the pointerdown handler bows out (view-local lock, ticket criterion 6).
-  const handles = cameraLocked
+  const locked = cameraLockedNow();
+  const handles = locked
     ? ''
     : ['nw', 'ne', 'sw', 'se', 'e', 'w']
         .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
         .join('');
   return `
-    <div class="camera${cameraLocked ? ' is-locked' : ''}" data-camera style="${style}">
-      <span class="cam-label">${cameraLocked ? '<span class="cam-lock" aria-hidden="true">🔒</span> ' : ''}Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
+    <div class="camera${locked ? ' is-locked' : ''}" data-camera style="${style}">
+      <span class="cam-label">${locked ? '<span class="cam-lock" aria-hidden="true">🔒</span> ' : ''}Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
       ${handles}
     </div>`;
 }
@@ -216,6 +224,7 @@ function render() {
   syncMeasureScene();
   syncPingScene();
   renderPresentStatus();
+  renderToolbar();
   renderStage();
   renderInspector();
   renderLibrary();
@@ -330,7 +339,7 @@ function overlayEditLayer(scene) {
   return (scene.overlays ?? [])
     .map((raw) => {
       const o = normalizeOverlay(raw);
-      const locked = lockedOverlays.has(o.id);
+      const locked = o.locked;
       const selected = o.id === selectedOverlayId && !locked;
       const p = rectPercents(o, scene.background);
       const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
@@ -372,16 +381,6 @@ function renderStage() {
   }
 
   const { scene, campaign } = editing;
-  const onAir = scene.id === state.presentedSceneId;
-  // A floating badge, top-left of the stage: whether the edited Scene is what
-  // players see, and the one-click way to put it there. Switching Scenes no longer
-  // presents them — this is the explicit hand-off (ticket criterion 1).
-  const badge = onAir
-    ? `<span class="stage-badge chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
-    : `<span class="stage-badge stage-badge--off">
-         <span class="muted">Editing · off air</span>
-         <button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>
-       </span>`;
   if (scene.background) {
     // The whole Scene shows on the DM View at the Scene's own aspect; over it the
     // DM frames a 16:9 Camera rectangle — drag its body to pan, its handles to
@@ -400,8 +399,6 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
-      ${toolbar()}
-      ${badge}
       <div class="stage-scene">
         <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
@@ -419,8 +416,6 @@ function renderStage() {
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
-      ${toolbar()}
-      ${badge}
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
         <h1 class="stage-title">Add a background</h1>
         <p class="hint">Drag an image here, or click to choose a file. Its pixel
@@ -560,7 +555,7 @@ function sceneHeader(scene, campaign) {
       </div>
       <label class="scene-head-lock">
         <span class="switch">
-          <input type="checkbox"${cameraLocked ? ' checked' : ''} data-camera-lock />
+          <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </span>
         <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
@@ -583,9 +578,10 @@ inspectorEl.addEventListener('click', (e) => {
 
 inspectorEl.addEventListener('change', (e) => {
   const lock = e.target.closest('[data-camera-lock]');
-  if (!lock) return;
-  cameraLocked = lock.checked;
-  renderStage(); // repaint the frame with/without handles
+  if (!lock || !editingSceneId) return;
+  // Persist the Camera lock; the server's echo repaints the frame with/without
+  // handles, like every other Scene edit.
+  sync.send({ type: 'scene/set-camera-lock', id: editingSceneId, locked: lock.checked });
 });
 
 // The tools, in rail/keyboard order. Each has a mnemonic hotkey and a glyph for
@@ -601,16 +597,37 @@ const TOOLS = [
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 
-// The tool palette (DESIGN.md §Layout): a contextual toolbar floating along the
-// top of the stage, so tools sit over the canvas they act on. A WAI-ARIA tablist —
-// the active tool carries aria-selected and is the only one in the tab order;
-// Arrow/Home/End move between them (see the stage keydown handler).
+// The tool palette (DESIGN.md §Layout): a WAI-ARIA tablist docked across the top of
+// the stage. The active tool carries aria-selected and is the only one in the tab
+// order; Arrow/Home/End move between them (see the toolbar keydown handler).
 function toolbar() {
   const btn = (t) =>
     `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}"
        data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
        title="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span><span class="tool-label">${t.label}</span></button>`;
   return `<div class="tool-bar" role="tablist" aria-label="Tools">${TOOLS.map(btn).join('')}</div>`;
+}
+
+// The On-air state shown at the right of the docked toolbar: a live chip when the
+// edited Scene is what players see, or the explicit Put-on-air hand-off otherwise
+// (switching Scenes no longer presents them — ticket criterion 1).
+function stageBadge(scene) {
+  return scene.id === state.presentedSceneId
+    ? `<span class="stage-badge chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
+    : `<span class="stage-badge stage-badge--off">
+         <span class="muted">Off air</span>
+         <button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>
+       </span>`;
+}
+
+// Render the docked toolbar: the tool tabs and the On-air badge. Hidden when no
+// Scene is open for editing.
+function renderToolbar() {
+  const editing = editingScene();
+  toolbarEl.hidden = !editing;
+  toolbarEl.innerHTML = editing
+    ? `${toolbar()}<span class="toolbar-spacer"></span>${stageBadge(editing.scene)}`
+    : '';
 }
 
 // Switch the active tool. `focusTab` refocuses the newly-active toolbar button
@@ -621,18 +638,23 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     if (activeTool !== 'overlays') selectedOverlayId = null;
     render();
   }
-  if (focusTab) stageEl.querySelector(`.tool-bar [data-tool-tab="${tool}"]`)?.focus();
+  if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
 }
 
-// Rail interaction: click a tool to switch it; Arrow/Home/End navigate the
-// tablist with focus following. The rail lives in the stage, so these listen on
-// stageEl (registered once; the rail is re-rendered inside it each render).
-stageEl.addEventListener('click', (e) => {
+// Toolbar interaction: click a tool to switch it (or Put-on-air to present);
+// Arrow/Home/End navigate the tablist with focus following. Registered once on the
+// docked toolbar, whose contents re-render each frame.
+toolbarEl.addEventListener('click', (e) => {
   const tab = e.target.closest('[data-tool-tab]');
-  if (tab) setActiveTool(tab.dataset.toolTab); // arrow keys handle keyboard focus
+  if (tab) {
+    setActiveTool(tab.dataset.toolTab); // arrow keys handle keyboard focus
+    return;
+  }
+  const live = e.target.closest('[data-action="go-live"]');
+  if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
 
-stageEl.addEventListener('keydown', (e) => {
+toolbarEl.addEventListener('keydown', (e) => {
   if (!e.target.closest('[data-tool-tab]')) return;
   let idx = TOOL_ORDER.indexOf(activeTool);
   if (e.key === 'ArrowDown' || e.key === 'ArrowRight') idx = (idx + 1) % TOOL_ORDER.length;
@@ -685,7 +707,7 @@ function overlaysPanel(scene, campaign) {
 // buttons is the target array index the reorder moves it to.
 function overlayRow(o, i, count, campaign, scene) {
   const selected = o.id === selectedOverlayId;
-  const locked = lockedOverlays.has(o.id);
+  const locked = o.locked;
   const thumb = `background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')`;
   return `
     <div class="ov-item${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-off'}${locked ? ' is-locked' : ''}"
@@ -952,14 +974,12 @@ inspectorEl.addEventListener('click', (e) => {
         render();
       }
       break;
-    case 'overlay-lock':
-      if (lockedOverlays.has(id)) lockedOverlays.delete(id);
-      else {
-        lockedOverlays.add(id);
-        if (selectedOverlayId === id) selectedOverlayId = null; // drop the handles
-      }
-      render();
+    case 'overlay-lock': {
+      const nextLocked = !overlayLocked(id);
+      if (nextLocked && selectedOverlayId === id) selectedOverlayId = null; // drop the handles
+      sendOverlay({ type: 'overlay/set-lock', overlayId: id, locked: nextLocked });
       break;
+    }
     case 'overlay-up':
     case 'overlay-down':
       sendOverlay({ type: 'overlay/reorder', overlayId: id, toIndex: Number(value) });
@@ -1241,7 +1261,7 @@ stageEl.addEventListener('drop', (e) => {
 let camSendScheduled = false; // rAF-coalesced send, so we emit at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (cameraLocked || isPanGesture(e)) return; // locked frame / stage pan takes over
+  if (cameraLockedNow() || isPanGesture(e)) return; // locked frame / stage pan takes over
   const cameraEl = e.target.closest('.camera');
   if (!cameraEl || !stageEl.contains(cameraEl)) return;
   const presented = editingScene();
@@ -1369,10 +1389,24 @@ function zoomBy(factor) {
   zoomAt(r.left + r.width / 2, r.top + r.height / 2, view.zoom * factor);
 }
 
-// A pan gesture: middle-button, or Space held with the primary button. The tool
-// pointerdown handlers call this to bow out so a pan never paints or draws.
+// A pan gesture the map tools must bow out of: middle-button, or Space held with
+// the primary button. (The plain left-drag pan is Grid-tool-only, so those tools
+// never see it — no need to include it here.)
 function isPanGesture(e) {
   return e.button === 1 || (spaceDown && e.button === 0);
+}
+
+// Whether this pointerdown should start a stage pan. Beyond middle-/Space-drag, a
+// plain left-drag on empty map pans when the Grid tool is active (it has no map
+// gesture of its own) and the press didn't land on the Camera frame or a control —
+// the most discoverable way to pan on a trackpad.
+function wantsPan(e) {
+  if (isPanGesture(e)) return true;
+  return (
+    e.button === 0 &&
+    activeTool === 'grid' &&
+    !e.target.closest('.camera, .tool-bar, .stage-badge, [data-action], button, input, a, label')
+  );
 }
 
 // Wheel over the map zooms toward the cursor.
@@ -1402,7 +1436,7 @@ window.addEventListener('keyup', (e) => {
 
 // Middle-drag or Space+drag pans the stage.
 stageEl.addEventListener('pointerdown', (e) => {
-  if (!isPanGesture(e) || !stageEl.querySelector('[data-canvas]')) return;
+  if (!wantsPan(e) || !stageEl.querySelector('[data-canvas]')) return;
   e.preventDefault();
   panDrag = { startX: e.clientX, startY: e.clientY, panX: view.panX, panY: view.panY };
   stageEl.classList.add('is-panning');
@@ -1508,7 +1542,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   const frameEl = e.target.closest('.overlay-frame');
   if (!frameEl || !stageEl.contains(frameEl)) return;
   const overlayId = frameEl.dataset.overlay;
-  if (lockedOverlays.has(overlayId)) return; // pinned in place (view-local lock)
+  if (overlayLocked(overlayId)) return; // pinned in place (persisted lock)
   const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background) return;
