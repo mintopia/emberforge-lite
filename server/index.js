@@ -12,9 +12,11 @@ import { dirname, join, normalize } from 'node:path';
 import { WebSocketServer } from 'ws';
 
 import { Store } from './store.js';
+import { createPersistence } from './persistence.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
+const DATA_DIR = join(__dirname, '..', 'data');
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -58,7 +60,10 @@ async function serveStatic(req, res) {
 // Build the server without starting it, so tests can drive it on an ephemeral
 // port. Returns a small handle: `listen(port)` resolves to the bound port,
 // `close()` shuts everything down, and `store` exposes the state for assertions.
-export function createServer({ store = new Store() } = {}) {
+//
+// `onChange(state)` fires after every applied change, before the broadcast — the
+// server uses it to autosave to disk; tests can inject their own or omit it.
+export function createServer({ store = new Store(), onChange } = {}) {
   const http = createHttpServer(serveStatic);
   const wss = new WebSocketServer({ server: http, path: '/ws' });
 
@@ -85,7 +90,18 @@ export function createServer({ store = new Store() } = {}) {
         return; // ignore malformed frames
       }
       const nextState = store.apply(message);
-      if (nextState) broadcast({ type: 'state', state: nextState });
+      if (nextState) {
+        // Autosave every persistent change before telling clients about it, so
+        // the on-disk library never lags behind what players are seeing.
+        onChange?.(nextState);
+        // The library is DM-facing metadata; one broadcast keeps every DM View
+        // in sync. The Viewer derives its output purely from the Presented
+        // Scene (see viewer.html), so a state frame from editing a non-presented
+        // Scene leaves the Viewer's rendering unchanged — the spec's "editing a
+        // non-presented Scene broadcasts nothing" concerns renderable Scene
+        // edits (camera, fog, overlays), which arrive with those later tickets.
+        broadcast({ type: 'state', state: nextState });
+      }
     });
   });
 
@@ -93,10 +109,12 @@ export function createServer({ store = new Store() } = {}) {
     http,
     wss,
     store,
-    listen(port = 0) {
+    listen(port = 0, host) {
       return new Promise((resolve, reject) => {
         http.once('error', reject);
-        http.listen(port, () => resolve(http.address().port));
+        const done = () => resolve(http.address().port);
+        if (host) http.listen(port, host, done);
+        else http.listen(port, done);
       });
     },
     close() {
@@ -112,8 +130,15 @@ export function createServer({ store = new Store() } = {}) {
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
   const port = Number(process.env.PORT) || 4173;
-  const server = createServer();
-  server.listen(port).then((bound) => {
-    console.log(`EmberForge Lite — DM View: http://localhost:${bound}/`);
+  const host = process.env.HOST || 'localhost';
+
+  // Restore the library from disk, then persist every change through the same
+  // handle (autosave). This is the whole of ADR-0001's "survives a restart".
+  const persistence = createPersistence(DATA_DIR);
+  const store = new Store(await persistence.load());
+  const server = createServer({ store, onChange: (state) => persistence.save(state) });
+
+  server.listen(port, host).then((bound) => {
+    console.log(`EmberForge Lite — DM View: http://${host}:${bound}/`);
   });
 }

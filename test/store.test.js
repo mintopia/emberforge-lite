@@ -1,0 +1,296 @@
+// Seam A — the library domain reducer (pure) and its on-disk round-trip.
+//
+// These assert external behaviour: given a message, what state comes back —
+// never internal call sequences. The Store gets a deterministic id factory so
+// assertions can name the ids it mints.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { Store, emptyLibrary } from '../server/store.js';
+import { createPersistence } from '../server/persistence.js';
+
+// A Store whose ids are stable (c1, c2, … / s1, s2, …) so tests can reference
+// what they create without reaching into internals.
+function seededStore(state) {
+  let n = 0;
+  return new Store(state, { newId: () => `id${++n}` });
+}
+
+// Convenience: apply a sequence of messages, returning the final state.
+function drive(store, messages) {
+  let state = store.getState();
+  for (const m of messages) {
+    const next = store.apply(m);
+    if (next) state = next;
+  }
+  return state;
+}
+
+// --- Campaign CRUD + reorder -----------------------------------------------
+
+test('creating campaigns appends them with generated ids', () => {
+  const store = seededStore();
+  const state = drive(store, [
+    { type: 'campaign/create', name: 'Ashfall Reach' },
+    { type: 'campaign/create', name: 'Gilded Coast' },
+  ]);
+  assert.deepEqual(
+    state.campaigns.map((c) => [c.id, c.name, c.scenes.length]),
+    [
+      ['id1', 'Ashfall Reach', 0],
+      ['id2', 'Gilded Coast', 0],
+    ],
+  );
+});
+
+test('a blank campaign name falls back to a default', () => {
+  const store = seededStore();
+  const state = store.apply({ type: 'campaign/create', name: '   ' });
+  assert.equal(state.campaigns[0].name, 'Untitled campaign');
+});
+
+test('renaming a campaign changes only its name', () => {
+  const store = seededStore();
+  drive(store, [{ type: 'campaign/create', name: 'Old' }]);
+  const state = store.apply({ type: 'campaign/rename', id: 'id1', name: 'New' });
+  assert.equal(state.campaigns[0].name, 'New');
+});
+
+test('renaming a missing campaign is ignored (no broadcast)', () => {
+  const store = seededStore();
+  drive(store, [{ type: 'campaign/create', name: 'Only' }]);
+  assert.equal(store.apply({ type: 'campaign/rename', id: 'nope', name: 'X' }), null);
+});
+
+test('deleting a campaign removes it and clears the Presented Scene if it lived there', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'present', sceneId: 'id2' },
+  ]);
+  assert.equal(store.getState().presentedSceneId, 'id2');
+  const state = store.apply({ type: 'campaign/delete', id: 'id1' });
+  assert.equal(state.campaigns.length, 0);
+  assert.equal(state.presentedSceneId, null, 'nothing is on air once its campaign is gone');
+});
+
+test('reordering campaigns moves one to a new index', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'campaign/create', name: 'B' }, // id2
+    { type: 'campaign/create', name: 'C' }, // id3
+  ]);
+  const state = store.apply({ type: 'campaign/reorder', id: 'id3', toIndex: 0 });
+  assert.deepEqual(state.campaigns.map((c) => c.name), ['C', 'A', 'B']);
+});
+
+test('reordering to the same index is a no-op', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' },
+    { type: 'campaign/create', name: 'B' },
+  ]);
+  assert.equal(store.apply({ type: 'campaign/reorder', id: 'id1', toIndex: 0 }), null);
+});
+
+// --- Scene CRUD + duplicate + reorder --------------------------------------
+
+test('scenes are created inside their campaign', () => {
+  const store = seededStore();
+  const state = drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'scene/create', campaignId: 'id1', name: 'Bridge' }, // id3
+  ]);
+  assert.deepEqual(state.campaigns[0].scenes.map((s) => s.name), ['Cave', 'Bridge']);
+});
+
+test('creating a scene in a missing campaign is ignored', () => {
+  const store = seededStore();
+  drive(store, [{ type: 'campaign/create', name: 'A' }]);
+  assert.equal(store.apply({ type: 'scene/create', campaignId: 'ghost', name: 'X' }), null);
+});
+
+test('duplicating a scene inserts a copy right after the original', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'scene/create', campaignId: 'id1', name: 'Bridge' }, // id3
+  ]);
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  const scenes = state.campaigns[0].scenes;
+  assert.deepEqual(scenes.map((s) => s.name), ['Cave', 'Cave (copy)', 'Bridge']);
+  // The copy is a distinct scene with its own id.
+  assert.notEqual(scenes[1].id, scenes[0].id);
+});
+
+test('renaming a scene finds it across campaigns', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'campaign/create', name: 'B' }, // id2
+    { type: 'scene/create', campaignId: 'id2', name: 'Cave' }, // id3
+  ]);
+  const state = store.apply({ type: 'scene/rename', id: 'id3', name: 'Deep Cave' });
+  assert.equal(state.campaigns[1].scenes[0].name, 'Deep Cave');
+});
+
+test('deleting the Presented Scene clears what is on air', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'present', sceneId: 'id2' },
+  ]);
+  const state = store.apply({ type: 'scene/delete', id: 'id2' });
+  assert.equal(state.campaigns[0].scenes.length, 0);
+  assert.equal(state.presentedSceneId, null);
+});
+
+test('deleting a non-presented scene leaves the Presented Scene alone', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'scene/create', campaignId: 'id1', name: 'Bridge' }, // id3
+    { type: 'present', sceneId: 'id2' },
+  ]);
+  const state = store.apply({ type: 'scene/delete', id: 'id3' });
+  assert.equal(state.presentedSceneId, 'id2');
+});
+
+test('reordering scenes moves within the campaign', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'One' }, // id2
+    { type: 'scene/create', campaignId: 'id1', name: 'Two' }, // id3
+    { type: 'scene/create', campaignId: 'id1', name: 'Three' }, // id4
+  ]);
+  const state = store.apply({ type: 'scene/reorder', id: 'id4', toIndex: 0 });
+  assert.deepEqual(state.campaigns[0].scenes.map((s) => s.name), ['Three', 'One', 'Two']);
+});
+
+test('reordering a scene downward to the last position works', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'One' }, // id2
+    { type: 'scene/create', campaignId: 'id1', name: 'Two' }, // id3
+    { type: 'scene/create', campaignId: 'id1', name: 'Three' }, // id4
+  ]);
+  // Move the first scene to the end — the index the DM View sends when a row is
+  // dropped below the last one (toIndex === siblings-without-dragged length).
+  const state = store.apply({ type: 'scene/reorder', id: 'id2', toIndex: 2 });
+  assert.deepEqual(state.campaigns[0].scenes.map((s) => s.name), ['Two', 'Three', 'One']);
+});
+
+// --- Presenting -------------------------------------------------------------
+
+test('presenting an existing scene sets it as the Presented Scene', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+  ]);
+  const state = store.apply({ type: 'present', sceneId: 'id2' });
+  assert.equal(state.presentedSceneId, 'id2');
+});
+
+test('presenting a scene that does not exist is ignored', () => {
+  const store = seededStore();
+  drive(store, [{ type: 'campaign/create', name: 'A' }]);
+  assert.equal(store.apply({ type: 'present', sceneId: 'ghost' }), null);
+});
+
+test('presenting null clears the Viewer', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    { type: 'present', sceneId: 'id2' },
+  ]);
+  const state = store.apply({ type: 'present', sceneId: null });
+  assert.equal(state.presentedSceneId, null);
+});
+
+test('every applied change bumps rev; ignored ones do not', () => {
+  const store = seededStore();
+  const created = store.apply({ type: 'campaign/create', name: 'A' });
+  assert.equal(created.rev, 1);
+  assert.equal(store.apply({ type: 'campaign/rename', id: 'ghost', name: 'X' }), null);
+  const renamed = store.apply({ type: 'campaign/rename', id: 'id1', name: 'B' });
+  assert.equal(renamed.rev, 2, 'rev only advances on effective changes');
+});
+
+test('unknown and malformed messages are ignored', () => {
+  const store = seededStore();
+  assert.equal(store.apply({ type: 'nonsense' }), null);
+  assert.equal(store.apply(null), null);
+  assert.equal(store.apply('not an object'), null);
+});
+
+// --- Persistence: JSON round-trip + restart restore -------------------------
+
+test('the library round-trips through disk unchanged', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-lib-'));
+  try {
+    const store = seededStore();
+    const state = drive(store, [
+      { type: 'campaign/create', name: 'Ashfall Reach' }, // id1
+      { type: 'scene/create', campaignId: 'id1', name: 'Emberforge' }, // id2
+      { type: 'scene/create', campaignId: 'id1', name: 'Cinder Bridge' }, // id3
+      { type: 'present', sceneId: 'id2' },
+    ]);
+
+    const persistence = createPersistence(dir);
+    await persistence.save(state);
+
+    const restored = await persistence.load();
+    assert.deepEqual(restored, state, 'what we saved is exactly what we load back');
+    // And the file is real, human-readable JSON on disk (ADR-0001).
+    const onDisk = JSON.parse(await readFile(persistence.file, 'utf8'));
+    assert.equal(onDisk.presentedSceneId, 'id2');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a fresh data directory loads an empty library', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-lib-'));
+  try {
+    const restored = await createPersistence(dir).load();
+    assert.deepEqual(restored, emptyLibrary());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('restarting from a saved file resumes exactly (survives a restart)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-lib-'));
+  try {
+    // Session one: build a library and autosave it.
+    const persistence = createPersistence(dir);
+    const state = drive(seededStore(), [
+      { type: 'campaign/create', name: 'One-Shots' }, // id1
+      { type: 'scene/create', campaignId: 'id1', name: 'Tavern Brawl' }, // id2
+    ]);
+    await persistence.save(state);
+
+    // Session two: a brand-new server process reloads and keeps mutating.
+    const reloaded = await createPersistence(dir).load();
+    const store = new Store(reloaded, { newId: () => 'id3' });
+    const next = store.apply({ type: 'scene/create', campaignId: 'id1', name: 'Back Alley' });
+
+    assert.deepEqual(next.campaigns[0].scenes.map((s) => s.name), ['Tavern Brawl', 'Back Alley']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -9,19 +9,30 @@
   </head>
   <body class="viewer">
     <!-- Pure output surface: no controls of its own, so a stray click or key on
-         the shared screen can't change what players see (spec, story 45). -->
-    <div class="viewer-note viewer-empty" id="note">Waiting for the DM…</div>
+         the shared screen can't change what players see (spec, story 45). It
+         renders the Presented Scene; for this ticket that's the Scene's name,
+         and later tickets replace it with the framed map. -->
+    <div class="viewer-note viewer-empty" id="scene">Waiting for the DM…</div>
 
     <script type="module">
       import { connectSync } from "./sync.js";
 
-      const noteEl = document.getElementById("note");
+      const sceneEl = document.getElementById("scene");
+
+      function presentedName(state) {
+        if (!state.presentedSceneId) return "";
+        for (const c of state.campaigns ?? []) {
+          const scene = c.scenes.find((s) => s.id === state.presentedSceneId);
+          if (scene) return scene.name;
+        }
+        return "";
+      }
 
       connectSync({
         onState(state) {
-          const text = state.note ?? "";
-          noteEl.textContent = text === "" ? "Waiting for the DM…" : text;
-          noteEl.classList.toggle("viewer-empty", text === "");
+          const name = presentedName(state);
+          sceneEl.textContent = name === "" ? "Waiting for the DM…" : name;
+          sceneEl.classList.toggle("viewer-empty", name === "");
         },
       });
     </script>

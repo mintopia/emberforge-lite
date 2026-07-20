@@ -1,47 +1,204 @@
 // The server-owned shared state and the rules for changing it.
 //
-// For the walking skeleton this holds a single trivial field (`note`) so the
-// end-to-end sync pipe can be proven without any real Scene domain. Later
-// tickets replace/extend this shape (Presented Scene, camera, fog, overlays)
-// and add disk persistence; the seam — `getState()` plus `apply(message)`
-// returning the new state — is designed to stay.
+// This is the library domain: Campaigns, the Scenes they own, and which Scene
+// is currently the Presented Scene (the one mirrored to the Viewer). It is a
+// pure reducer — no DOM, no network, no disk I/O — so the logic that can be
+// wrong stays trivial to test and reason about (spec, Seam A). Persistence
+// lives alongside in `persistence.js`; the server wires the two together.
 //
-// No DOM, no network, no I/O: this is plain state logic so it stays trivial to
-// test and reason about.
+// The seam is deliberately stable: `getState()` returns a snapshot and
+// `apply(message)` returns the new state (or null when nothing changed, so the
+// caller can skip a needless broadcast). Later tickets extend a Scene with a
+// background, overlays, grid, camera and fog without changing this contract.
 
-function initialState() {
-  return { note: '', rev: 0 };
+import { randomUUID } from 'node:crypto';
+
+// The shape a fresh install starts from, shared with persistence so a missing
+// or unreadable save file falls back to exactly what an in-memory Store uses.
+export function emptyLibrary() {
+  return { campaigns: [], presentedSceneId: null, rev: 0 };
+}
+
+// A Scene carries only a name for now; the background, grid, camera, overlays
+// and fog arrive in later tickets. Keeping the factory in one place means those
+// tickets extend the shape here and duplication/round-trips follow for free.
+function newScene(id, name) {
+  return { id, name };
+}
+
+// Locate a scene and the campaign that owns it. Scene ids are globally unique,
+// so a scene-scoped message need only carry the scene id.
+function locateScene(campaigns, sceneId) {
+  for (let ci = 0; ci < campaigns.length; ci++) {
+    const scenes = campaigns[ci].scenes;
+    const si = scenes.findIndex((s) => s.id === sceneId);
+    if (si !== -1) return { ci, si, campaign: campaigns[ci], scene: scenes[si] };
+  }
+  return null;
+}
+
+// Move the item with `id` to `toIndex` within `list`, returning a new array —
+// or null if the item is missing or already sits at that position (a no-op the
+// caller reports as "nothing changed").
+function reordered(list, id, toIndex) {
+  const from = list.findIndex((item) => item.id === id);
+  if (from === -1) return null;
+  const to = Math.max(0, Math.min(list.length - 1, toIndex | 0));
+  if (from === to) return null;
+  const next = list.slice();
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+// Replace campaign `ci`'s scene list, returning a new campaigns array — the
+// immutable "edit one campaign's scenes" move every scene action shares.
+function withScenes(campaigns, ci, scenes) {
+  const next = campaigns.slice();
+  next[ci] = { ...next[ci], scenes };
+  return next;
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== '';
 }
 
 export class Store {
   #state;
+  #newId;
 
-  constructor(state = initialState()) {
-    this.#state = { ...state };
+  // `newId` is injectable so tests can assert on stable ids; production uses a
+  // UUID. Deep-clones the seed so an external reference can't mutate our state.
+  constructor(state = emptyLibrary(), { newId = randomUUID } = {}) {
+    this.#state = structuredClone(state);
+    this.#newId = newId;
   }
 
-  // A defensive copy so callers can't mutate the source of truth in place.
+  // A defensive deep copy so callers can't mutate the source of truth in place.
   getState() {
-    return { ...this.#state };
+    return structuredClone(this.#state);
   }
 
-  // Apply an inbound change message and return the new state. Unknown or
-  // malformed messages are ignored (state is returned unchanged) so a stray
-  // client can never crash the server. Returns null when nothing changed, so
-  // the caller can decide whether a broadcast is warranted.
+  // Apply an inbound change message and return the new state. Unknown, malformed
+  // or no-op messages are ignored (null is returned, state unchanged) so a stray
+  // client can never crash the server or trigger an empty broadcast.
   apply(message) {
     if (!message || typeof message !== 'object') return null;
 
-    if (message.type === 'set' && message.patch && typeof message.patch === 'object') {
-      const next = { ...this.#state };
-      if (typeof message.patch.note === 'string') {
-        next.note = message.patch.note;
-      }
-      next.rev = this.#state.rev + 1;
-      this.#state = next;
-      return this.getState();
-    }
+    const next = this.#reduce(message);
+    if (!next) return null;
 
-    return null;
+    next.rev = this.#state.rev + 1;
+    this.#state = next;
+    return this.getState();
+  }
+
+  // Returns the next state (a fresh object) for a handled, effective change, or
+  // null otherwise. Never mutates the current state; the caller stamps `rev`.
+  #reduce(message) {
+    const state = this.#state;
+    const campaigns = state.campaigns;
+
+    switch (message.type) {
+      case 'campaign/create': {
+        const name = isNonEmptyString(message.name) ? message.name.trim() : 'Untitled campaign';
+        const campaign = { id: this.#newId(), name, scenes: [] };
+        return { ...state, campaigns: [...campaigns, campaign] };
+      }
+
+      case 'campaign/rename': {
+        if (!isNonEmptyString(message.name)) return null;
+        const idx = campaigns.findIndex((c) => c.id === message.id);
+        if (idx === -1) return null;
+        const nextCampaigns = campaigns.slice();
+        nextCampaigns[idx] = { ...nextCampaigns[idx], name: message.name.trim() };
+        return { ...state, campaigns: nextCampaigns };
+      }
+
+      case 'campaign/delete': {
+        const target = campaigns.find((c) => c.id === message.id);
+        if (!target) return null;
+        const nextCampaigns = campaigns.filter((c) => c.id !== message.id);
+        // If the Presented Scene lived in this campaign, nothing is on air now.
+        const presentedGone = target.scenes.some((s) => s.id === state.presentedSceneId);
+        return {
+          ...state,
+          campaigns: nextCampaigns,
+          presentedSceneId: presentedGone ? null : state.presentedSceneId,
+        };
+      }
+
+      case 'campaign/reorder': {
+        const nextCampaigns = reordered(campaigns, message.id, message.toIndex);
+        if (!nextCampaigns) return null;
+        return { ...state, campaigns: nextCampaigns };
+      }
+
+      case 'scene/create': {
+        const idx = campaigns.findIndex((c) => c.id === message.campaignId);
+        if (idx === -1) return null;
+        const name = isNonEmptyString(message.name) ? message.name.trim() : 'Untitled scene';
+        const scene = newScene(this.#newId(), name);
+        const nextCampaigns = campaigns.slice();
+        nextCampaigns[idx] = {
+          ...nextCampaigns[idx],
+          scenes: [...nextCampaigns[idx].scenes, scene],
+        };
+        return { ...state, campaigns: nextCampaigns };
+      }
+
+      case 'scene/rename': {
+        if (!isNonEmptyString(message.name)) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], name: message.name.trim() };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/duplicate': {
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const copy = {
+          ...structuredClone(found.scene),
+          id: this.#newId(),
+          name: `${found.scene.name} (copy)`,
+        };
+        const scenes = found.campaign.scenes.slice();
+        scenes.splice(found.si + 1, 0, copy); // insert right after the original
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/delete': {
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const scenes = found.campaign.scenes.filter((s) => s.id !== message.id);
+        return {
+          ...state,
+          campaigns: withScenes(campaigns, found.ci, scenes),
+          presentedSceneId:
+            state.presentedSceneId === message.id ? null : state.presentedSceneId,
+        };
+      }
+
+      case 'scene/reorder': {
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const scenes = reordered(found.campaign.scenes, message.id, message.toIndex);
+        if (!scenes) return null;
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'present': {
+        // null clears the Viewer; any other value must name an existing scene.
+        const sceneId = message.sceneId ?? null;
+        if (sceneId !== null && !locateScene(campaigns, sceneId)) return null;
+        if (sceneId === state.presentedSceneId) return null;
+        return { ...state, presentedSceneId: sceneId };
+      }
+
+      default:
+        return null;
+    }
   }
 }

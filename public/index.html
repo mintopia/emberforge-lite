@@ -7,9 +7,13 @@
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="app.css" />
   </head>
-  <body>
+  <body class="dm">
     <header class="topbar">
-      <span class="wordmark">EmberForge Lite</span>
+      <span class="wordmark">EmberForge&nbsp;<span class="lite">Lite</span></span>
+      <span class="vr"></span>
+      <span class="present-status" id="present-status">
+        <span class="muted">Nothing presented</span>
+      </span>
       <span class="spacer"></span>
       <span class="chip" id="status" data-status="connecting">
         <span class="dot"></span><span id="status-text">Connecting…</span>
@@ -17,55 +21,30 @@
       <button class="btn btn--primary" id="open-viewer">Open Viewer</button>
     </header>
 
-    <main>
-      <label class="label" for="note">Shared note (walking-skeleton payload)</label>
-      <textarea
-        class="note-input"
-        id="note"
-        placeholder="Type here — it appears live on the Viewer…"
-      ></textarea>
-      <p class="hint">
-        This trivial shared note proves the runtime pipe: the server owns it, the
-        Viewer mirrors it live over the WebSocket, and reloading either window
-        restores it. Real Scene state replaces it in later tickets.
-      </p>
-    </main>
+    <div class="app">
+      <!-- Library: Campaigns and the Scenes they own. -->
+      <aside class="library">
+        <div class="panel-head">
+          <h2>Campaigns</h2>
+          <button
+            class="btn btn--ghost btn--icon"
+            data-action="new-campaign"
+            title="New campaign"
+            aria-label="New campaign"
+          >
+            +
+          </button>
+        </div>
+        <div class="scroll" id="library"><!-- rendered from state --></div>
+      </aside>
 
-    <script type="module">
-      import { connectSync } from "./sync.js";
+      <!-- Stage: for this ticket it just reflects which Scene is on air. Later
+           tickets fill it with the map, camera, grid and fog. -->
+      <main class="stage">
+        <div class="stage-inner" id="stage"><!-- rendered from state --></div>
+      </main>
+    </div>
 
-      const note = document.getElementById("note");
-      const status = document.getElementById("status");
-      const statusText = document.getElementById("status-text");
-
-      const sync = connectSync({
-        onState(state) {
-          // Don't clobber the DM's own typing; sync the field only while it's
-          // unfocused (first load, or a change from another window).
-          if (document.activeElement !== note) {
-            note.value = state.note;
-          }
-        },
-        onStatus(state) {
-          status.dataset.status = state;
-          // Reflects this window's own link to the server — not whether a
-          // Viewer is attached — so keep the label about the connection.
-          statusText.textContent =
-            state === "connected"
-              ? "Connected"
-              : state === "disconnected"
-                ? "Reconnecting…"
-                : "Connecting…";
-        },
-      });
-
-      note.addEventListener("input", () => {
-        sync.set({ note: note.value });
-      });
-
-      document.getElementById("open-viewer").addEventListener("click", () => {
-        window.open("viewer.html", "emberforge-viewer", "width=1280,height=720");
-      });
-    </script>
+    <script type="module" src="app.js"></script>
   </body>
 </html>

@@ -1,25 +1,61 @@
-/* Walking-skeleton styling. A small, deliberate subset of the tokens in
-   DESIGN.md so both windows read as EmberForge (dark stone + ember, azure for
-   "live to the Viewer") without pulling in the full design system before the
-   client-facing tickets need it. */
+/* EmberForge Lite — DM View + Viewer styling.
+
+   Adopts the durable design tokens from DESIGN.md (dark stone + ember, azure for
+   "live to the Viewer"). This ticket covers the library and the Presented Scene
+   indicator; the stage's real layers (map, camera, grid, fog) arrive later and
+   will lean on these same tokens. */
 
 :root {
+  /* Neutrals — near-black stone, a whisper of warm tint */
   --bg: oklch(0.16 0.005 45);
   --surface: oklch(0.205 0.006 45);
   --surface-2: oklch(0.245 0.007 45);
   --surface-3: oklch(0.295 0.008 45);
   --border: oklch(0.33 0.008 45);
+  --border-strong: oklch(0.44 0.01 45);
   --ink: oklch(0.965 0.004 60);
   --ink-muted: oklch(0.8 0.006 60);
   --ink-faint: oklch(0.66 0.007 60);
-  --ember: oklch(0.72 0.165 47);
-  --ember-ink: oklch(0.2 0.05 45);
-  --live: oklch(0.78 0.125 225);
 
+  /* Ember — the brand: primary actions, selection, the Presented Scene */
+  --ember: oklch(0.72 0.165 47);
+  --ember-bright: oklch(0.8 0.15 55);
+  --ember-dim: oklch(0.56 0.12 42);
+  --ember-ink: oklch(0.2 0.05 45);
+  --ember-tint: oklch(0.72 0.165 47 / 0.15);
+  --ember-glow: oklch(0.72 0.165 47 / 0.4);
+
+  /* Azure — "live / shared to the Viewer" */
+  --live: oklch(0.78 0.125 225);
+  --live-tint: oklch(0.78 0.125 225 / 0.16);
+
+  --danger: oklch(0.68 0.175 25);
+
+  /* Spacing (4px base), radius, type */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --text-xs: 11px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --r-sm: 6px;
   --r-md: 9px;
   --r-full: 999px;
 
-  font-family: system-ui, "Hanken Grotesk", sans-serif;
+  --dur-fast: 120ms;
+  --dur: 180ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --z-topbar: 40;
+
+  font-family: "Hanken Grotesk", system-ui, sans-serif;
+  font-size: var(--text-base);
+  color-scheme: dark;
 }
 
 * {
@@ -33,62 +69,23 @@ body {
   color: var(--ink);
 }
 
-/* --- DM View --------------------------------------------------------------- */
-
-.topbar {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  height: 52px;
-  padding: 0 20px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
-.wordmark {
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.spacer {
-  flex: 1;
-}
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--r-full);
-  font-size: 12px;
-  color: var(--ink-muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-}
-
-.chip .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--r-full);
-  background: var(--ink-faint);
-}
-
-.chip[data-status="connected"] {
-  color: var(--live);
-}
-
-.chip[data-status="connected"] .dot {
-  background: var(--live);
-}
+/* --- Shared components ------------------------------------------------------ */
 
 .btn {
   font: inherit;
-  padding: 8px 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--ink);
   cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .btn:hover {
@@ -121,48 +118,431 @@ body {
 
 .btn--primary:hover {
   filter: brightness(1.08);
+  background: var(--ember);
 }
 
-main {
-  max-width: 720px;
-  margin: 0 auto;
-  padding: 32px 20px;
+.btn--ghost {
+  background: transparent;
+  border-color: transparent;
 }
 
-.label {
-  display: block;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--ink-faint);
-  margin-bottom: 8px;
+.btn--ghost:hover {
+  background: var(--surface-3);
+  border-color: transparent;
 }
 
-.note-input {
-  width: 100%;
-  min-height: 160px;
-  resize: vertical;
-  font: inherit;
-  padding: 14px;
-  border-radius: var(--r-md);
+.btn--icon {
+  padding: var(--sp-1) var(--sp-2);
+  line-height: 1;
+  color: var(--ink-muted);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-full);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  background: var(--surface-2);
   border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--ink);
+  white-space: nowrap;
 }
 
-.note-input:focus {
-  outline: none;
-  border-color: var(--ember);
+.chip .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-full);
+  background: var(--ink-faint);
+}
+
+.chip[data-status="connected"] {
+  color: var(--live);
+}
+
+.chip[data-status="connected"] .dot {
+  background: var(--live);
+}
+
+.chip--live {
+  color: var(--live);
+  background: var(--live-tint);
+  border-color: transparent;
+}
+
+.chip--live .dot {
+  background: var(--live);
+}
+
+.chip--presented {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+  border-color: transparent;
+}
+
+.dot--pulse {
+  animation: pulse 1.8s var(--ease-out) infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 var(--live-tint);
+  }
+  50% {
+    opacity: 0.6;
+    box-shadow: 0 0 0 5px transparent;
+  }
+}
+
+.muted {
+  color: var(--ink-muted);
 }
 
 .hint {
-  margin-top: 16px;
   color: var(--ink-muted);
-  font-size: 13px;
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
-/* --- Viewer ---------------------------------------------------------------- */
+/* --- Top bar ---------------------------------------------------------------- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-topbar);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  height: 52px;
+  padding: 0 var(--sp-5);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.wordmark {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ember-bright);
+}
+
+.wordmark .lite {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.vr {
+  width: 1px;
+  height: 24px;
+  background: var(--border);
+}
+
+.present-status {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+}
+
+.present-name {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.spacer {
+  flex: 1;
+}
+
+/* --- App layout ------------------------------------------------------------- */
+
+.app {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  height: calc(100vh - 52px);
+}
+
+.library {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--sp-3) var(--sp-4);
+}
+
+.panel-head h2 {
+  margin: 0;
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-faint);
+  font-weight: 700;
+}
+
+.library .scroll {
+  overflow-y: auto;
+  padding: 0 var(--sp-2) var(--sp-4);
+  flex: 1;
+}
+
+.empty {
+  padding: var(--sp-4);
+  color: var(--ink-faint);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.empty--scenes {
+  padding: var(--sp-1) 0 var(--sp-2);
+}
+
+/* --- Campaigns -------------------------------------------------------------- */
+
+.campaign {
+  margin-bottom: var(--sp-1);
+  border-radius: var(--r-md);
+}
+
+.campaign.dragging {
+  opacity: 0.5;
+}
+
+.campaign > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.campaign > summary::-webkit-details-marker {
+  display: none;
+}
+
+.campaign > summary:hover {
+  background: var(--surface-2);
+}
+
+.campaign > summary .caret {
+  color: var(--ink-faint);
+  font-size: var(--text-xs);
+  transition: transform var(--dur) var(--ease-out);
+}
+
+.campaign[open] > summary .caret {
+  transform: rotate(90deg);
+}
+
+.campaign-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.campaign .count {
+  margin-left: var(--sp-1);
+  color: var(--ink-faint);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+/* Row actions reveal on hover to keep the resting panel calm. */
+.row-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.campaign > summary:hover .row-actions {
+  opacity: 1;
+}
+
+/* In a scene row the actions share a grid track, so fully collapse them when
+   idle (rather than just fading) — that hands their width back to the name. */
+.scene .row-actions {
+  display: none;
+  opacity: 1;
+}
+
+.scene:hover .row-actions,
+.scene:focus-within .row-actions {
+  display: inline-flex;
+}
+
+/* On hover the actions take the trailing space, so drop the "On air" chip to
+   keep the name readable in the narrow panel. */
+.scene:hover .chip--presented,
+.scene:focus-within .chip--presented {
+  display: none;
+}
+
+.row-actions .btn--icon:hover {
+  color: var(--ink);
+}
+
+.row-actions [data-action$="delete"]:hover {
+  color: var(--danger);
+}
+
+/* --- Scenes ----------------------------------------------------------------- */
+
+.scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--sp-1) 0 var(--sp-2) var(--sp-4);
+}
+
+.scene {
+  display: grid;
+  grid-template-columns: auto 44px 1fr auto auto;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.scene:hover {
+  background: var(--surface-2);
+}
+
+.scene:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+.scene[aria-selected="true"] {
+  background: var(--surface-2);
+}
+
+.scene.dragging {
+  opacity: 0.5;
+}
+
+.scene .grip {
+  color: var(--ink-faint);
+  cursor: grab;
+  opacity: 0;
+  font-size: var(--text-sm);
+  transition: opacity var(--dur-fast);
+}
+
+.scene:hover .grip {
+  opacity: 1;
+}
+
+.scene .thumb {
+  width: 44px;
+  height: 28px;
+  border-radius: 5px;
+  background: linear-gradient(135deg, var(--surface-3), var(--surface));
+  border: 1px solid var(--border);
+}
+
+.scene .meta {
+  min-width: 0;
+}
+
+.scene .meta .t {
+  display: block;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scene.is-presented {
+  background: var(--ember-tint);
+}
+
+.scene.is-presented .thumb {
+  border-color: var(--ember-dim);
+  box-shadow: 0 0 0 1px var(--ember-glow);
+}
+
+.scene.is-presented .meta .t {
+  color: var(--ember-bright);
+}
+
+.new-scene {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  margin-top: var(--sp-1);
+  padding: var(--sp-2);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink-faint);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.new-scene:hover {
+  color: var(--ink);
+  border-color: var(--ember-dim);
+}
+
+/* --- Stage ------------------------------------------------------------------ */
+
+.stage {
+  display: grid;
+  place-items: center;
+  padding: var(--sp-6);
+  overflow: auto;
+}
+
+.stage-card {
+  max-width: 560px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+.stage-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 700;
+}
+
+.stage-card--empty .stage-title {
+  color: var(--ink-faint);
+  font-weight: 600;
+}
+
+.stage-sub {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+/* --- Viewer ----------------------------------------------------------------- */
 
 body.viewer {
   display: grid;
@@ -185,4 +565,11 @@ body.viewer {
 .viewer-empty {
   color: var(--ink-faint);
   font-size: clamp(18px, 3vw, 32px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
 }

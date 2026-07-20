@@ -3,6 +3,9 @@ node_modules/
 dist/
 *.log
 
+# Local library data (the DM's campaigns, scenes, images, fog) — per-machine
+data/
+
 # Local agent & tooling state (per-developer, not shared)
 .playwright-cli/
 .claude/settings.local.json

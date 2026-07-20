@@ -4,9 +4,9 @@
 
 **Blocked by:** 02.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Create, rename, delete, and reorder Campaigns; changes persist on disk and survive a restart.
-- [ ] Create, rename, duplicate, delete, and reorder Scenes within a Campaign; changes persist.
-- [ ] Selecting a Presented Scene broadcasts it to the Viewer; the Viewer reflects the change.
-- [ ] `node --test` covers a store JSON round-trip and the present broadcast.
+- [x] Create, rename, delete, and reorder Campaigns; changes persist on disk and survive a restart.
+- [x] Create, rename, duplicate, delete, and reorder Scenes within a Campaign; changes persist.
+- [x] Selecting a Presented Scene broadcasts it to the Viewer; the Viewer reflects the change.
+- [x] `node --test` covers a store JSON round-trip and the present broadcast.

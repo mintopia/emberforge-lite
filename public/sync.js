@@ -43,11 +43,12 @@ export function connectSync({ onState, onStatus } = {}) {
   open();
 
   return {
-    // Push a change to the shared state. Dropped silently while disconnected —
-    // the next full snapshot on reconnect re-syncs the window regardless.
-    set(patch) {
+    // Send a change message to the server (the source of truth). Dropped
+    // silently while disconnected — the next full snapshot on reconnect re-syncs
+    // the window regardless, so the client never has to buffer or retry.
+    send(message) {
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'set', patch }));
+        ws.send(JSON.stringify(message));
       }
     },
     close() {
