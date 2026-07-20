@@ -272,15 +272,18 @@ body {
   animation: pulse 1.8s var(--ease-out) infinite;
 }
 
+/* An expanding azure ring — a legible "live to players" heartbeat — rather than a
+   near-invisible opacity blink. It starts as a solid glow ring and fades out as it
+   grows (radar idiom); the dot itself stays solid. */
 @keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-    box-shadow: 0 0 0 0 var(--live-tint);
+  0% {
+    box-shadow: 0 0 0 0 var(--live-glow);
   }
-  50% {
-    opacity: 0.6;
-    box-shadow: 0 0 0 5px transparent;
+  70% {
+    box-shadow: 0 0 0 6px oklch(0.78 0.125 225 / 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 oklch(0.78 0.125 225 / 0);
   }
 }
 
