@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 
 import { defaultCamera, clampCamera } from '../public/camera.js';
 import { defaultGrid, normalizeGrid } from '../public/grid.js';
+import { defaultOverlay, normalizeOverlay } from '../public/overlays.js';
 
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
@@ -22,8 +23,8 @@ export function emptyLibrary() {
   return { campaigns: [], presentedSceneId: null, rev: 0 };
 }
 
-// A Scene carries a name, its background, its Camera and its Grid; overlays and
-// fog arrive in later tickets. `background` is null until the DM adds one — when
+// A Scene carries a name, its background, its Camera, its Grid and its Overlays;
+// fog arrives in a later ticket. `background` is null until the DM adds one — when
 // set it is `{ file, w, h, mime }`, where the pixel dimensions (w, h) define the
 // Scene's Scene Space (spec, story 9). `camera` is the 16:9 rect in Scene Space
 // the Viewer frames (spec, story 30); it is null until there is a background to
@@ -31,11 +32,14 @@ export function emptyLibrary() {
 // `grid` is the square/hex cell overlay and measurement scale (Seam A); it exists
 // from the start (a default 5 ft square) so the DM can align it and toggle it per
 // Scene, and it is persistent state that mirrors to the Viewer (spec, stories
-// 17-23). The image bytes live on disk in the Scene's own asset folder; only this
-// metadata is part of the library state. Keeping the factory in one place means
-// later tickets extend the shape here and duplication/round-trips follow for free.
+// 17-23). `overlays` is an ordered list of layered images (spec, stories 12-16);
+// array order is the z-order (earlier paints underneath), each carries its own
+// placement and a play-time `visible` toggle. Image bytes live on disk in the
+// Scene's own asset folder; only this metadata is part of the library state.
+// Keeping the factory in one place means later tickets extend the shape here and
+// duplication/round-trips follow for free.
 function newScene(id, name) {
-  return { id, name, background: null, camera: null, grid: defaultGrid() };
+  return { id, name, background: null, camera: null, grid: defaultGrid(), overlays: [] };
 }
 
 // Validate the background metadata a set-background message carries. The image
@@ -280,6 +284,104 @@ export class Store {
         if (JSON.stringify(grid) === JSON.stringify(current)) return null;
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], grid };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/add': {
+        // The server writes the image into the Scene's asset folder first, then
+        // applies this to record the descriptor. `overlay` carries the file, its
+        // mime, and the image's native pixel size (w, h) — used only to place and
+        // aspect-fit it; the stored overlay's own w/h are its placed size. Overlays
+        // layer on Scene Space, so the Scene must already have a background.
+        const desc = message.overlay;
+        if (!desc || typeof desc !== 'object' || !isNonEmptyString(desc.file)) return null;
+        if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.background) return null;
+        const rect = defaultOverlay(found.scene.background, { w: desc.w, h: desc.h });
+        const overlay = normalizeOverlay({
+          id: this.#newId(),
+          file: desc.file,
+          mime: desc.mime ?? '',
+          ...rect,
+          visible: true,
+        });
+        const overlays = [...(found.scene.overlays ?? []), overlay];
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/update': {
+        // Edit-time placement: the DM pans/scales an overlay. The patch carries any
+        // of x/y/w/h in Scene Space; it merges onto the current overlay and passes
+        // through normalizeOverlay (the shared gate). A patch that changes nothing
+        // returns null so no needless broadcast fires. Never repositions during
+        // play — the client only sends this from the edit surface (spec, story 13).
+        const patch = message.patch;
+        if (!patch || typeof patch !== 'object') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const overlays = found.scene.overlays ?? [];
+        const oi = overlays.findIndex((o) => o.id === message.overlayId);
+        if (oi === -1) return null;
+        const current = normalizeOverlay(overlays[oi]);
+        const merged = { ...current };
+        for (const k of ['x', 'y', 'w', 'h']) {
+          if (Number.isFinite(patch[k])) merged[k] = patch[k];
+        }
+        const overlay = normalizeOverlay(merged);
+        if (JSON.stringify(overlay) === JSON.stringify(current)) return null;
+        const nextOverlays = overlays.slice();
+        nextOverlays[oi] = overlay;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/set-visible': {
+        // The one overlay edit that happens live during play: toggling visibility,
+        // which mirrors to the Viewer immediately for the Presented Scene (spec,
+        // stories 14-15). Persistent per Scene like any other overlay state.
+        if (typeof message.visible !== 'boolean') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const overlays = found.scene.overlays ?? [];
+        const oi = overlays.findIndex((o) => o.id === message.overlayId);
+        if (oi === -1) return null;
+        const current = normalizeOverlay(overlays[oi]);
+        if (current.visible === message.visible) return null;
+        const nextOverlays = overlays.slice();
+        nextOverlays[oi] = { ...current, visible: message.visible };
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/reorder': {
+        // Change z-order by moving an overlay within the Scene's list (earlier =
+        // underneath). Edit-time only. `reordered` returns null for a missing id or
+        // a no-op move, which we pass straight through as "nothing changed".
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const nextOverlays = reordered(found.scene.overlays ?? [], message.overlayId, message.toIndex);
+        if (!nextOverlays) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'overlay/remove': {
+        // Drop an overlay from the Scene. The server retires the image file from
+        // disk after this applies (it reads the file to remove from the pre-change
+        // state). No-op if the id is unknown.
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const overlays = found.scene.overlays ?? [];
+        if (!overlays.some((o) => o.id === message.overlayId)) return null;
+        const nextOverlays = overlays.filter((o) => o.id !== message.overlayId);
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 

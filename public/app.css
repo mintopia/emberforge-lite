@@ -930,6 +930,188 @@ body {
   margin: 0;
 }
 
+/* --- Overlays --------------------------------------------------------------- */
+
+/* Inspector tool switch: which tool the contextual panel configures. */
+.tool-tabs {
+  display: flex;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-4) 0;
+}
+
+.tool-tab {
+  flex: 1;
+  padding: var(--sp-2) var(--sp-3);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+  cursor: pointer;
+  transition:
+    color var(--dur) var(--ease-out),
+    border-color var(--dur) var(--ease-out);
+}
+
+.tool-tab:hover {
+  color: var(--ink);
+}
+
+.tool-tab.is-on {
+  color: var(--ember-bright);
+  border-bottom-color: var(--ember);
+}
+
+.tool-tab:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+.insp-sub {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+.ov-add {
+  width: 100%;
+  justify-content: center;
+}
+
+.ov-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* One overlay row: thumbnail · name/z · z-order + delete · visibility switch. */
+.ov-item {
+  display: grid;
+  grid-template-columns: 40px 1fr auto auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition:
+    border-color var(--dur) var(--ease-out),
+    background var(--dur) var(--ease-out);
+}
+
+.ov-item:hover {
+  border-color: var(--border-strong);
+}
+
+.ov-item.is-selected {
+  border-color: var(--ember-dim);
+  background: var(--ember-tint);
+  box-shadow: 0 0 0 1px var(--ember-glow);
+}
+
+.ov-item:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
+/* A hidden overlay reads as muted in the list. */
+.ov-item.is-off .th,
+.ov-item.is-off .nm {
+  opacity: 0.5;
+}
+
+.ov-item .th {
+  width: 40px;
+  height: 26px;
+  border-radius: 4px;
+  background: var(--surface-3) center / cover no-repeat;
+  border: 1px solid var(--border);
+}
+
+.ov-item .nm {
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.ov-item .z {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+}
+
+.ov-actions {
+  display: flex;
+  gap: 2px;
+}
+
+/* Overlay images on the DM stage, positioned in % of Scene Space by the client. */
+.stage-overlay {
+  position: absolute;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none; /* the edit frame above handles all interaction */
+}
+
+/* A hidden overlay is faded so the DM can still see and place it while prepping —
+   players never see it (it is absent on the Viewer entirely). */
+.stage-overlay.is-hidden {
+  opacity: 0.35;
+}
+
+/* While the Overlays tool is open, the Camera frame steps aside so overlays under
+   or around it stay grabbable; the edit layer sits on top and takes the pointer. */
+.scene-canvas.is-overlay-edit .camera {
+  pointer-events: none;
+}
+
+/* The transparent edit frame over each overlay: hairline bound for all, ember for
+   the selected one, with resize handles. Its body pans; the handles scale. */
+.overlay-frame {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  cursor: move;
+  touch-action: none;
+}
+
+.overlay-frame.is-hidden {
+  border-style: dashed;
+}
+
+.overlay-frame.is-selected {
+  border: 2px solid var(--ember-bright);
+  box-shadow: 0 0 12px var(--ember-glow) inset;
+}
+
+.overlay-frame .handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--ember-bright);
+  border: 2px solid var(--bg);
+  border-radius: 2px;
+  touch-action: none;
+}
+
+.overlay-frame .handle.nw { top: -7px; left: -7px; cursor: nwse-resize; }
+.overlay-frame .handle.ne { top: -7px; right: -7px; cursor: nesw-resize; }
+.overlay-frame .handle.sw { bottom: -7px; left: -7px; cursor: nesw-resize; }
+.overlay-frame .handle.se { bottom: -7px; right: -7px; cursor: nwse-resize; }
+.overlay-frame .handle.e { top: 50%; right: -7px; transform: translateY(-50%); cursor: ew-resize; }
+.overlay-frame .handle.w { top: 50%; left: -7px; transform: translateY(-50%); cursor: ew-resize; }
+.overlay-frame .handle.n { left: 50%; top: -7px; transform: translateX(-50%); cursor: ns-resize; }
+.overlay-frame .handle.s { left: 50%; bottom: -7px; transform: translateX(-50%); cursor: ns-resize; }
+
 /* --- Viewer ----------------------------------------------------------------- */
 
 body.viewer {

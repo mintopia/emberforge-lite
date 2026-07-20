@@ -50,7 +50,18 @@
           // A Scene always gains a Camera with its background, but fall back to
           // framing the whole Scene for any older state that predates it.
           const cam = p.scene.camera ?? defaultCamera(p.scene.background);
-          const url = `/assets/${p.campaign.id}/${p.scene.id}/${encodeURIComponent(file)}`;
+          const asset = (f) => `/assets/${p.campaign.id}/${p.scene.id}/${encodeURIComponent(f)}`;
+          // Visible Overlays layer over the background, in z-order (array order:
+          // earlier underneath). A hidden overlay is not rendered at all, so the
+          // reveal appears only when the DM toggles it on (spec, stories 14-15).
+          // They share the background's viewBox, so they crop to the Camera identically.
+          const overlaySvg = (p.scene.overlays ?? [])
+            .filter((o) => o.visible !== false)
+            .map(
+              (o) =>
+                `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none" />`,
+            )
+            .join("");
           // The Grid shares the background's viewBox, so it crops to the Camera
           // identically. It shows unless the DM has hidden it from the Viewer for
           // this Scene (spec, story 22); the DM View keeps showing it regardless.
@@ -61,7 +72,8 @@
           stageEl.innerHTML = `
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
-                <image href="${url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
+                <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
+                ${overlaySvg}
                 ${gridSvg}
               </svg>
             </div>`;

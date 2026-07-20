@@ -154,6 +154,14 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     broadcast({ type: 'state', state: nextState });
   }
 
+  // Look up the on-disk file an overlay/remove message will orphan: its campaign
+  // and filename, read from the current state before the descriptor is dropped.
+  function overlayFileFor(message) {
+    const located = locateSceneInState(store.getState(), message.id);
+    const overlay = located?.scene.overlays?.find((o) => o.id === message.overlayId);
+    return overlay ? { campaignId: located.campaign.id, file: overlay.file } : null;
+  }
+
   function handleRequest(req, res) {
     const url = req.url ?? '/';
     if (url.startsWith('/api/')) return handleApi(req, res);
@@ -170,6 +178,11 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     const m = pathname.match(/^\/api\/scenes\/([^/]+)\/background$/);
     if (m && req.method === 'POST') {
       return uploadBackground(req, res, decodeURIComponent(m[1]), searchParams);
+    }
+    // POST /api/scenes/:sceneId/overlays — add a layered Overlay image.
+    const mo = pathname.match(/^\/api\/scenes\/([^/]+)\/overlays$/);
+    if (mo && req.method === 'POST') {
+      return uploadOverlay(req, res, decodeURIComponent(mo[1]), searchParams);
     }
     sendJson(res, 404, { error: 'not found' });
   }
@@ -221,6 +234,58 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     sendJson(res, 200, { ok: true, background });
   }
 
+  // Add an Overlay image to a Scene. Mirrors uploadBackground: the bytes are too
+  // big for the socket, so they arrive as a plain POST; the file is copied into
+  // the Scene's own folder and the resulting state change flows back over the
+  // socket. Overlays layer on Scene Space, so the Scene must already have a
+  // background. The store mints the overlay id and its initial placement.
+  async function uploadOverlay(req, res, sceneId, params) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return sendJson(res, 404, { error: 'unknown scene' });
+    if (!located.scene.background) return sendJson(res, 409, { error: 'scene has no background' });
+
+    const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    const ext = IMAGE_EXT[mime];
+    if (!ext) return sendJson(res, 415, { error: 'unsupported image type' });
+
+    const w = Number(params.get('w'));
+    const h = Number(params.get('h'));
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      return sendJson(res, 400, { error: 'missing or invalid image dimensions' });
+    }
+
+    let body;
+    try {
+      body = await readBody(req, MAX_UPLOAD_BYTES);
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: err.message });
+    }
+    if (body.length === 0) return sendJson(res, 400, { error: 'empty upload' });
+
+    const campaignId = located.campaign.id;
+    const filename = `ov-${randomUUID().slice(0, 8)}.${ext}`;
+    await assets.save(campaignId, sceneId, filename, body);
+
+    const nextState = store.apply({
+      type: 'overlay/add',
+      id: sceneId,
+      overlay: { file: filename, mime, w: Math.round(w), h: Math.round(h) },
+    });
+    if (!nextState) {
+      // The scene vanished between lookup and apply: don't orphan the new file.
+      await assets.remove(campaignId, sceneId, filename);
+      return sendJson(res, 409, { error: 'could not add overlay' });
+    }
+
+    commit(nextState);
+    // The reducer appends the new overlay last; hand it back for good measure.
+    const scene = locateSceneInState(nextState, sceneId).scene;
+    const overlay = scene.overlays[scene.overlays.length - 1];
+    sendJson(res, 200, { ok: true, overlay });
+  }
+
   async function serveAsset(req, res) {
     if (!assets) return sendJson(res, 404, { error: 'not found' });
     const { pathname } = new URL(req.url, 'http://localhost');
@@ -252,13 +317,18 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
       } catch {
         return; // ignore malformed frames
       }
+      // Removing an overlay retires its image file — capture the filename from the
+      // pre-change state, since the apply below drops the descriptor that names it.
+      const overlayToPurge =
+        message.type === 'overlay/remove' && assets ? overlayFileFor(message) : null;
+
       const nextState = store.apply(message);
       if (!nextState) return;
 
       // Duplicating a Scene must bring its asset folder along, or the copy's
-      // background (which reuses the original's filename) would resolve to
-      // nothing. Do this before the broadcast so the copied file is on disk by
-      // the time any window renders the new Scene.
+      // background and overlays (which reuse the originals' filenames) would
+      // resolve to nothing. Do this before the broadcast so the copied files are
+      // on disk by the time any window renders the new Scene.
       if (message.type === 'scene/duplicate' && assets) {
         const copy = duplicatedScene(nextState, message.id);
         if (copy) await assets.copyScene(copy.campaignId, message.id, copy.id);
@@ -269,6 +339,11 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
       // Presented Scene, so a state frame from editing a non-presented Scene
       // leaves its rendering unchanged.
       commit(nextState);
+
+      // The descriptor is gone from state now; delete the file it named.
+      if (overlayToPurge) {
+        await assets.remove(overlayToPurge.campaignId, message.id, overlayToPurge.file);
+      }
     });
   });
 

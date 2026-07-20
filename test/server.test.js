@@ -450,3 +450,133 @@ test('a non-image upload and bad dimensions are refused', async () => {
     await ctx.cleanup();
   }
 });
+
+// --- Overlays (ticket 07) ---------------------------------------------------
+
+function uploadOverlay(base, sceneId, { w, h, body = PNG_1x1, type = 'image/png' } = {}) {
+  return fetch(`${base}/api/scenes/${sceneId}/overlays?w=${w}&h=${h}`, {
+    method: 'POST',
+    headers: { 'Content-Type': type },
+    body,
+  });
+}
+
+test('uploading an overlay copies the file to disk and broadcasts the new overlay', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next(); // initial snapshot
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 }); // overlays need Scene Space
+    await viewer.next(); // background broadcast
+
+    const res = await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
+    assert.equal(res.status, 200);
+    const { overlay } = await res.json();
+
+    // The connected Viewer hears the new overlay over the socket.
+    const msg = await viewer.next();
+    const overlays = msg.state.campaigns[0].scenes[0].overlays;
+    assert.equal(overlays.length, 1);
+    assert.equal(overlays[0].file, overlay.file);
+    assert.equal(overlays[0].visible, true);
+
+    // The image bytes are on disk in the Scene's own folder.
+    const onDisk = await readFile(ctx.assets.resolve('c', 's1', overlay.file));
+    assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('an uploaded overlay is served back over HTTP', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
+    const file = ctx.server.store.getState().campaigns[0].scenes[0].overlays[0].file;
+
+    const res = await fetch(`${ctx.base}/assets/c/s1/${file}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), PNG_1x1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('adding an overlay to a scene with no background is rejected', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const res = await uploadOverlay(ctx.base, 's1', { w: 100, h: 100 }); // s1 has no background
+    assert.equal(res.status, 409);
+    assert.deepEqual(ctx.server.store.getState().campaigns[0].scenes[0].overlays, []);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('toggling an overlay visible broadcasts the change live to the Viewer', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  const viewer = new Client(ctx.url);
+  try {
+    await dm.next();
+    await viewer.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+    await viewer.next();
+    await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
+    await dm.next();
+    const overlayId = (await viewer.next()).state.campaigns[0].scenes[0].overlays[0].id;
+
+    dm.send({ type: 'overlay/set-visible', id: 's1', overlayId, visible: false });
+    const msg = await viewer.next();
+    assert.equal(msg.state.campaigns[0].scenes[0].overlays[0].visible, false);
+  } finally {
+    dm.close();
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('removing an overlay drops it from state and deletes its file from disk', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next();
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+    await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
+    const overlay = (await dm.next()).state.campaigns[0].scenes[0].overlays[0];
+    // The file exists before removal.
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${overlay.file}`)).status, 200);
+
+    dm.send({ type: 'overlay/remove', id: 's1', overlayId: overlay.id });
+    const msg = await dm.next();
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].overlays, []);
+    // The file is gone from disk.
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${overlay.file}`)).status, 404);
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
+test('editing an overlay on a non-presented scene broadcasts but changes no Viewer output', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next();
+    // s1 gets a background + overlay but is never presented.
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await viewer.next();
+    await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
+    const msg = await viewer.next();
+    // The Viewer still shows nothing presented; the overlay lives only in state.
+    assert.equal(msg.state.presentedSceneId, null);
+    assert.equal(msg.state.campaigns[0].scenes[0].overlays.length, 1);
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});

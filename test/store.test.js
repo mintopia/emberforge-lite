@@ -420,6 +420,107 @@ test('duplicating a scene carries its Grid to the copy', () => {
   assert.equal(state.campaigns[0].scenes[1].grid.cell, 80);
 });
 
+// --- Overlays (layered images) ----------------------------------------------
+
+// storeWithBackground's scene id2 is 1600×1000; overlay ids continue from the
+// seeded factory (id3, id4, …).
+function addOverlay(store, sceneId, image = { w: 400, h: 200 }, file = 'ov.png') {
+  return store.apply({ type: 'overlay/add', id: sceneId, overlay: { file, mime: 'image/png', ...image } });
+}
+
+test('adding an overlay appends it centred, sized to its native pixels and visible', () => {
+  const store = storeWithBackground();
+  const state = addOverlay(store, 'id2', { w: 400, h: 200 });
+  const overlays = state.campaigns[0].scenes[0].overlays;
+  assert.equal(overlays.length, 1);
+  assert.deepEqual(
+    [overlays[0].file, overlays[0].x, overlays[0].y, overlays[0].w, overlays[0].h, overlays[0].visible],
+    ['ov.png', 600, 400, 400, 200, true],
+  );
+  assert.ok(overlays[0].id, 'gets a server-minted id');
+});
+
+test('an overlay larger than the Scene is scaled to fit on add', () => {
+  const store = storeWithBackground();
+  const state = addOverlay(store, 'id2', { w: 3200, h: 1600 });
+  const ov = state.campaigns[0].scenes[0].overlays[0];
+  assert.equal(ov.w, 1600);
+  assert.equal(ov.h, 800);
+});
+
+test('adding an overlay to a scene with no background is rejected', () => {
+  const store = storeWithOneScene(); // id2 has no background
+  assert.equal(addOverlay(store, 'id2'), null);
+});
+
+test('a malformed overlay descriptor is ignored', () => {
+  const store = storeWithBackground();
+  assert.equal(store.apply({ type: 'overlay/add', id: 'id2', overlay: { file: 'x.png' } }), null); // no dims
+  assert.equal(store.apply({ type: 'overlay/add', id: 'id2', overlay: { w: 10, h: 10 } }), null); // no file
+  assert.equal(store.apply({ type: 'overlay/add', id: 'ghost', overlay: { file: 'x.png', w: 1, h: 1 } }), null);
+});
+
+test('updating an overlay moves/scales it and normalizes; a no-op returns null', () => {
+  const store = storeWithBackground();
+  const added = addOverlay(store, 'id2');
+  const id = added.campaigns[0].scenes[0].overlays[0].id;
+
+  const moved = store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 10, y: 20, w: 800 } });
+  const ov = moved.campaigns[0].scenes[0].overlays[0];
+  assert.deepEqual([ov.x, ov.y, ov.w], [10, 20, 800]);
+  assert.equal(ov.h, 200, 'a field left out of the patch is unchanged');
+
+  // Re-sending the same geometry changes nothing.
+  assert.equal(store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 10, y: 20 } }), null);
+  // An unknown overlay id is ignored.
+  assert.equal(store.apply({ type: 'overlay/update', id: 'id2', overlayId: 'nope', patch: { x: 1 } }), null);
+});
+
+test('toggling overlay visibility flips it; re-toggling to the same value is a no-op', () => {
+  const store = storeWithBackground();
+  const added = addOverlay(store, 'id2');
+  const id = added.campaigns[0].scenes[0].overlays[0].id;
+
+  const hidden = store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id, visible: false });
+  assert.equal(hidden.campaigns[0].scenes[0].overlays[0].visible, false);
+  assert.equal(store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id, visible: false }), null);
+  assert.equal(store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id }), null); // non-boolean
+});
+
+test('reordering overlays changes z-order (array order)', () => {
+  const store = storeWithBackground();
+  addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
+  addOverlay(store, 'id2', { w: 100, h: 100 }, 'b.png');
+  const before = store.getState().campaigns[0].scenes[0].overlays;
+  assert.deepEqual(before.map((o) => o.file), ['a.png', 'b.png']);
+
+  const state = store.apply({ type: 'overlay/reorder', id: 'id2', overlayId: before[0].id, toIndex: 1 });
+  assert.deepEqual(state.campaigns[0].scenes[0].overlays.map((o) => o.file), ['b.png', 'a.png']);
+  // A no-op move is ignored.
+  const same = store.getState().campaigns[0].scenes[0].overlays;
+  assert.equal(store.apply({ type: 'overlay/reorder', id: 'id2', overlayId: same[0].id, toIndex: 0 }), null);
+});
+
+test('removing an overlay drops it from the Scene', () => {
+  const store = storeWithBackground();
+  addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
+  const two = addOverlay(store, 'id2', { w: 100, h: 100 }, 'b.png');
+  const [a, b] = two.campaigns[0].scenes[0].overlays;
+
+  const state = store.apply({ type: 'overlay/remove', id: 'id2', overlayId: a.id });
+  assert.deepEqual(state.campaigns[0].scenes[0].overlays.map((o) => o.id), [b.id]);
+  assert.equal(store.apply({ type: 'overlay/remove', id: 'id2', overlayId: 'ghost' }), null);
+});
+
+test('duplicating a scene carries its overlays to the copy', () => {
+  const store = storeWithBackground();
+  addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  const copy = state.campaigns[0].scenes[1];
+  assert.equal(copy.overlays.length, 1);
+  assert.equal(copy.overlays[0].file, 'a.png');
+});
+
 // --- Presenting -------------------------------------------------------------
 
 test('presenting an existing scene sets it as the Presented Scene', () => {

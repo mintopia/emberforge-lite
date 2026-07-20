@@ -6,6 +6,7 @@
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 import { normalizeGrid, gridPath } from './grid.js';
+import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -18,6 +19,9 @@ let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
+let activeTool = 'grid'; // which inspector tool is open: 'grid' | 'overlays'
+let selectedOverlayId = null; // the overlay being placed on the stage, or null
+let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
 
 const sync = connectSync({
   onState(next) {
@@ -60,17 +64,19 @@ function zoomPct(cam, scene) {
   return Math.round((maxCameraWidth(scene.w, scene.h) / cam.w) * 100);
 }
 
-// Where the Camera sits, as CSS percentages of Scene Space — the one place that
-// maps a Camera rect to on-screen position, shared by the initial render and the
-// in-place update during a drag so the two can never drift.
-function cameraRectPercents(cam, scene) {
+// Where a rect sits over the Scene, as CSS percentages of Scene Space — the one
+// place that maps { x, y, w, h } to on-screen position, shared by the initial
+// render and the in-place update during a drag so the two can never drift. Used
+// for the Camera frame and every Overlay alike.
+function rectPercents(rect, scene) {
   return {
-    left: `${(cam.x / scene.w) * 100}%`,
-    top: `${(cam.y / scene.h) * 100}%`,
-    width: `${(cam.w / scene.w) * 100}%`,
-    height: `${(cam.h / scene.h) * 100}%`,
+    left: `${(rect.x / scene.w) * 100}%`,
+    top: `${(rect.y / scene.h) * 100}%`,
+    width: `${(rect.w / scene.w) * 100}%`,
+    height: `${(rect.h / scene.h) * 100}%`,
   };
 }
+const cameraRectPercents = rectPercents;
 
 // The Camera frame overlaid on the Scene: a draggable 16:9 rectangle placed as a
 // percentage of Scene Space, with resize handles at its corners and side edges
@@ -110,6 +116,49 @@ function gridLayer(grid, scene) {
     </svg>`;
 }
 
+// The Overlay images layered over the background, in z-order (array order). A
+// visible overlay always shows; a hidden one shows only while the Overlays tool
+// is open (faded, so the DM can still see and place it) and is otherwise absent,
+// exactly as the Viewer treats it. Positioned in % of Scene Space like the Camera.
+function overlayLayer(scene, campaign) {
+  const editing = activeTool === 'overlays';
+  return (scene.overlays ?? [])
+    .map((raw) => {
+      const o = normalizeOverlay(raw);
+      if (!o.visible && !editing) return '';
+      const p = rectPercents(o, scene.background);
+      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+      return `<img class="stage-overlay${o.visible ? '' : ' is-hidden'}" data-overlay="${o.id}"
+                src="${bgUrl(campaign.id, scene.id, o.file)}" style="${style}"
+                draggable="false" alt="" aria-hidden="true" />`;
+    })
+    .join('');
+}
+
+// The edit surface for Overlays: a transparent frame over each overlay that the
+// DM grabs to move (body) or scale (corner/edge handles), only rendered while the
+// Overlays tool is open. The selected overlay shows handles; the rest just show a
+// hairline bound. Sits above the Camera frame so overlays stay grabbable in edit
+// mode. During play the tool is closed, so nothing here renders and overlays can
+// never be dragged or repositioned (ticket criterion 4; placement is edit-time
+// only per spec story 13).
+function overlayEditLayer(scene) {
+  const handleNames = ['nw', 'ne', 'sw', 'se', 'e', 'w', 'n', 's'];
+  return (scene.overlays ?? [])
+    .map((raw) => {
+      const o = normalizeOverlay(raw);
+      const selected = o.id === selectedOverlayId;
+      const p = rectPercents(o, scene.background);
+      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+      const handles = selected
+        ? handleNames.map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`).join('')
+        : '';
+      return `<div class="overlay-frame${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}"
+                data-overlay="${o.id}" style="${style}">${handles}</div>`;
+    })
+    .join('');
+}
+
 function renderPresentStatus() {
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   presentStatusEl.innerHTML = presented
@@ -119,10 +168,10 @@ function renderPresentStatus() {
 }
 
 function renderStage() {
-  // While the DM is dragging the Camera, the frame under the pointer must not be
-  // torn down and rebuilt by the echoes of our own live set-camera messages — we
-  // update it in place instead (see the camera interaction section below).
-  if (camDrag) return;
+  // While the DM is dragging the Camera or an Overlay, the element under the
+  // pointer must not be torn down and rebuilt by the echoes of our own live
+  // messages — we update it in place instead (see the interaction sections below).
+  if (camDrag || ovDrag) return;
 
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
@@ -144,12 +193,15 @@ function renderStage() {
     // Replace) to swap the background.
     const { file, w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
+    const editingOverlays = activeTool === 'overlays';
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas" style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}" style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
+          ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
           ${cameraFrame(cam, scene.background)}
+          ${editingOverlays ? overlayEditLayer(scene) : ''}
         </div>
         <div class="stage-scene-bar">
           <span class="chip chip--presented">On air</span>
@@ -230,14 +282,80 @@ function renderScene(scene, campaign) {
 // other edit rebuilds on the server's echo like the rest of the UI.
 function renderInspector() {
   if (gridSliding) return;
+  inspectorEl.dataset.tool = activeTool;
   const presented = state.presentedSceneId && findScene(state.presentedSceneId);
   if (!presented) {
-    inspectorEl.innerHTML = `
-      <div class="panel-head"><h2>Grid</h2></div>
-      <p class="empty">Present a Scene to configure its Grid.</p>`;
+    inspectorEl.innerHTML = `${toolTabs()}
+      <div class="panel-head"><h2>${activeTool === 'overlays' ? 'Overlays' : 'Grid'}</h2></div>
+      <p class="empty">Present a Scene to ${
+        activeTool === 'overlays' ? 'layer Overlays on it' : 'configure its Grid'
+      }.</p>`;
     return;
   }
-  inspectorEl.innerHTML = gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+  const panel =
+    activeTool === 'overlays'
+      ? overlaysPanel(presented.scene, presented.campaign)
+      : gridControls(normalizeGrid(presented.scene.grid), presented.scene);
+  inspectorEl.innerHTML = `${toolTabs()}${panel}`;
+}
+
+// The inspector is contextual (DESIGN.md): a two-tab switch chooses which tool it
+// configures. This ticket adds Overlays alongside the Grid; later tickets extend
+// the row. Purely a view-local choice — it selects a panel, sends nothing.
+function toolTabs() {
+  const tab = (id, label) =>
+    `<button type="button" class="tool-tab${activeTool === id ? ' is-on' : ''}"
+       data-tool-tab="${id}" aria-pressed="${activeTool === id}">${label}</button>`;
+  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}</div>`;
+}
+
+// The Overlays panel: add an image, then manage the layered list — each row toggles
+// visibility (live during play), re-orders z, or deletes. The list shows topmost
+// first (last in array), matching how they stack on the map.
+function overlaysPanel(scene, campaign) {
+  const overlays = scene.overlays ?? [];
+  const rows = overlays
+    .map((raw, i) => overlayRow(normalizeOverlay(raw), i, overlays.length, campaign, scene))
+    .reverse()
+    .join('');
+  return `
+    <div class="panel-head"><h2>Overlays</h2></div>
+    <div class="inspector-body">
+      <p class="insp-sub">Images layered on the background. Placed &amp; z-ordered at prep time; during play you only toggle visibility.</p>
+      <button class="btn btn--ghost ov-add" data-action="overlay-add"${scene.background ? '' : ' disabled'}>+ Add overlay</button>
+      <div class="ov-list">${
+        overlays.length
+          ? rows
+          : `<p class="empty">${scene.background ? 'No overlays yet.' : 'Add a background first.'}</p>`
+      }</div>
+      <p class="hint">Toggling visibility broadcasts to the Viewer immediately, so the reveal lands as you trigger it.</p>
+    </div>`;
+}
+
+// One overlay row: thumbnail, z-index, visibility switch, z-order and delete. The
+// row selects the overlay for placement on the stage; `data-value` on the z-order
+// buttons is the target array index the reorder moves it to.
+function overlayRow(o, i, count, campaign, scene) {
+  const selected = o.id === selectedOverlayId;
+  const thumb = `background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')`;
+  return `
+    <div class="ov-item${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-off'}"
+         data-action="overlay-select" data-id="${o.id}" role="button" tabindex="0" aria-pressed="${selected}">
+      <span class="th" style="${thumb}"></span>
+      <span class="nm">Overlay <span class="z">z ${i + 1}</span></span>
+      <span class="ov-actions">
+        <button class="btn btn--ghost btn--icon" data-action="overlay-up" data-id="${o.id}" data-value="${i + 1}"
+                title="Bring forward" aria-label="Bring forward"${i === count - 1 ? ' disabled' : ''}>▲</button>
+        <button class="btn btn--ghost btn--icon" data-action="overlay-down" data-id="${o.id}" data-value="${i - 1}"
+                title="Send backward" aria-label="Send backward"${i === 0 ? ' disabled' : ''}>▼</button>
+        <button class="btn btn--ghost btn--icon" data-action="overlay-delete" data-id="${o.id}"
+                title="Delete overlay" aria-label="Delete overlay">🗑</button>
+      </span>
+      <label class="switch" title="Visible on the Viewer">
+        <input type="checkbox"${o.visible ? ' checked' : ''} data-overlay-visible="${o.id}" aria-label="Overlay visible" />
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </label>
+    </div>`;
 }
 
 // A segmented control (the canonical enum picker): one button per option, the
@@ -374,6 +492,71 @@ inspectorEl.addEventListener('input', (e) => {
   scheduleGrid({ [name]: Number(range.value) });
 });
 
+// --- overlays inspector -----------------------------------------------------
+
+function sendOverlay(message) {
+  const id = state.presentedSceneId;
+  if (id) sync.send({ ...message, id });
+}
+
+// The tool tabs and the overlay list actions. Kept separate from the grid
+// handlers above so each tool's wiring stays self-contained.
+inspectorEl.addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-tool-tab]');
+  if (tab) {
+    if (activeTool !== tab.dataset.toolTab) {
+      activeTool = tab.dataset.toolTab;
+      if (activeTool !== 'overlays') selectedOverlayId = null;
+      render();
+    }
+    return;
+  }
+
+  const actionEl = e.target.closest('[data-action]');
+  if (!actionEl || !inspectorEl.contains(actionEl)) return;
+  const { action, id, value } = actionEl.dataset;
+  switch (action) {
+    case 'overlay-add':
+      overlayPicker.click();
+      break;
+    case 'overlay-select':
+      if (selectedOverlayId !== id) {
+        selectedOverlayId = id;
+        render();
+      }
+      break;
+    case 'overlay-up':
+    case 'overlay-down':
+      sendOverlay({ type: 'overlay/reorder', overlayId: id, toIndex: Number(value) });
+      break;
+    case 'overlay-delete': {
+      if (selectedOverlayId === id) selectedOverlayId = null;
+      sendOverlay({ type: 'overlay/remove', overlayId: id });
+      break;
+    }
+  }
+});
+
+// Select an overlay row from the keyboard (Enter/Space), mirroring the click.
+inspectorEl.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target.closest('[data-action="overlay-select"]');
+  if (!row) return;
+  e.preventDefault();
+  if (selectedOverlayId !== row.dataset.id) {
+    selectedOverlayId = row.dataset.id;
+    render();
+  }
+});
+
+// Visibility toggles live in the change stream alongside the grid controls, but
+// this is the one overlay edit allowed during play: it broadcasts immediately.
+inspectorEl.addEventListener('change', (e) => {
+  const vis = e.target.closest('[data-overlay-visible]');
+  if (!vis) return;
+  sendOverlay({ type: 'overlay/set-visible', overlayId: vis.dataset.overlayVisible, visible: vis.checked });
+});
+
 // --- interaction -----------------------------------------------------------
 
 // One delegated click handler for the whole library. Buttons carry a
@@ -468,6 +651,20 @@ filePicker.addEventListener('change', () => {
   if (file) uploadBackground(state.presentedSceneId, file);
 });
 
+// A second hidden input for adding Overlay images (the Overlays panel's + Add).
+// Same upload shape as a background, but POSTed to the overlays endpoint.
+const overlayPicker = document.createElement('input');
+overlayPicker.type = 'file';
+overlayPicker.accept = 'image/*';
+overlayPicker.hidden = true;
+document.body.appendChild(overlayPicker);
+
+overlayPicker.addEventListener('change', () => {
+  const file = overlayPicker.files[0];
+  overlayPicker.value = '';
+  if (file) uploadOverlay(state.presentedSceneId, file);
+});
+
 // Read the image's native pixel dimensions in the browser — this is the Scene
 // Space the server records. createImageBitmap decodes every format we accept.
 async function imageSize(file) {
@@ -493,6 +690,25 @@ async function uploadBackground(sceneId, file) {
     body: file,
   });
   // No local state change: the server's broadcast re-renders the stage/thumb.
+}
+
+// Add an Overlay image to the Presented Scene. Like a background, the bytes POST
+// to the server (too big for the socket); the new overlay arrives over the socket
+// and the stage/panel re-render from it. The image's native pixel size sets the
+// overlay's initial placed size and aspect (server-side, via the shared core).
+async function uploadOverlay(sceneId, file) {
+  if (!sceneId || !file || !file.type.startsWith('image/')) return;
+  let size;
+  try {
+    size = await imageSize(file);
+  } catch {
+    return; // an undecodable file just does nothing
+  }
+  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/overlays?w=${size.w}&h=${size.h}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type },
+    body: file,
+  });
 }
 
 // Clicking the empty-stage drop zone or the Replace button opens the picker.
@@ -525,7 +741,12 @@ stageEl.addEventListener('drop', (e) => {
   e.preventDefault();
   stageEl.classList.remove('is-drop');
   const file = e.dataTransfer.files[0];
-  if (file) uploadBackground(state.presentedSceneId, file);
+  if (!file) return;
+  // With the Overlays tool open on a Scene that already has a background, a drop
+  // adds an Overlay; otherwise it sets/replaces the background.
+  const scene = findScene(state.presentedSceneId)?.scene;
+  if (activeTool === 'overlays' && scene?.background) uploadOverlay(state.presentedSceneId, file);
+  else uploadBackground(state.presentedSceneId, file);
 });
 
 // --- camera framing ---------------------------------------------------------
@@ -607,6 +828,103 @@ function scheduleCamSend() {
 
 function sendCamera(drag) {
   sync.send({ type: 'scene/set-camera', id: drag.sceneId, camera: drag.cam });
+}
+
+// --- overlay placement ------------------------------------------------------
+
+// With the Overlays tool open, the DM moves an overlay by dragging its frame body
+// and scales it by dragging a handle — the same screen→Scene-Space idiom as the
+// Camera, run through the shared overlays core so images keep their aspect. Each
+// gesture streams `overlay/update` to the server (the source of truth); the frame
+// and its image move in place during the drag (renderStage bows out while ovDrag
+// is set) so the element under the pointer is never rebuilt. This surface only
+// exists in edit mode, so overlays can never be repositioned during play.
+
+let ovSendScheduled = false; // rAF-coalesced send, at most one per frame
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (activeTool !== 'overlays') return;
+  const frameEl = e.target.closest('.overlay-frame');
+  if (!frameEl || !stageEl.contains(frameEl)) return;
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const scene = presented?.scene;
+  if (!scene?.background) return;
+  const overlayId = frameEl.dataset.overlay;
+  const ov = (scene.overlays ?? []).map(normalizeOverlay).find((o) => o.id === overlayId);
+  if (!ov) return;
+
+  // A handle is only present on the already-selected overlay; clicking any other
+  // overlay first selects it (which rebuilds the frame with handles), then this
+  // same gesture moves it. Re-find the live frame/image after any rebuild.
+  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
+  if (selectedOverlayId !== overlayId) {
+    selectedOverlayId = overlayId;
+    renderStage();
+  }
+  const sel = (cls) => stageEl.querySelector(`${cls}[data-overlay="${cssId(overlayId)}"]`);
+  const canvas = stageEl.querySelector('.scene-canvas').getBoundingClientRect();
+  ovDrag = {
+    sceneId: scene.id,
+    scene: scene.background, // Scene Space bounding the overlay's %-placement
+    overlayId,
+    handle,
+    startX: e.clientX,
+    startY: e.clientY,
+    startRect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
+    rect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
+    canvas,
+    frame: sel('.overlay-frame'),
+    img: sel('.stage-overlay'),
+  };
+  e.preventDefault();
+  ovDrag.frame?.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onOvMove);
+  window.addEventListener('pointerup', onOvUp, { once: true });
+});
+
+function onOvMove(e) {
+  if (!ovDrag) return;
+  const dx = ((e.clientX - ovDrag.startX) / ovDrag.canvas.width) * ovDrag.scene.w;
+  const dy = ((e.clientY - ovDrag.startY) / ovDrag.canvas.height) * ovDrag.scene.h;
+  ovDrag.rect = ovDrag.handle
+    ? scaleOverlay(ovDrag.startRect, ovDrag.handle, dx, dy)
+    : moveOverlay(ovDrag.startRect, dx, dy);
+  paintOverlay(ovDrag);
+  scheduleOvSend();
+}
+
+function onOvUp() {
+  window.removeEventListener('pointermove', onOvMove);
+  if (ovDrag) sendOverlayRect(ovDrag); // flush the final rect before releasing
+  ovDrag = null;
+  render(); // rebuild from the (soon-to-be-echoed) authoritative state
+}
+
+// Move the frame and its image together in place — no re-render, so the dragged
+// element stays alive under the pointer.
+function paintOverlay(drag) {
+  const p = rectPercents(drag.rect, drag.scene);
+  if (drag.frame) Object.assign(drag.frame.style, p);
+  if (drag.img) Object.assign(drag.img.style, p);
+}
+
+function scheduleOvSend() {
+  if (ovSendScheduled) return;
+  ovSendScheduled = true;
+  requestAnimationFrame(() => {
+    ovSendScheduled = false;
+    if (ovDrag) sendOverlayRect(ovDrag);
+  });
+}
+
+function sendOverlayRect(drag) {
+  sync.send({ type: 'overlay/update', id: drag.sceneId, overlayId: drag.overlayId, patch: drag.rect });
+}
+
+// Escape an id for use inside a CSS attribute selector (server ids are UUIDs, but
+// CSS.escape keeps the query robust regardless).
+function cssId(id) {
+  return window.CSS?.escape ? CSS.escape(id) : id;
 }
 
 // --- drag-and-drop reorder -------------------------------------------------
