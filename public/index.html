@@ -11,12 +11,12 @@
     <header class="topbar">
       <span class="wordmark">EmberForge&nbsp;<span class="lite">Lite</span></span>
       <span class="vr"></span>
-      <span class="present-status" id="present-status">
+      <span class="present-status" id="present-status" role="status" aria-live="polite">
         <span class="muted">Nothing presented</span>
       </span>
       <span class="spacer"></span>
-      <span class="chip" id="status" data-status="connecting">
-        <span class="dot"></span><span id="status-text">Connecting…</span>
+      <span class="chip" id="status" data-status="connecting" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span><span id="status-text">Connecting…</span>
       </span>
       <button class="btn btn--primary" id="open-viewer">Open Viewer</button>
     </header>
@@ -47,6 +47,26 @@
       <!-- Inspector: contextual controls for the Presented Scene. For this ticket
            it configures the Grid; later tickets swap it per active tool. -->
       <aside class="inspector" id="inspector" data-tool="grid"><!-- rendered from state --></aside>
+    </div>
+
+    <!-- Themed confirm dialog for destructive actions (replaces OS confirm()).
+         Native <dialog>: top layer, focus trap, Esc-to-cancel for free. -->
+    <dialog class="modal" id="confirm-modal" aria-labelledby="confirm-title">
+      <form method="dialog" class="modal-card">
+        <h2 class="modal-title" id="confirm-title"></h2>
+        <p class="modal-body" id="confirm-body"></p>
+        <div class="modal-actions">
+          <button type="submit" class="btn" value="cancel">Cancel</button>
+          <button type="submit" class="btn btn--danger" id="confirm-ok" value="confirm">Delete</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Non-blocking recovery surface shown while the socket to the local server
+         is down; auto-reconnect keeps trying and this clears on reconnect. -->
+    <div class="conn-banner" id="conn-banner" role="status" aria-live="polite" hidden>
+      <span class="spin" aria-hidden="true"></span>
+      <span id="conn-banner-text">Lost connection to the server — reconnecting…</span>
     </div>
 
     <script type="module" src="app.js"></script>

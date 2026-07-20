@@ -18,6 +18,8 @@ const inspectorEl = document.getElementById('inspector');
 const presentStatusEl = document.getElementById('present-status');
 const statusEl = document.getElementById('status');
 const statusTextEl = document.getElementById('status-text');
+const connBanner = document.getElementById('conn-banner');
+const confirmModal = document.getElementById('confirm-modal');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
@@ -47,6 +49,11 @@ const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on 
 const fogBrush = { mode: 'reveal', size: 90, hardness: DEFAULT_HARDNESS }; // size in Scene px radius
 let dmFog = { sceneId: null, mask: null }; // the loaded mask for the presented Scene
 let fogDrag = null; // in-flight brush stroke, or null when idle
+// Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
+// before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
+// change; capped so a long prep session can't grow it without bound.
+let fogUndo = []; // [{ sceneId, data: Uint8Array }] newest last
+const FOG_UNDO_MAX = 40;
 
 const sync = connectSync({
   onState(next) {
@@ -57,11 +64,36 @@ const sync = connectSync({
     statusEl.dataset.status = link;
     statusTextEl.textContent =
       link === 'connected' ? 'Connected' : link === 'disconnected' ? 'Reconnecting…' : 'Connecting…';
+    // Surface a real drop as a banner (not just a quietly-changed chip); hide it
+    // once we're back. 'connecting' leaves it as-is so it persists across the
+    // reconnect loop rather than flickering.
+    if (link === 'connected') connBanner.hidden = true;
+    else if (link === 'disconnected') connBanner.hidden = false;
   },
   onMessage(msg) {
     if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
   },
 });
+
+// A themed confirm dialog: resolves true if the DM confirms, false on Cancel or
+// Esc. Replaces the OS confirm(), which dropped a light system dialog into the
+// dark room. The native <dialog> handles the focus trap and Esc for us.
+function confirmDialog({ title, body = '', confirmLabel = 'Delete' }) {
+  return new Promise((resolve) => {
+    confirmModal.querySelector('#confirm-title').textContent = title;
+    const bodyEl = confirmModal.querySelector('#confirm-body');
+    bodyEl.textContent = body;
+    bodyEl.hidden = !body;
+    confirmModal.querySelector('#confirm-ok').textContent = confirmLabel;
+    confirmModal.returnValue = 'cancel';
+    confirmModal.addEventListener(
+      'close',
+      () => resolve(confirmModal.returnValue === 'confirm'),
+      { once: true },
+    );
+    confirmModal.showModal();
+  });
+}
 
 // --- helpers ---------------------------------------------------------------
 
@@ -352,7 +384,7 @@ function renderCampaign(campaign) {
           <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">🗑</button>
         </span>
       </summary>
-      <div class="scene-list" data-campaign="${campaign.id}">
+      <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
         ${scenes || '<p class="empty empty--scenes">No scenes yet.</p>'}
         <button class="new-scene" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
       </div>
@@ -421,10 +453,27 @@ function renderInspector() {
 // configures. This ticket adds Overlays alongside the Grid; later tickets extend
 // the row. Purely a view-local choice — it selects a panel, sends nothing.
 function toolTabs() {
+  // A tablist: the selected tab carries aria-selected and is the only one in the
+  // tab order (roving tabindex); Arrow keys move between them (see the keydown
+  // handler), matching the WAI-ARIA tabs pattern.
   const tab = (id, label) =>
-    `<button type="button" class="tool-tab${activeTool === id ? ' is-on' : ''}"
-       data-tool-tab="${id}" aria-pressed="${activeTool === id}">${label}</button>`;
-  return `<div class="tool-tabs" role="group" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}${tab('ping', 'Ping')}</div>`;
+    `<button type="button" role="tab" class="tool-tab${activeTool === id ? ' is-on' : ''}"
+       data-tool-tab="${id}" aria-selected="${activeTool === id}" tabindex="${activeTool === id ? '0' : '-1'}">${label}</button>`;
+  return `<div class="tool-tabs" role="tablist" aria-label="Inspector tool">${tab('grid', 'Grid')}${tab('overlays', 'Overlays')}${tab('fog', 'Fog')}${tab('measure', 'Measure')}${tab('ping', 'Ping')}</div>`;
+}
+
+// The tool order, shared by the tab click/arrow-key handlers and (later) the
+// stage tool rail. Switching a tool is view-local: it selects a panel, sends
+// nothing. `focusTab` refocuses the newly-active tab after the re-render, so
+// keyboard arrow-navigation keeps focus on the tablist.
+const TOOL_ORDER = ['grid', 'overlays', 'fog', 'measure', 'ping'];
+function setActiveTool(tool, { focusTab = false } = {}) {
+  if (activeTool !== tool) {
+    activeTool = tool;
+    if (activeTool !== 'overlays') selectedOverlayId = null;
+    render();
+  }
+  if (focusTab) inspectorEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
 }
 
 // The Overlays panel: add an image, then manage the layered list — each row toggles
@@ -702,16 +751,27 @@ function sendOverlay(message) {
   if (id) sync.send({ ...message, id });
 }
 
+// Arrow-key navigation for the tool tablist (WAI-ARIA tabs pattern): Left/Right
+// (and Up/Down) move between tools, Home/End jump to the ends, keeping focus on
+// the tablist as selection follows.
+inspectorEl.addEventListener('keydown', (e) => {
+  if (!e.target.closest('[data-tool-tab]')) return;
+  let idx = TOOL_ORDER.indexOf(activeTool);
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') idx = (idx + 1) % TOOL_ORDER.length;
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') idx = (idx - 1 + TOOL_ORDER.length) % TOOL_ORDER.length;
+  else if (e.key === 'Home') idx = 0;
+  else if (e.key === 'End') idx = TOOL_ORDER.length - 1;
+  else return;
+  e.preventDefault();
+  setActiveTool(TOOL_ORDER[idx], { focusTab: true });
+});
+
 // The tool tabs and the overlay list actions. Kept separate from the grid
 // handlers above so each tool's wiring stays self-contained.
 inspectorEl.addEventListener('click', (e) => {
   const tab = e.target.closest('[data-tool-tab]');
   if (tab) {
-    if (activeTool !== tab.dataset.toolTab) {
-      activeTool = tab.dataset.toolTab;
-      if (activeTool !== 'overlays') selectedOverlayId = null;
-      render();
-    }
+    setActiveTool(tab.dataset.toolTab);
     return;
   }
 
@@ -787,7 +847,7 @@ inspectorEl.addEventListener('input', (e) => {
 
 // One delegated click handler for the whole library. Buttons carry a
 // data-action; a click on a scene row (but not its buttons) presents it.
-libraryEl.addEventListener('click', (e) => {
+libraryEl.addEventListener('click', async (e) => {
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl || !libraryEl.contains(actionEl)) return;
   const { action, id, campaign } = actionEl.dataset;
@@ -815,7 +875,14 @@ libraryEl.addEventListener('click', (e) => {
     case 'scene-delete': {
       e.stopPropagation();
       const scene = findScene(id)?.scene;
-      if (scene && confirm(`Delete scene “${scene.name}”?`)) sync.send({ type: 'scene/delete', id });
+      if (
+        scene &&
+        (await confirmDialog({
+          title: 'Delete scene?',
+          body: `“${scene.name}” and its fog will be permanently deleted. This can’t be undone.`,
+        }))
+      )
+        sync.send({ type: 'scene/delete', id });
       break;
     }
     case 'campaign-rename': {
@@ -826,7 +893,13 @@ libraryEl.addEventListener('click', (e) => {
     }
     case 'campaign-delete': {
       const c = state.campaigns.find((x) => x.id === id);
-      if (c && confirm(`Delete campaign “${c.name}” and its ${c.scenes.length} scene(s)?`))
+      if (
+        c &&
+        (await confirmDialog({
+          title: 'Delete campaign?',
+          body: `“${c.name}” and its ${c.scenes.length} scene(s) will be permanently deleted. This can’t be undone.`,
+        }))
+      )
         sync.send({ type: 'campaign/delete', id });
       break;
     }
@@ -1172,6 +1245,8 @@ let fogRepaintScheduled = false;
 // mask reloads only when the Scene changes or its Scene Space (mask dims) does —
 // not on the DM's own saves, since the live mask already carries those strokes.
 function ensureDmFog(scene, campaign) {
+  // Fog undo history belongs to one Scene; drop it when the presented Scene changes.
+  if (dmFog.sceneId !== scene.id) fogUndo = [];
   const fresh =
     dmFog.sceneId !== scene.id ||
     !dmFog.mask ||
@@ -1277,6 +1352,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     return; // only the map surface paints
   }
   fogDrag = { sceneId: scene.id, scene: scene.background, campaign: presented.campaign, rect, last: null };
+  pushFogUndo(scene.id); // snapshot the pre-stroke mask so Ctrl-Z can undo this stroke
   e.preventDefault();
   canvas.setPointerCapture?.(e.pointerId);
   paintFogAt(e.clientX, e.clientY);
@@ -1312,6 +1388,46 @@ async function persistFog(sceneId, campaign) {
     body: blob,
   });
 }
+
+// Snapshot the current mask before a stroke mutates it. Only meaningful once the
+// mask is loaded for the presented Scene; capped so history stays bounded.
+function pushFogUndo(sceneId) {
+  if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
+  fogUndo.push({ sceneId, data: dmFog.mask.data.slice() });
+  if (fogUndo.length > FOG_UNDO_MAX) fogUndo.shift();
+}
+
+// Undo the last Fog stroke on the presented Scene: restore the snapshot, repaint,
+// and persist the restored mask so the Viewer re-syncs to it. Returns whether an
+// undo actually happened, so the key handler only swallows Ctrl-Z when it did.
+function undoFog() {
+  const presented = state.presentedSceneId && findScene(state.presentedSceneId);
+  const scene = presented?.scene;
+  if (!scene?.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return false;
+  let entry = null;
+  while (fogUndo.length) {
+    const candidate = fogUndo.pop();
+    if (candidate.sceneId === scene.id && candidate.data.length === dmFog.mask.data.length) {
+      entry = candidate;
+      break;
+    }
+  }
+  if (!entry) return false;
+  dmFog.mask.data.set(entry.data);
+  paintDmFogCanvas();
+  persistFog(scene.id, presented.campaign); // broadcast the restored mask to the Viewer
+  return true;
+}
+
+// Ctrl/Cmd-Z undoes the last Fog stroke. Ignored while typing in a field, and it
+// only consumes the shortcut when an undo actually fired.
+window.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+  if (e.key !== 'z' && e.key !== 'Z') return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  if (undoFog()) e.preventDefault();
+});
 
 // A Fog stroke relayed from another DM window (the server never echoes our own):
 // replay it into our live mask so both windows stay in step.

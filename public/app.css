@@ -91,6 +91,8 @@
   --live: oklch(0.78 0.125 225);
   --live-tint: oklch(0.78 0.125 225 / 0.16);
 
+  --success: oklch(0.78 0.14 155);
+  --warning: oklch(0.82 0.135 85);
   --danger: oklch(0.68 0.175 25);
 
   /* Fog — two renderings of one mask (DESIGN.md). The DM preps through a cool
@@ -121,6 +123,7 @@
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   --z-topbar: 40;
+  --z-toast: 70;
 
   font-family: "Hanken Grotesk", system-ui, sans-serif;
   font-size: var(--text-base);
@@ -188,6 +191,20 @@ body {
 .btn--primary:hover {
   filter: brightness(1.08);
   background: var(--ember);
+}
+
+/* Destructive confirm — the one place danger red leads a button. */
+.btn--danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--ember-ink);
+  font-weight: 600;
+}
+
+.btn--danger:hover {
+  filter: brightness(1.08);
+  background: var(--danger);
+  border-color: var(--danger);
 }
 
 .btn--ghost {
@@ -1487,5 +1504,120 @@ body.viewer {
 
   .ping-ring--late {
     display: none;
+  }
+
+  /* No confirm-modal entrance in reduced motion. */
+  .modal[open],
+  .modal::backdrop {
+    animation: none;
+  }
+}
+
+/* --- Confirm modal ---------------------------------------------------------
+   A themed replacement for the OS confirm() dialog, which broke out of the dark
+   world into light system chrome — jarring in a dim room. Native <dialog> so it
+   renders in the top layer (above every stacking context, no z-index needed),
+   traps focus, and closes on Esc for free. */
+.modal {
+  margin: auto;
+  width: min(420px, calc(100vw - 48px));
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-3, 0 24px 64px oklch(0 0 0 / 0.6));
+}
+
+.modal[open] {
+  animation: modal-in var(--dur) var(--ease-out);
+}
+
+.modal::backdrop {
+  background: oklch(0.12 0.01 45 / 0.62);
+  backdrop-filter: blur(2px);
+  animation: backdrop-in var(--dur) var(--ease-out);
+}
+
+.modal-card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-5);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 700;
+}
+
+.modal-body {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  line-height: var(--lh-normal, 1.5);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+@keyframes backdrop-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* --- Connection banner ------------------------------------------------------
+   A non-blocking toast that appears when the socket to the local server drops,
+   so a lost connection is more than a quietly-changed chip. Auto-reconnect keeps
+   trying; the banner reassures and clears itself on reconnect. */
+.conn-banner {
+  position: fixed;
+  left: 50%;
+  bottom: var(--sp-5);
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: min(520px, calc(100vw - 48px));
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--warning);
+  border-radius: var(--r-full);
+  background: oklch(0.245 0.03 85 / 0.96);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
+}
+
+.conn-banner[hidden] {
+  display: none;
+}
+
+.conn-banner .spin {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-full);
+  border: 2px solid oklch(0.82 0.135 85 / 0.3);
+  border-top-color: var(--warning);
+  animation: conn-spin 0.8s linear infinite;
+}
+
+@keyframes conn-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
