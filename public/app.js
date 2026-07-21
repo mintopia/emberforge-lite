@@ -52,7 +52,6 @@ function overlayLocked(id) {
 }
 
 let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
-const inspectorClosed = new Set(); // inspector accordion sections the DM folded (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
 // The active toolbar tool — it drives both how a pointer acts on the map and which
@@ -355,7 +354,7 @@ function pingItemsSvg() {
 // is open (faded, so the DM can still see and place it) and is otherwise absent,
 // exactly as the Viewer treats it. Positioned in % of Scene Space like the Camera.
 function overlayLayer(scene, campaign) {
-  const editing = activeTool === 'select';
+  const editing = activeTool === 'overlays';
   return (scene.overlays ?? [])
     .map((raw) => {
       const o = normalizeOverlay(raw);
@@ -431,7 +430,7 @@ function renderStage() {
     // Replace, in the inspector) to swap the background.
     const { file, w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
-    const editingOverlays = activeTool === 'select';
+    const editingOverlays = activeTool === 'overlays';
     const paintingFog = isFogTool();
     const drawingMeasure = isMeasureTool();
     const dropping = activeTool === 'ping';
@@ -520,18 +519,12 @@ function renderScene(scene, campaign) {
 
 // --- grid inspector ---------------------------------------------------------
 
-// The contextual inspector: for this ticket it configures the Presented Scene's
-// Grid (spec, stories 17-23). While the DM drags a range we hold off rebuilding
-// the panel (gridSliding) so the control under the pointer isn't torn out; every
-// other edit rebuilds on the server's echo like the rest of the UI.
-// The inspector is gated by the active tool. 'Config' shows the scene-settings
-// panels (Background, Grid, Camera); 'Select' shows the Overlays list + selection;
-// the Fog / Measure tools show their options; Ping has nothing to configure.
+// The inspector is gated by the active tool — a single context-sensitive panel, no
+// accordion. Config is the one multi-panel mode: it's tabbed (Scene / Grid). Every
+// other tool shows just its own controls (or, for Select, whatever's picked).
 function renderInspector() {
   if (gridSliding) return;
   inspectorEl.dataset.tool = activeTool;
-  // No header: the toolbar above the inspector already names the active tool. The
-  // inspector is just the panel set for that tool, filling the rail.
   const editing = editingScene();
   if (!editing) {
     inspectorEl.innerHTML = `<p class="empty">Pick a Scene in the library to edit it.</p>`;
@@ -542,68 +535,69 @@ function renderInspector() {
 
 // The inspector's contents for the active tool.
 function inspectorBody(scene, campaign) {
-  // Config: scene identity + actions, over the scene-settings accordion.
+  // Config: scene identity + actions, then a tabbed Scene / Grid panel.
   if (activeTool === 'config') {
-    return (
-      sceneIdentity(scene) +
-      `<div class="insp-sections">${
-        inspSection('background', 'Background', backgroundBody(scene, campaign)) +
-        inspSection('grid', 'Grid', gridBody(normalizeGrid(scene.grid), scene)) +
-        inspSection('camera', 'Camera', cameraBody(scene))
-      }</div>`
-    );
+    const tab = configTab === 'grid' ? gridBody(normalizeGrid(scene.grid), scene) : sceneTabBody(scene, campaign);
+    return sceneIdentity(scene) + configTabs() + tab;
   }
-  // Select: the Overlays list (the things you place/pick) and the live selection.
-  if (activeTool === 'select') {
-    return `<div class="insp-sections">${
-      inspSection('overlays', 'Overlays', overlaysBody(scene, campaign), {
-        badge: overlayCountBadge(scene),
-      }) + inspSection('selection', 'Selection', selectBody(scene))
-    }</div>`;
-  }
-  if (isFogTool()) return `<div class="insp-sections">${inspSection('tool', 'Fog brush', fogBody(scene))}</div>`;
-  if (isMeasureTool())
-    return `<div class="insp-sections">${inspSection('tool', 'Measurement', measureBody(scene))}</div>`;
-  if (activeTool === 'ping') return `<div class="insp-sections">${inspSection('tool', 'Ping', pingBody(scene))}</div>`;
+  if (activeTool === 'overlays') return overlaysBody(scene, campaign);
+  if (activeTool === 'select') return selectBody(scene);
+  if (isFogTool()) return fogBody(scene);
+  if (isMeasureTool()) return measureBody(scene);
+  if (activeTool === 'ping') return pingBody(scene);
   return `<p class="empty">Nothing to configure for this tool.</p>`;
 }
 
-// One accordion section: a folding <details> whose open/closed state is remembered
-// view-local (in `inspectorClosed`) so a re-render doesn't reopen what the DM shut.
-function inspSection(id, title, body, { badge = '' } = {}) {
-  const open = !inspectorClosed.has(id);
+// Config's two tabs. `configTab` is view-local; the click handler swaps it.
+let configTab = 'scene'; // 'scene' | 'grid'
+function configTabs() {
+  const tab = (id, label) =>
+    `<button type="button" role="tab" class="insp-tab${configTab === id ? ' is-on' : ''}"
+       data-config-tab="${id}" aria-selected="${configTab === id}">${label}</button>`;
+  return `<div class="insp-tabs" role="tablist" aria-label="Scene settings">${tab('scene', 'Scene')}${tab('grid', 'Grid')}</div>`;
+}
+inspectorEl.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-config-tab]');
+  if (!t) return;
+  if (configTab !== t.dataset.configTab) {
+    configTab = t.dataset.configTab;
+    renderInspector();
+  }
+});
+
+// The Config "Scene" tab: the background picker and the Camera lock together.
+function sceneTabBody(scene, campaign) {
+  const bg = scene.background;
+  const thumb = bg
+    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
+    : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
   return `
-    <details class="insp-section" data-section="${id}"${open ? ' open' : ''}>
-      <summary class="insp-summary">
-        <span class="caret" aria-hidden="true">▸</span>
-        <span class="insp-title">${title}</span>
-        ${badge}
-      </summary>
-      ${body}
-    </details>`;
-}
-
-// A small count pill on the Overlays section header, so the DM sees at a glance how
-// many are layered without unfolding it.
-function overlayCountBadge(scene) {
-  const n = (scene.overlays ?? []).length;
-  return n ? `<span class="insp-badge">${n}</span>` : '';
-}
-
-// Ensure an inspector accordion section is open and scrolled into view — used when a
-// canvas selection should pull its section forward (ticket criterion 7).
-function focusInspectorSection(id) {
-  inspectorClosed.delete(id);
-  renderInspector();
-  inspectorEl.querySelector(`.insp-section[data-section="${id}"]`)?.scrollIntoView({
-    block: 'nearest',
-    behavior: 'smooth',
-  });
+    <div class="inspector-body">
+      <span class="field-label">Background</span>
+      <div class="scene-head-bg">
+        ${thumb}
+        <button class="btn btn--ghost btn--sm scene-head-bgbtn" data-action="${bg ? 'replace-bg' : 'pick-bg'}">
+          ${bg ? 'Replace background' : 'Set background'}
+        </button>
+      </div>
+      <label class="scene-head-lock">
+        <span class="switch">
+          <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+        <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
+      </label>
+      <p class="hint grid-hint">${
+        bg
+          ? 'Drop an image on the stage to replace the background — its pixel size sets Scene Space. Grab the Camera with the Select tool to frame the Viewer.'
+          : 'Drop an image on the stage or use the button; its pixel size sets this Scene’s Space.'
+      }</p>
+    </div>`;
 }
 
 // The pinned Scene identity at the top of the Config inspector: name, Scene-Space
 // dimensions, and the rename / duplicate / delete actions (put-on-air lives on the
-// toolbar). The Background / Grid / Camera settings sit in the accordion below.
+// toolbar). The Background / Grid settings sit in the tabs below.
 function sceneIdentity(scene) {
   const bg = scene.background;
   const dims = bg ? `${bg.w} × ${bg.h} px` : 'No background';
@@ -623,46 +617,9 @@ function sceneIdentity(scene) {
     </div>`;
 }
 
-// The Background settings panel: the thumbnail and the Set/Replace picker.
-function backgroundBody(scene, campaign) {
-  const bg = scene.background;
-  const thumb = bg
-    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
-    : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
-  return `
-    <div class="inspector-body">
-      <div class="scene-head-bg">
-        ${thumb}
-        <button class="btn btn--ghost btn--sm scene-head-bgbtn" data-action="${bg ? 'replace-bg' : 'pick-bg'}">
-          ${bg ? 'Replace background' : 'Set background'}
-        </button>
-      </div>
-      <p class="hint grid-hint">${
-        bg
-          ? 'Drop an image on the stage to replace it — its pixel size sets Scene Space.'
-          : 'Drop an image on the stage or use the button; its pixel size sets this Scene’s Space.'
-      }</p>
-    </div>`;
-}
-
-// The Camera settings panel: the lock toggle that pins the frame from drag/resize.
-function cameraBody(scene) {
-  return `
-    <div class="inspector-body">
-      <label class="scene-head-lock">
-        <span class="switch">
-          <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-        </span>
-        <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
-      </label>
-      <p class="hint grid-hint">The Camera frames what the Viewer sees. Grab it with the Select tool to pan or zoom; lock it to pin the framing.</p>
-    </div>`;
-}
-
 // Scene-settings actions in the Config inspector: rename/duplicate/delete the Scene,
 // or open the background picker. Matched by their specific action names (not by
-// ancestor) since the background button now sits in an accordion section body.
+// ancestor) since the background button sits inside a tab body.
 inspectorEl.addEventListener('click', async (e) => {
   const actionEl = e.target.closest(
     '[data-action="scene-rename"], [data-action="scene-duplicate"], [data-action="scene-delete"], [data-action="pick-bg"], [data-action="replace-bg"]',
@@ -722,13 +679,16 @@ const ICON_GEAR =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const ICON_POINTER =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>';
+const ICON_IMAGE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>';
 const ICON_CLOUD_OUTLINE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const ICON_CLOUD_FILLED =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const TOOLS = [
   { id: 'config', label: 'Config', key: 'G', icon: ICON_GEAR, group: 'config' },
-  { id: 'select', label: 'Select', key: 'V', icon: ICON_POINTER, group: 'select' },
+  { id: 'select', label: 'Select', key: 'V', icon: ICON_POINTER, group: 'arrange' },
+  { id: 'overlays', label: 'Overlays', key: 'L', icon: ICON_IMAGE, group: 'arrange' },
   { id: 'fog-reveal', label: 'Reveal', key: 'R', icon: ICON_CLOUD_OUTLINE, group: 'fog' },
   { id: 'fog-hide', label: 'Hide', key: 'H', icon: ICON_CLOUD_FILLED, group: 'fog' },
   { id: 'ruler', label: 'Ruler', key: 'M', icon: '⟋', group: 'measure' },
@@ -809,8 +769,8 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     if (tool === 'fog-reveal') fogBrush.mode = 'reveal';
     else if (tool === 'fog-hide') fogBrush.mode = 'hide';
     if (isMeasureTool()) measureTool.shape = tool;
-    // The Select tool owns overlay/camera placement; leaving it drops the handles.
-    if (activeTool !== 'select') selectedOverlayId = null;
+    // The Overlays tool owns overlay placement; leaving it drops the handles.
+    if (activeTool !== 'overlays') selectedOverlayId = null;
     render();
   }
   if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
@@ -1110,23 +1070,16 @@ function measureBody(scene) {
 // always the same expanding ring (spec, story 58). The panel just explains the
 // gesture; dropping one on the stage is the whole interaction. Like Measure it
 // sends nothing from here.
-// The Select tool's contextual panel: what's picked on the map right now. Selecting
-// an Overlay names it (and its section is one fold below); with nothing picked it
-// explains the gesture.
+// The Select tool's contextual panel: Select is the Camera tool — it frames what
+// the Viewer sees. (Overlays have their own tool now.)
 function selectBody(scene) {
-  const overlays = (scene.overlays ?? []).map(normalizeOverlay);
-  const idx = overlays.findIndex((o) => o.id === selectedOverlayId);
-  const picked =
-    idx >= 0
-      ? `<p class="insp-sub">Selected <b>Overlay z ${idx + 1}</b>. Drag its frame to move, its handles to scale — or manage it in the Overlays section.</p>`
-      : `<p class="insp-sub">Click an Overlay or the Camera frame on the map to select it, then drag to move or resize. Drag empty map to pan.</p>`;
   return `
     <div class="inspector-body">
-      ${picked}
+      <p class="insp-sub">Grab the Camera frame to pan or zoom what the Viewer sees. Drag empty map to pan your own view.</p>
       <p class="hint grid-hint">${
         scene.background
           ? 'The Camera frame is only grabbable with the Select tool — other tools leave it be so they reach the map beneath.'
-          : 'Add a background first — then place the Camera and Overlays on the map.'
+          : 'Add a background first — then frame the Camera on the map.'
       }</p>
     </div>`;
 }
@@ -1188,16 +1141,9 @@ function gridBody(g, scene) {
           <span class="muted">ft</span>
         </div>
       </div>
-      <label class="field field--row switch-field">
-        <span class="field-label">Show Grid on Viewer</span>
-        <span class="switch">
-          <input type="checkbox"${g.showOnViewer ? ' checked' : ''} data-grid-toggle="showOnViewer" />
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-        </span>
-      </label>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Drag the offsets to line the Grid up with the map’s printed cells.'
+          ? 'Drag the offsets to line the Grid up with the map’s printed cells. Toggle the Grid’s visibility to the Viewer in the status bar.'
           : 'Add a background to see the Grid on the map.'
       }</p>
     </div>`;
@@ -1237,11 +1183,6 @@ inspectorEl.addEventListener('change', (e) => {
   if (num) {
     const value = Number(num.value);
     if (Number.isFinite(value) && value > 0) sendGrid({ [num.dataset.gridNum]: value });
-    return;
-  }
-  const toggle = e.target.closest('[data-grid-toggle]');
-  if (toggle) {
-    sendGrid({ [toggle.dataset.gridToggle]: toggle.checked });
     return;
   }
   const range = e.target.closest('[data-grid-range]');
@@ -1641,6 +1582,7 @@ function sendCamera(drag) {
 const statusbarEl = document.getElementById('statusbar');
 const sbPosEl = document.getElementById('sb-pos');
 const sbZoomEl = document.getElementById('zoom-pct');
+const gridToggleEl = document.getElementById('grid-toggle');
 const fogCursorEl = document.getElementById('fog-cursor');
 
 function clampZoom(z) {
@@ -1712,7 +1654,7 @@ function wantsPan(e) {
   if (isPanGesture(e)) return true;
   return (
     e.button === 0 &&
-    (activeTool === 'select' || activeTool === 'config') &&
+    (activeTool === 'select' || activeTool === 'config' || activeTool === 'overlays') &&
     !e.target.closest('.camera, .overlay-frame, .tool-bar, .stage-badge, [data-action], button, input, a, label')
   );
 }
@@ -1775,8 +1717,23 @@ sbZoomEl?.addEventListener('click', resetView);
 function renderStatusbar() {
   if (statusbarEl) statusbarEl.hidden = !editingScene()?.scene.background;
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+  // The Grid visibility toggle lives here now (display controls belong in the status
+  // bar); reflect the edited Scene's grid.showOnViewer on it.
+  if (gridToggleEl) {
+    const on = normalizeGrid(editingScene()?.scene.grid).showOnViewer;
+    gridToggleEl.setAttribute('aria-pressed', String(on));
+    gridToggleEl.classList.toggle('is-on', on);
+  }
   if (!isFogTool() && fogCursorEl) fogCursorEl.hidden = true;
 }
+
+// Toggle the Grid's visibility to the Viewer from the status bar; the server echo
+// repaints the grid layer like every other Grid edit.
+gridToggleEl?.addEventListener('click', () => {
+  if (!editingSceneId) return;
+  const on = normalizeGrid(editingScene()?.scene.grid).showOnViewer;
+  sendGrid({ showOnViewer: !on });
+});
 
 // Track the cursor over the map: read out its Scene-Space position (criterion 3)
 // and drive the Fog brush ring (criterion 7).
@@ -1833,20 +1790,6 @@ function setLibraryCollapsed(collapsedNext) {
 document.getElementById('library-collapse')?.addEventListener('click', () => setLibraryCollapsed(true));
 document.getElementById('library-expand')?.addEventListener('click', () => setLibraryCollapsed(false));
 
-// Remember which accordion sections the DM folds so a re-render keeps them shut
-// (like the campaign folds). Fired on the capture phase — <details> toggle doesn't
-// bubble.
-inspectorEl.addEventListener(
-  'toggle',
-  (e) => {
-    const sec = e.target;
-    if (!sec.matches?.('.insp-section')) return;
-    if (sec.open) inspectorClosed.delete(sec.dataset.section);
-    else inspectorClosed.add(sec.dataset.section);
-  },
-  true,
-);
-
 // --- overlay placement ------------------------------------------------------
 
 // With the Overlays tool open, the DM moves an overlay by dragging its frame body
@@ -1860,7 +1803,7 @@ inspectorEl.addEventListener(
 let ovSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'select' || isPanGesture(e)) return;
+  if (activeTool !== 'overlays' || isPanGesture(e)) return;
   const frameEl = e.target.closest('.overlay-frame');
   if (!frameEl || !stageEl.contains(frameEl)) return;
   const overlayId = frameEl.dataset.overlay;
@@ -1878,7 +1821,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   if (selectedOverlayId !== overlayId) {
     selectedOverlayId = overlayId;
     renderStage();
-    focusInspectorSection('overlays'); // pull the picked overlay's section into view
+    renderInspector(); // reflect the new selection in the Overlays panel
   }
   const sel = (cls) => stageEl.querySelector(`${cls}[data-overlay="${cssId(overlayId)}"]`);
   const canvas = stageEl.querySelector('.scene-canvas').getBoundingClientRect();

@@ -2240,3 +2240,55 @@ body.viewer {
     #ff0000
   );
 }
+
+/* --- Config tabs ------------------------------------------------------------ */
+
+.insp-tabs {
+  display: flex;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-4) 0;
+  border-bottom: 1px solid var(--border);
+}
+.insp-tab {
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: var(--sp-2) var(--sp-3);
+  color: var(--ink-muted);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.insp-tab:hover {
+  color: var(--ink);
+}
+.insp-tab.is-on {
+  color: var(--ember-bright);
+  border-bottom-color: var(--ember);
+}
+.insp-tab:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+  border-radius: var(--r-sm);
+}
+
+/* --- Status-bar Grid toggle ------------------------------------------------- */
+
+.sb-toggle {
+  gap: 5px;
+  border-radius: var(--r-full);
+  min-width: auto;
+  padding: 0 10px;
+}
+.sb-toggle .sb-ico {
+  font-size: 12px;
+}
+.sb-toggle.is-on {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+}
