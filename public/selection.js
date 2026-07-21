@@ -42,6 +42,12 @@ export function overlayCorners(o) {
 // overlay as its (possibly spun) rect.
 function objectRegion(o) {
   if (o.type === 'measurement') return measurementRegion(o);
+  // A Light is a point in Scene Space — a zero-size rect, so a marquee picks
+  // it when its point is swept and a group outline pins to it. Its radius is
+  // glow, not footprint, so it deliberately doesn't widen the region.
+  if (o.type === 'light') {
+    return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
+  }
   // A Text is its wrap box with the derived (auto-fit) height, a Drawing its
   // ink's padded box — from here on both behave exactly like an overlay's
   // rect, spin included.

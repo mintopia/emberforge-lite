@@ -67,3 +67,7 @@ Light). Occlusion (walls/doors) is explicitly future scope.
   `lightingIdle` skips everything at full-white ambient (upgrade guarantee verified).
   One accepted nuance beyond the ADR text: Objects above the Fog layer escape darkening
   (fog sits above lighting, so the lighting canvas cannot reach them without double-multiply).
+- 03 resolved: full DM-facing UI (tool, markers, ring-resize, panels, Ambient block,
+  litBy switches). Markers are `<button>`s so the select dispatcher's own-gesture guard
+  skips them; `[data-light-grip]` added to that guard. Marker drags re-find the canvas
+  after the select render (detached-rect NaN trap).

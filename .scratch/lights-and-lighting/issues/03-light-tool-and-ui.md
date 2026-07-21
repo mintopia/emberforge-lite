@@ -1,7 +1,19 @@
 # 03 — Light tool, markers, selection, inspector, Scene-tab Ambient controls
 
 Type: task
-Status: open
+Status: resolved
+
+## Answer
+
+Light tool (key L, flame icon, own group) with view-local tool panel; click
+places; markers always visible in DM View with doused/DM-only/selected states;
+Select drags marker (move) and ring grip (radius, whole feet); group move
+carries lights; Lit/Doused switch + emission fields + delete in the selection
+panel; Ambient Light block (Level, Colour, view-local preview toggle) on the
+Scene tab; "Affected by lighting" on Text/Drawing panels; list row glyph/name.
+Two gesture bugs found live and fixed: rect measured off a detached canvas
+(NaN patches) and the radius grip racing the marquee dispatcher. All verified
+in-browser; 321 tests green.
 Blocked by: 02
 
 All the DM-facing controls.

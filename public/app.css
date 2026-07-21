@@ -1079,6 +1079,94 @@ body {
   border-radius: inherit;
 }
 
+/* Light markers: the DM's fix on where the rig sits — chrome, never map
+   content, so they float above the lighting/fog cake and never appear on the
+   Viewer. Counter-scaled to a constant screen size like the handles. Grabbable
+   only under Select (the Light tool places new ones; other tools must not eat
+   map gestures); a locked one is pointer-inert like a locked overlay frame. */
+.light-markers {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.light-marker {
+  position: absolute;
+  width: calc(26px / var(--zoom, 1));
+  height: calc(26px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 50%;
+  background: oklch(0.205 0.006 45 / 0.85);
+  border: calc(1px / var(--zoom, 1)) solid var(--border-strong);
+  color: var(--ember-bright);
+  pointer-events: none;
+  cursor: grab;
+  touch-action: none;
+}
+.light-marker svg {
+  width: 58%;
+  height: 58%;
+}
+.is-select .light-marker {
+  pointer-events: auto;
+}
+.light-marker.is-locked {
+  pointer-events: none;
+}
+.light-marker.is-selected {
+  border-color: var(--ember);
+  box-shadow:
+    0 0 0 calc(2px / var(--zoom, 1)) var(--ember-tint),
+    0 0 calc(12px / var(--zoom, 1)) var(--ember-glow);
+}
+/* The signal language of the rows, on the map: violet = DM-only ("yours, not
+   theirs"); a doused torch cools to faint ink; hidden ghosts like an overlay. */
+.light-marker.is-dm-only {
+  color: var(--dm);
+}
+.light-marker.is-doused {
+  color: var(--ink-faint);
+  opacity: 0.8;
+}
+.light-marker.is-hidden {
+  opacity: 0.35;
+}
+
+/* The selected Light's reach: a dashed ember ring at its radius, with a grip
+   on its east point to resize (the measurement-grip idiom). */
+.light-ring {
+  position: absolute;
+  border: calc(1.5px / var(--zoom, 1)) dashed var(--ember);
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0.8;
+}
+.light-radius-grip {
+  position: absolute;
+  width: calc(12px / var(--zoom, 1));
+  height: calc(12px / var(--zoom, 1));
+  background: var(--ember-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+/* Placing a Light: the whole map is the target. */
+.scene-canvas.is-light-edit {
+  cursor: crosshair;
+}
+
+/* The Scene tab's Ambient Light block sits below the background controls. */
+.ambient-head {
+  display: block;
+  margin-top: 14px;
+}
+
 /* Painting Fog: the whole map is the brush surface, so the Camera frame steps
    aside (like the Overlays edit mode) and the cursor reads as a brush. */
 .scene-canvas.is-fog-edit {

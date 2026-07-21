@@ -5,10 +5,10 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath, feetToPixels, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
-import { partitionForLighting, lightingIdle } from './light.js';
+import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, LIGHT_ANIMATIONS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
@@ -147,6 +147,7 @@ function objectDisplayName(o) {
     return words || 'Text';
   }
   if (o.type === 'drawing') return 'Drawing';
+  if (o.type === 'light') return 'Light';
   return shapeLabel(o.shape);
 }
 
@@ -214,6 +215,13 @@ const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on 
 // The view-local Ping tool settings the next dropped Ping takes: ring radius (feet,
 // read through the Grid scale) and colour. Sends nothing until a Ping is dropped.
 const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
+// The Light tool's view-local settings — the emission (colour, intensity,
+// radius, falloff, flicker, animation, speed) the next placed Light takes
+// (normalizeLight({}) seeds the core's defaults, the textTool idiom). Only the
+// emission slice is read — x/y come from the placing click, and Lit/Shared are
+// birth defaults (ADR-0009).
+const lightTool = normalizeLight({});
+let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null when idle
 // A fixed row of good default colours for every swatch picker. The DM's own
 // saved colours live in server state (state.customColors) and persist across
 // reloads — one shared palette, whichever tool saves into it. `activeSwatch`
@@ -658,6 +666,48 @@ function pingItemsSvg() {
   return pings.map((p) => pingSvg(grid, p)).join('');
 }
 
+// Every Light's marker, in every tool — the DM's only fix on where the rig
+// sits, since a light's glow is invisible at full ambient and a doused one
+// paints nothing at all (ADR-0009: markers are DM chrome, never on the
+// Viewer). States echo the row/handle signal language: doused dims and hollows
+// the flame, DM-only wears the violet signal, hidden ghosts only while Select
+// (or the Light tool) could act on it. The selected Light also wears its
+// radius ring, with a grip on the ring's east point to resize (Select only,
+// never on a locked one — the overlay-handle rule).
+function lightMarkerLayer(scene) {
+  const bg = scene.background;
+  const grid = normalizeGrid(scene.grid);
+  const single = singleSelected();
+  const markers = sceneLights(scene)
+    .map((o) => {
+      if (o.visible === false && !(isSelectTool() || isLightTool())) return '';
+      const selected = selection.has(o.id);
+      const cls = [
+        selected ? ' is-selected' : '',
+        o.lit === false ? ' is-doused' : '',
+        !o.shared ? ' is-dm-only' : '',
+        o.visible === false ? ' is-hidden' : '',
+        o.locked ? ' is-locked' : '',
+      ].join('');
+      const ring =
+        selected && single?.id === o.id
+          ? (() => {
+              const r = lightRadiusPixels(grid, o);
+              const ring = `<div class="light-ring" style="left:${((o.x - r) / bg.w) * 100}%;top:${((o.y - r) / bg.h) * 100}%;width:${((r * 2) / bg.w) * 100}%;height:${((r * 2) / bg.h) * 100}%"></div>`;
+              const grip = o.locked
+                ? ''
+                : `<span class="handle light-radius-grip" data-light-grip="${o.id}" style="left:${((o.x + r) / bg.w) * 100}%;top:${(o.y / bg.h) * 100}%"></span>`;
+              return ring + grip;
+            })()
+          : '';
+      return `${ring}<button type="button" class="light-marker${cls}" data-light-marker="${o.id}"
+                style="left:${(o.x / bg.w) * 100}%;top:${(o.y / bg.h) * 100}%"
+                title="${esc(objectDisplayName(o))}" aria-label="${esc(objectDisplayName(o))}">${ICON_FLAME}</button>`;
+    })
+    .join('');
+  return markers ? `<div class="light-markers" data-light-markers>${markers}</div>` : '';
+}
+
 // The edit surface for Overlays: a transparent frame over each overlay that the
 // DM grabs to move (body) or scale (corner/edge handles), only rendered while the
 // Select tool (the neutral pointer) is active. The selected overlay shows
@@ -722,7 +772,9 @@ function selectionLayer(scene) {
       ? `<div class="group-outline" style="left:${p.left};top:${p.top};width:${p.width};height:${p.height}"></div>`
       : '';
   const single = picked.length === 1 ? picked[0] : null;
-  const arm = single && !single.locked ? rotationArm(single, bg) : '';
+  // A Light never rotates (a point has no spin) — its chrome is the marker
+  // layer's ring instead, so it takes no rotation arm.
+  const arm = single && !single.locked && single.type !== 'light' ? rotationArm(single, bg) : '';
   if (!outline && !arm) return '';
   return `<div class="selection-layer">${outline}${arm}</div>`;
 }
@@ -821,7 +873,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag) return;
+  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag || lightDrag) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -849,6 +901,7 @@ function renderStage() {
     const dropping = activeTool === 'ping';
     const placingText = isTextTool();
     const freehandDrawing = isDrawTool();
+    const placingLight = isLightTool();
     // The layer cake (DESIGN.md): background → grid → the Object stack with the
     // Fog canvas at its marker's slot → the draw preview → pings → the Camera
     // frame. The grid sits directly on the map — content covers it, fog swallows
@@ -857,7 +910,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -865,6 +918,7 @@ function renderStage() {
           ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
+          ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
           ${editingOverlays ? drawingEditLayer(scene) : ''}
@@ -978,6 +1032,7 @@ function contextSection(scene, campaign) {
   if (isMeasureTool()) return measureBody(scene);
   if (isTextTool()) return textBody(scene);
   if (isDrawTool()) return drawBody(scene);
+  if (isLightTool()) return lightBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
@@ -991,7 +1046,9 @@ function contextSection(scene, campaign) {
           ? textSelectionBody()
           : picked[0].type === 'drawing'
             ? drawingSelectionBody()
-            : measureSelectionBody(scene);
+            : picked[0].type === 'light'
+              ? lightSelectionBody(scene)
+              : measureSelectionBody(scene);
     }
     // At rest (Select, nothing picked) say so quietly — paired with the lit
     // Select tab, the resting state reads as a state rather than a void.
@@ -1150,7 +1207,9 @@ function objectRowHtml({ entry }, scene, campaign) {
         ? `<span class="obj-glyph" aria-hidden="true">${ICON_TYPE}</span>`
         : o.type === 'drawing'
           ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
-          : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+          : o.type === 'light'
+            ? `<span class="obj-glyph" aria-hidden="true">${ICON_FLAME}</span>`
+            : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
   return `
     <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
@@ -1391,8 +1450,74 @@ function sceneTabBody(scene, campaign) {
           ? 'Drop an image on the stage to replace the background — its pixel size sets Scene Space. Grab the Camera with the Select tool to frame the Viewer.'
           : 'Drop an image on the stage or use the button; its pixel size sets this Scene’s Space.'
       }</p>
+      ${ambientLightFields(scene)}
     </div>`;
 }
+
+// The Scene tab's Ambient Light block (ADR-0009): Light Level (brightness) and
+// Colour (steel-blue = moonlight), persisted per Scene through
+// scene/set-lighting; plus the view-local full-darkness preview — the DM View
+// floors darkness so the map stays workable, and this switch shows the honest
+// Viewer levels instead (never persisted or synced).
+function ambientLightFields(scene) {
+  const lighting = normalizeLighting(scene.lighting);
+  return `
+    <span class="field-label ambient-head">Ambient Light</span>
+    <div class="field-group">
+      ${pxRange('ambient-level', 'Light Level', 'ambient-level', Math.round(lighting.level * 100), 0, 100, { attr: 'ambient-range', unit: '%' })}
+      ${swatchPicker('Colour', 'ambient', lighting.color)}
+      <label class="field field--row switch-field">
+        <span class="field-label">Preview darkness <span class="muted">— the Viewer’s honest levels</span></span>
+        <span class="switch">
+          <input type="checkbox"${lightPreview ? ' checked' : ''} data-light-preview />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
+    </div>
+    <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — the map here stays readable; the Viewer goes honestly dark.</p>`;
+}
+
+// Persist an Ambient Light patch for the edited Scene.
+function sendLighting(patch) {
+  if (editingSceneId) sync.send({ type: 'scene/set-lighting', id: editingSceneId, lighting: patch });
+}
+
+// The Light Level range streams live (readout in place, rAF-coalesced sends)
+// while the sliding guard holds the panel steady; the final value commits on
+// change. The stage repaints on each echo, so the darkness follows the slider.
+let ambientSendScheduled = false;
+let pendingAmbientLevel = null;
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-ambient-range]');
+  if (!range) return;
+  gridSliding = true;
+  const readout = inspectorEl.querySelector('[data-readout="ambient-level"]');
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} %`;
+  pendingAmbientLevel = Number(range.value) / 100;
+  if (!ambientSendScheduled) {
+    ambientSendScheduled = true;
+    requestAnimationFrame(() => {
+      ambientSendScheduled = false;
+      if (pendingAmbientLevel != null) {
+        sendLighting({ level: pendingAmbientLevel });
+        pendingAmbientLevel = null;
+      }
+    });
+  }
+});
+inspectorEl.addEventListener('change', (e) => {
+  const range = e.target.closest('[data-ambient-range]');
+  if (range) {
+    sendLighting({ level: Number(range.value) / 100 });
+    gridSliding = false;
+    return;
+  }
+  const preview = e.target.closest('[data-light-preview]');
+  if (preview) {
+    lightPreview = preview.checked;
+    renderStage(); // repaint the darkness at the chosen strength
+  }
+});
 
 // The pinned Scene identity at the top of the Config inspector: name, Scene-Space
 // dimensions, and the rename / duplicate / delete actions (put-on-air lives on the
@@ -1501,6 +1626,10 @@ const ICON_SQUARE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>';
 const ICON_PING =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3"/></svg>';
+// A flame for the Light tool — firelight is the product's own metaphor (the
+// brand is EmberForge), so a torch flame reads faster than a bulb here.
+const ICON_FLAME =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>';
 // Select is a real tab, first in the rail: the neutral pointer the bar returns to
 // when the active tool is clicked again (or V is pressed). At rest its lit tab is
 // the "you are here" — the bar always shows exactly one active tool.
@@ -1516,6 +1645,9 @@ const TOOLS = [
   // Draw shares Text's toolbar group — the two annotation tools sit together
   // with no separator between them.
   { id: 'draw', label: 'Draw', key: 'D', icon: ICON_PEN, group: 'text' },
+  // Light sits in its own group between the annotation tools and Ping: click
+  // the map to place a Light with the panel's current settings (ADR-0009).
+  { id: 'light', label: 'Light', key: 'L', icon: ICON_FLAME, group: 'light' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -1541,6 +1673,9 @@ const isTextTool = () => activeTool === 'text';
 // The Drawing tool: freehand strokes on the map, each joining the current
 // drawing pass's Object (ticket 05).
 const isDrawTool = () => activeTool === 'draw';
+// The Light tool: click the map to place a Light with the panel's current
+// settings; the placed Light is retuned via Select (ADR-0009).
+const isLightTool = () => activeTool === 'light';
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -1968,6 +2103,7 @@ function textSelectionBody() {
       </div>
       <p class="insp-sub">Double-click it on the map to edit the words. Corners scale the letters; side handles set where they wrap.</p>
       ${textFormatFields(t)}
+      ${objectSwitch('litBy', t.id, t.litBy === true, 'Affected by lighting', '— darken with the Scene')}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${t.id}">Delete text</button>
     </div>`;
 }
@@ -2085,6 +2221,7 @@ function drawingSelectionBody() {
       </div>
       <p class="insp-sub">Drag it on the map to move it; its corner handles scale the whole path, thickness and all.</p>
       ${drawFormatFields(d)}
+      ${objectSwitch('litBy', d.id, d.litBy === true, 'Affected by lighting', '— darken with the Scene')}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${d.id}">Delete drawing</button>
     </div>`;
 }
@@ -2166,6 +2303,162 @@ inspectorEl.addEventListener('input', (e) => {
   if (readout) readout.textContent = `${Math.round(pingTool.radius)} ${range.dataset.unit || 'ft'}`;
 });
 
+// The Light settings, shared by the tool panel (the next Light placed) and the
+// selection panel (the picked Light, patched live): colour, the emission knobs
+// (intensity / radius-in-feet / falloff softness) and the movement (flicker +
+// one animation + the shared speed) — the ADR-0009 set, nothing more.
+function lightFormatFields(l, unit) {
+  const animations = [
+    ['none', 'None'],
+    ['pulse', 'Pulse'],
+    ['ripple', 'Ripple'],
+    ['wave', 'Wave'],
+    ['colour-wave', 'Colour wave'],
+  ];
+  const opts = animations
+    .map(([v, label]) => `<option value="${v}"${l.animation === v ? ' selected' : ''}>${label}</option>`)
+    .join('');
+  const still = l.animation === 'none' && !l.flicker;
+  return `
+    <div class="field-group">
+      ${swatchPicker('Colour', 'light', l.color)}
+      ${pxRange('light-intensity', 'Intensity', 'intensity', Math.round(l.intensity * 100), 0, 100, { attr: 'light-range', unit: '%' })}
+      ${pxRange('light-radius', 'Radius', 'lradius', Math.round(l.radius), 1, 120, { attr: 'light-range', unit })}
+      ${pxRange('light-falloff', 'Falloff', 'falloff', Math.round(l.falloff * 100), 0, 100, { attr: 'light-range', unit: '%' })}
+    </div>
+    <div class="field-group">
+      <label class="field field--row switch-field">
+        <span class="field-label">Flicker <span class="muted">— torchlight jitter</span></span>
+        <span class="switch">
+          <input type="checkbox"${l.flicker ? ' checked' : ''} data-light-flicker />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
+      <div class="field field--row">
+        <label class="field-label" for="light-animation">Animation</label>
+        <select class="num" id="light-animation" data-light-animation aria-label="Light animation">${opts}</select>
+      </div>
+      ${still ? '' : pxRange('light-speed', 'Speed', 'lspeed', Math.round(l.speed * 100), 0, 100, { attr: 'light-range', unit: '%' })}
+    </div>`;
+}
+
+// The Light tool panel: the emission the next placed Light takes (view-local
+// until a click places one), over the map gesture explainer.
+function lightBody(scene) {
+  const unit = normalizeGrid(scene.grid).unit;
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">The <b>Light</b> tool is active — click the map to place a Light there. New Lights are lit and shared; douse or retune one by selecting it.</p>
+      ${lightFormatFields(normalizeLight(lightTool), unit)}
+      <p class="hint grid-hint">${
+        scene.background
+          ? lightingIdle(scene.lighting)
+            ? 'This Scene’s Ambient Light is at full white, so lights have nothing to punch through — drop the Light Level (or tint the Colour) in Config → Scene to see them.'
+            : 'Lights show only in the dark: their glow punches through the Scene’s Ambient Light.'
+          : 'Add a background first — Lights are placed on the map.'
+      }</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Light: Lit/Doused on top (the mid-session
+// toggle — ADR-0009’s torch-in-a-sconce), then the same emission fields,
+// applied live, plus delete. Show/hide, sharing, lock and z-order live on its
+// object-list row like every other Object.
+function lightSelectionBody(scene) {
+  const o = singleSelected();
+  if (o?.type !== 'light') return '';
+  const unit = normalizeGrid(scene.grid).unit;
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+        ${o.lit === false ? '<span class="chip sel-chip">Doused</span>' : ''}
+        ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+      </div>
+      <p class="insp-sub">Drag its marker on the map to move it; drag the ring to set its radius.</p>
+      ${objectSwitch('lit', o.id, o.lit !== false, 'Lit', '— douse it without losing its place')}
+      ${lightFormatFields(o, unit)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete light</button>
+    </div>`;
+}
+
+// Route a Light setting change: the tool's defaults always follow (the next
+// Light inherits the last look), and a selected Light is patched live instead
+// (object/update; the echo repaints both windows) — the applyDrawSetting idiom.
+function applyLightSetting(patch) {
+  Object.assign(lightTool, patch);
+  const o = singleSelected();
+  if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// rAF-coalesce the emission ranges' stream, like the Text/Drawing ranges.
+let lightSettingScheduled = false;
+let pendingLightPatch = null;
+function scheduleLightSetting(patch) {
+  pendingLightPatch = { ...pendingLightPatch, ...patch };
+  if (lightSettingScheduled) return;
+  lightSettingScheduled = true;
+  requestAnimationFrame(() => {
+    lightSettingScheduled = false;
+    const p = pendingLightPatch;
+    pendingLightPatch = null;
+    if (p) applyLightSetting(p);
+  });
+}
+
+// Map a Light range's name to its patch (the ranges speak percentages and
+// whole feet; the core speaks 0..1 and feet).
+function lightRangePatch(name, value) {
+  if (name === 'intensity') return { intensity: value / 100 };
+  if (name === 'lradius') return { radius: value };
+  if (name === 'falloff') return { falloff: value / 100 };
+  return { speed: value / 100 };
+}
+
+// The emission ranges stream live (readout in place, rAF-coalesced) while the
+// sliding guard holds the panel steady; the final value commits on change.
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-light-range]');
+  if (!range) return;
+  gridSliding = true;
+  const name = range.dataset.lightRange;
+  const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} ${range.dataset.unit || '%'}`;
+  scheduleLightSetting(lightRangePatch(name, Number(range.value)));
+});
+inspectorEl.addEventListener('change', (e) => {
+  const range = e.target.closest('[data-light-range]');
+  if (range) {
+    applyLightSetting(lightRangePatch(range.dataset.lightRange, Number(range.value)));
+    gridSliding = false;
+    renderInspector(); // the Speed row appears/disappears with the movement fields
+    return;
+  }
+  const anim = e.target.closest('[data-light-animation]');
+  if (anim) {
+    applyLightSetting({ animation: anim.value });
+    renderInspector();
+    return;
+  }
+  const flicker = e.target.closest('[data-light-flicker]');
+  if (flicker) {
+    applyLightSetting({ flicker: flicker.checked });
+    renderInspector();
+    return;
+  }
+  // The Lit/Doused switch on a picked Light, and the "Affected by lighting"
+  // opt-in on a picked Text/Drawing (ADR-0009's litBy).
+  const lit = e.target.closest('[data-object-lit]');
+  if (lit) {
+    sendObject({ type: 'object/update', objectId: lit.dataset.objectLit, patch: { lit: lit.checked } });
+    return;
+  }
+  const litBy = e.target.closest('[data-object-litby]');
+  if (litBy) {
+    sendObject({ type: 'object/update', objectId: litBy.dataset.objectLitby, patch: { litBy: litBy.checked } });
+  }
+});
+
 // Which tool a swatch picker reads and writes, keyed by consumer — the swatch
 // rows, the + save action and the HSL popover all route through this one map.
 // `get` is the colour the + would save; `set` applies a pick (the text setters
@@ -2189,6 +2482,16 @@ const SWATCH_CONSUMERS = {
   draw: {
     get: () => (singleSelected()?.type === 'drawing' ? singleSelected().color : drawTool.color),
     set: (hex) => applyDrawSetting({ color: hex }),
+  },
+  light: {
+    get: () => (singleSelected()?.type === 'light' ? singleSelected().color : lightTool.color),
+    set: (hex) => applyLightSetting({ color: hex }),
+  },
+  // The Scene's Ambient Light Colour is Scene state: picks persist through
+  // scene/set-lighting, the Grid-colour idiom.
+  ambient: {
+    get: () => normalizeLighting(editingScene()?.scene.lighting).color,
+    set: (hex) => sendLighting({ color: hex }),
   },
 };
 
@@ -3229,7 +3532,7 @@ let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
-  if (e.target.closest('.measure-handles, [data-rotate-grip], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
     return; // those surfaces run their own gestures
   }
   // A press on the Camera frame belongs to its own handler — except on its body
@@ -3426,13 +3729,20 @@ function beginGroupMove(e, scene) {
                 d: { ...o },
                 frame: stageEl.querySelector(`.drawing-frame[data-drawing-frame="${cssId(o.id)}"]`),
               }
-            : {
-                id: o.id,
-                type: 'measurement',
-                m: { ...o },
-                startOrigin: { ...o.origin },
-                startEnd: { ...o.end },
-              },
+            : o.type === 'light'
+              ? {
+                  id: o.id,
+                  type: 'light',
+                  startL: { ...o },
+                  l: { ...o },
+                }
+              : {
+                  id: o.id,
+                  type: 'measurement',
+                  m: { ...o },
+                  startOrigin: { ...o.origin },
+                  startEnd: { ...o.end },
+                },
     ),
   };
   canvas.setPointerCapture?.(e.pointerId);
@@ -3495,6 +3805,8 @@ function onObjMove(e) {
         item.t = { ...item.startT, x: item.startT.x + dx, y: item.startT.y + dy };
       } else if (item.type === 'drawing') {
         item.d = { ...item.startD, ...translateDrawing(item.startD, dx, dy) };
+      } else if (item.type === 'light') {
+        item.l = { ...item.startL, x: item.startL.x + dx, y: item.startL.y + dy };
       } else {
         item.m = {
           ...item.m,
@@ -3504,8 +3816,9 @@ function onObjMove(e) {
       }
       paintObjItem(item);
     }
-    // A single pick's grips and rotation arm travel with the shape.
-    if (d.items.length === 1) {
+    // A single pick's grips and rotation arm travel with the shape. (A Light
+    // has neither — its marker chrome repaints in paintObjItem.)
+    if (d.items.length === 1 && d.items[0].type !== 'light') {
       const it = d.items[0];
       paintObjectChrome(
         it.type === 'overlay'
@@ -3556,6 +3869,26 @@ function paintObjItem(item) {
   } else if (item.type === 'drawing') {
     paintDrawingObject(item.id, item.d);
     if (item.frame) Object.assign(item.frame.style, rectPercents(drawingRect(item.d), objDrag.scene));
+  } else if (item.type === 'light') {
+    // The marker tracks in place; the glow repaints with the moved light so
+    // the pool travels with its torch.
+    const marker = stageEl.querySelector(`[data-light-marker="${cssId(item.id)}"]`);
+    if (marker) {
+      marker.style.left = `${(item.l.x / objDrag.scene.w) * 100}%`;
+      marker.style.top = `${(item.l.y / objDrag.scene.h) * 100}%`;
+    }
+    const scene = editingScene()?.scene;
+    const canvas = stageEl.querySelector('[data-light]');
+    if (scene && canvas) {
+      paintIllumination(canvas, {
+        lighting: scene.lighting,
+        lights: sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o)),
+        grid: scene.grid,
+        background: scene.background,
+        style: LIGHT_DM_STYLE,
+        fullStrength: lightPreview,
+      });
+    }
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -3579,7 +3912,9 @@ function sendObjDrag() {
           ? { x: item.t.x, y: item.t.y, w: item.t.w, size: item.t.size }
           : item.type === 'drawing'
             ? { strokes: item.d.strokes, thickness: item.d.thickness }
-            : { origin: item.m.origin, end: item.m.end };
+            : item.type === 'light'
+              ? { x: item.l.x, y: item.l.y }
+              : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
   }
 }
@@ -4593,6 +4928,167 @@ window.addEventListener('keydown', (e) => {
     render();
   }
 });
+
+// --- lights ----------------------------------------------------------------
+
+// Place a Light: a single click on the map with the Light tool, no drag — the
+// Ping-drop gesture. The new Light takes the tool panel's emission settings
+// and is born Lit, Visible and Shared (the store's birth default, ADR-0009);
+// the tool stays active so a rig of torches is click-click-click.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isLightTool() || isPanGesture(e)) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places a Light
+  }
+  e.preventDefault();
+  const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const { color, intensity, radius, falloff, flicker, animation, speed } = lightTool;
+  sendObject({
+    type: 'object/add',
+    object: { type: 'light', x: at.x, y: at.y, color, intensity, radius, falloff, flicker, animation, speed },
+  });
+});
+
+// Grab a Light under Select: its marker moves it, the radius grip on its ring
+// resizes it — both live (marker/ring/glow repaint in place, rAF-coalesced
+// object/update stream), the measureMove idiom. Shift-click toggles the marker
+// in a multi-selection instead of dragging. A locked Light is row-pick only —
+// its marker is pointer-inert (CSS), like a locked overlay's frame.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isSelectTool() || isPanGesture(e)) return;
+  const grip = e.target.closest('[data-light-grip]');
+  const marker = grip ? null : e.target.closest('[data-light-marker]');
+  if (!grip && !marker) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const id = grip ? grip.dataset.lightGrip : marker.dataset.lightMarker;
+  const o = sceneLights(scene).find((l) => l.id === id);
+  if (!o) return;
+  e.preventDefault();
+  if (marker && e.shiftKey) {
+    // Shift-click: toggle membership, no drag — the row/canvas idiom.
+    cameraSelected = false;
+    if (selection.has(id)) selection.delete(id);
+    else selection.add(id);
+    render();
+    return;
+  }
+  if (marker) {
+    cameraSelected = false;
+    selection.clear();
+    selection.add(id);
+    render();
+  }
+  if (o.locked) return; // selected, but pinned — no drag
+  // Re-find the canvas: the select render above rebuilt the stage, and a
+  // detached node measures as a zero rect (NaN Scene points) — the
+  // beginMarquee re-find rule.
+  const live = stageEl.querySelector('.scene-canvas');
+  if (!live) return;
+  lightDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect: live.getBoundingClientRect(),
+    id,
+    light: { ...o },
+    mode: grip ? 'radius' : 'move',
+    patch: null,
+  };
+  // No pointer capture: the select render above already rebuilt the canvas
+  // node (capturing on the detached one throws), and the window listeners
+  // track the drag wherever the pointer goes — the capture added nothing.
+  window.addEventListener('pointermove', onLightDrag);
+  window.addEventListener('pointerup', onLightUp, { once: true });
+});
+
+function onLightDrag(e) {
+  const d = lightDrag;
+  if (!d) return;
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (d.mode === 'move') {
+    if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+    d.light = { ...d.light, x: p.x, y: p.y };
+    d.patch = { x: p.x, y: p.y };
+  } else {
+    // The grip tracks the pointer's distance from the centre, read back into
+    // feet through the Grid scale — whole feet, the unit the panel speaks.
+    const feet = Math.max(1, Math.round(pixelsToFeet(d.grid, Math.hypot(p.x - d.light.x, p.y - d.light.y))));
+    if (feet === d.light.radius) return;
+    d.light = { ...d.light, radius: feet };
+    d.patch = { radius: feet };
+  }
+  paintLightChrome(d);
+  scheduleLightSend();
+}
+
+// Reposition the dragged Light's marker, ring and grip in place, and repaint
+// the glow with the patched light — no innerHTML rebuild mid-drag (the
+// renderStage guard holds; this is the paintMeasureObject idiom for a point).
+function paintLightChrome(d) {
+  const bg = d.scene;
+  const l = d.light;
+  const r = lightRadiusPixels(d.grid, l);
+  const marker = stageEl.querySelector(`[data-light-marker="${cssId(d.id)}"]`);
+  if (marker) {
+    marker.style.left = `${(l.x / bg.w) * 100}%`;
+    marker.style.top = `${(l.y / bg.h) * 100}%`;
+  }
+  const ring = stageEl.querySelector('.light-ring');
+  if (ring) {
+    ring.style.left = `${((l.x - r) / bg.w) * 100}%`;
+    ring.style.top = `${((l.y - r) / bg.h) * 100}%`;
+    ring.style.width = `${((r * 2) / bg.w) * 100}%`;
+    ring.style.height = `${((r * 2) / bg.h) * 100}%`;
+  }
+  const grip = stageEl.querySelector(`[data-light-grip="${cssId(d.id)}"]`);
+  if (grip) {
+    grip.style.left = `${((l.x + r) / bg.w) * 100}%`;
+    grip.style.top = `${(l.y / bg.h) * 100}%`;
+  }
+  const scene = editingScene()?.scene;
+  if (scene) {
+    const canvas = stageEl.querySelector('[data-light]');
+    if (canvas) {
+      paintIllumination(canvas, {
+        lighting: scene.lighting,
+        lights: sceneLights(scene).map((o) => (o.id === d.id ? { ...o, ...d.light } : o)),
+        grid: scene.grid,
+        background: scene.background,
+        style: LIGHT_DM_STYLE,
+        fullStrength: lightPreview,
+      });
+    }
+  }
+}
+
+let lightSendScheduled = false;
+function scheduleLightSend() {
+  if (lightSendScheduled) return;
+  lightSendScheduled = true;
+  requestAnimationFrame(() => {
+    lightSendScheduled = false;
+    if (lightDrag?.patch) {
+      sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
+    }
+  });
+}
+
+function onLightUp() {
+  window.removeEventListener('pointermove', onLightDrag);
+  if (lightDrag?.patch) {
+    sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
+  }
+  lightDrag = null;
+  render();
+}
 
 // --- pings -----------------------------------------------------------------
 
