@@ -974,6 +974,9 @@ function contextSection(scene, campaign) {
             ? drawingSelectionBody()
             : measureSelectionBody(scene);
     }
+    // At rest (Select, nothing picked) say so quietly — paired with the lit
+    // Select tab, the resting state reads as a state rather than a void.
+    return `<div class="inspector-body"><p class="insp-sub">Nothing selected — click an Object on the map or in the list below, or pick a tool.</p></div>`;
   }
   return '';
 }
@@ -1450,10 +1453,11 @@ inspectorEl.addEventListener('click', async (e) => {
 // tool active?" without listing every id. Switching a tool is view-local — it sends
 // nothing. There is no Overlays tool: Select picks/moves them and adding an image
 // is an upload action on the object list.
-// Icon glyphs: an SVG cursor for Select and SVG clouds for the Fog pair (a hollow
-// cloud reads as revealing/clearing, a filled cloud as hiding/covering); the rest
-// are monochrome unicode. All inherit currentColor, so they tint with the tool
-// state like the text glyphs do.
+// Icon glyphs: every tool is a 24×24 stroke-2 SVG from one family, so the rail
+// reads as a single icon fabric and renders identically across OSes (unicode
+// glyphs varied in weight and alignment per platform). A hollow cloud reads as
+// revealing/clearing, a filled cloud as hiding/covering. All inherit
+// currentColor, so they tint with the tool state.
 const ICON_GEAR =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const ICON_IMAGE =
@@ -1466,21 +1470,37 @@ const ICON_TYPE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>';
 const ICON_PEN =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
-// Select has no button: it's the implicit neutral state the bar returns to when
-// the active tool is clicked again (or V is pressed) — no tab reads as selected.
+const ICON_CURSOR =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>';
+const ICON_RULER =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/><path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/><path d="m17.5 15.5 2-2"/></svg>';
+const ICON_CONE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 5v14L5 12z"/></svg>';
+const ICON_CIRCLE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>';
+const ICON_SQUARE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>';
+const ICON_PING =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3"/></svg>';
+// Select is a real tab, first in the rail: the neutral pointer the bar returns to
+// when the active tool is clicked again (or V is pressed). At rest its lit tab is
+// the "you are here" — the bar always shows exactly one active tool.
 const TOOLS = [
-  { id: 'config', label: 'Config', key: 'G', icon: ICON_GEAR, group: 'config' },
+  { id: 'select', label: 'Select', key: 'V', icon: ICON_CURSOR, group: 'select' },
   { id: 'fog-reveal', label: 'Reveal', key: 'R', icon: ICON_CLOUD_OUTLINE, group: 'fog' },
   { id: 'fog-hide', label: 'Hide', key: 'H', icon: ICON_CLOUD_FILLED, group: 'fog' },
-  { id: 'ruler', label: 'Ruler', key: 'M', icon: '⟋', group: 'measure' },
-  { id: 'cone', label: 'Cone', key: 'C', icon: '◁', group: 'measure' },
-  { id: 'circle', label: 'Circle', key: 'O', icon: '◯', group: 'measure' },
-  { id: 'square', label: 'Square', key: 'Q', icon: '▢', group: 'measure' },
+  { id: 'ruler', label: 'Ruler', key: 'M', icon: ICON_RULER, group: 'measure' },
+  { id: 'cone', label: 'Cone', key: 'C', icon: ICON_CONE, group: 'measure' },
+  { id: 'circle', label: 'Circle', key: 'O', icon: ICON_CIRCLE, group: 'measure' },
+  { id: 'square', label: 'Square', key: 'Q', icon: ICON_SQUARE, group: 'measure' },
   { id: 'text', label: 'Text', key: 'T', icon: ICON_TYPE, group: 'text' },
   // Draw shares Text's toolbar group — the two annotation tools sit together
   // with no separator between them.
   { id: 'draw', label: 'Draw', key: 'D', icon: ICON_PEN, group: 'text' },
-  { id: 'ping', label: 'Ping', key: 'P', icon: '◎', group: 'ping' },
+  { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
+  // Config last so Arrow/Home/End order matches the visual order (it's pinned to
+  // the far right of the bar).
+  { id: 'config', label: 'Config', key: 'G', icon: ICON_GEAR, group: 'config' },
 ];
 
 // Scene-action button glyphs (rename / duplicate / delete), as SVGs so they render
@@ -1493,7 +1513,6 @@ const ICON_TRASH =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
-TOOL_KEYS.set('v', 'select'); // Select has no button, but V still jumps home to it
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
 const isFogTool = () => toolGroup(activeTool) === 'fog';
 const isMeasureTool = () => toolGroup(activeTool) === 'measure';
@@ -1512,17 +1531,15 @@ const isSelectTool = () => activeTool === 'select';
 // the stage. The active tool carries aria-selected and is the only one in the tab
 // order; Arrow/Home/End move between them (see the toolbar keydown handler).
 function toolButton(t) {
-  // In the implicit Select state no tab is active, so the first non-config tool
-  // takes tabindex 0 as the bar's keyboard entry point.
-  const entry = TOOLS.find((x) => x.id !== 'config');
-  const focusable = activeTool === t.id || (!TOOL_ORDER.includes(activeTool) && t.id === entry.id);
+  // Select is a real tab, so some tool is always active — the active one is the
+  // bar's single tab-order entry point.
   return `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
-       data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${focusable ? '0' : '-1'}"
-       title="${t.label} (${t.key})" aria-label="${t.label}"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
+       data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
+       title="${t.label} (${t.key})" aria-label="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
 }
 
 // The centre tool cluster: every tool except Config (which is pinned to the far
-// right of the bar). A hairline separates the groups (select | fog | measure | ping).
+// right of the bar). A hairline separates the groups (select | fog | measure | text | ping).
 function toolbar() {
   const tools = TOOLS.filter((t) => t.id !== 'config');
   const items = tools
@@ -1611,7 +1628,7 @@ toolbarEl.addEventListener('click', (e) => {
 
 toolbarEl.addEventListener('keydown', (e) => {
   if (!e.target.closest('[data-tool-tab]')) return;
-  let idx = TOOL_ORDER.indexOf(activeTool); // -1 in the implicit Select state
+  let idx = TOOL_ORDER.indexOf(activeTool); // always ≥0 — Select is a real tab
   if (e.key === 'ArrowDown' || e.key === 'ArrowRight') idx = idx === -1 ? 0 : (idx + 1) % TOOL_ORDER.length;
   else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft')
     idx = idx === -1 ? TOOL_ORDER.length - 1 : (idx - 1 + TOOL_ORDER.length) % TOOL_ORDER.length;
@@ -2865,6 +2882,7 @@ function paintCameraFrame(el, cam, scene) {
   Object.assign(el.style, cameraRectPercents(cam, scene));
   const zoom = el.querySelector('[data-zoom]');
   if (zoom) zoom.textContent = `${zoomPct(cam, scene)}%`;
+  clampCamLabel();
 }
 
 function scheduleCamSend() {
@@ -2916,6 +2934,27 @@ function applyView() {
     c.style.setProperty('--zoom', String(view.zoom));
   }
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+  clampCamLabel();
+}
+
+// Keep the Camera label readable when the frame's top-left corner is panned or
+// zoomed out of view: nudge it along the inside of the frame so it hugs the
+// visible stage edge instead of clipping (the Figma frame-label behaviour).
+// Screen-space deltas divide by the view zoom because the label rides inside the
+// scaled canvas. Runs on every applyView() (pan/zoom/rebuild all funnel through
+// it) and on paintCameraFrame() (mid-drag, when renderStage bows out).
+function clampCamLabel() {
+  const cam = stageEl.querySelector('[data-camera]');
+  const label = cam?.querySelector('.cam-label');
+  if (!label) return;
+  const s = stageEl.getBoundingClientRect();
+  const c = cam.getBoundingClientRect();
+  const l = label.getBoundingClientRect();
+  const maxX = c.width - l.width - 12; // stay inside the frame (6px inset each side)
+  const maxY = c.height - l.height - 12;
+  const dx = Math.min(Math.max(0, s.left - c.left), Math.max(0, maxX));
+  const dy = Math.min(Math.max(0, s.top - c.top), Math.max(0, maxY));
+  label.style.translate = dx || dy ? `${dx / view.zoom}px ${dy / view.zoom}px` : '';
 }
 
 // Zoom while keeping the point under the cursor fixed. Measuring the canvas before

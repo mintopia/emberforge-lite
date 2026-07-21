@@ -777,7 +777,6 @@ body {
 
 .toolbar-dock .tool-icon {
   display: inline-flex;
-  font-size: 17px;
   line-height: 1;
 }
 .toolbar-dock .tool-icon svg {
@@ -880,13 +879,16 @@ body {
     0 0 18px var(--ember-glow) inset;
 }
 
+/* The label sits INSIDE the frame's top-left (not above it) so it can never be
+   clipped by the stage edge when the Camera hugs the Scene boundary — the frame
+   marks a crop, so a badge inside it reads naturally (the "REC" idiom). */
 .camera .cam-label {
   position: absolute;
-  bottom: 100%;
+  top: 0;
   left: 0;
-  margin-bottom: calc(4px / var(--zoom, 1));
+  margin: calc(6px / var(--zoom, 1)) 0 0 calc(6px / var(--zoom, 1));
   transform: scale(calc(1 / var(--zoom, 1)));
-  transform-origin: left bottom;
+  transform-origin: left top;
   display: flex;
   align-items: center;
   gap: 5px;
