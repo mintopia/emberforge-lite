@@ -105,7 +105,8 @@
                 const spin = o.rotation
                   ? ` transform="rotate(${o.rotation} ${o.x + o.w / 2} ${o.y + o.h / 2})"`
                   : "";
-                return `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none"${spin} />`;
+                const fade = o.opacity < 1 ? ` opacity="${o.opacity}"` : "";
+                return `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none"${spin}${fade} />`;
               }
               if (o.type === "measurement") {
                 const hl = o.highlight ? measurementCellsSvg(grid, { w, h }, o) : "";

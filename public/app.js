@@ -172,11 +172,13 @@ const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on 
 // The view-local Ping tool settings the next dropped Ping takes: ring radius (feet,
 // read through the Grid scale) and colour. Sends nothing until a Ping is dropped.
 const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
-// A fixed row of good default ring colours. The DM's own saved colours live in
-// server state (state.customColors) and persist across reloads; `activeCustom` is
-// the index of the saved colour currently open for editing, or null.
+// A fixed row of good default colours for every swatch picker. The DM's own
+// saved colours live in server state (state.customColors) and persist across
+// reloads — one shared palette, whichever tool saves into it. `activeSwatch`
+// is the saved colour currently open in the HSL popover ({ consumer, index }),
+// or null when no popover is up.
 const PALETTE = ['#48c4f2', '#ff5b5b', '#ffb020', '#43d17a', '#b072ff', '#ff74bd', '#ffffff', '#93a1b5'];
-let activeCustom = null;
+let activeSwatch = null;
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
 // scene switch and is repainted in place as the DM paints (see the fog section).
@@ -446,7 +448,8 @@ function objectStackLayers(scene, campaign) {
         if (!o.visible && !editing) return '';
         const p = rectPercents(o, scene.background);
         const spin = o.rotation ? `;transform:rotate(${o.rotation}deg)` : '';
-        const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}`;
+        const fade = o.opacity < 1 ? `;--obj-opacity:${o.opacity}` : '';
+        const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}${fade}`;
         return `<img class="stage-overlay${o.visible ? '' : ' is-hidden'}${o.shared ? '' : ' is-dm-only'}" data-overlay="${o.id}"
                   src="${bgUrl(campaign.id, scene.id, o.file)}" style="${style}"
                   draggable="false" alt="" aria-hidden="true" />`;
@@ -887,9 +890,44 @@ function overlaySelectionBody(scene, campaign) {
         ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
       <p class="insp-sub">Drag it on the map to move it, its handles to scale. Show/hide and sharing live on its row in the list below.</p>
+      ${pxRange('overlay-opacity', 'Opacity', 'ov-opacity', Math.round(o.opacity * 100), 0, 100, { attr: 'overlay-range', unit: '%' })}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete overlay</button>
     </div>`;
 }
+
+// The Overlay opacity range: streams object/update live (rAF-coalesced) while
+// the sliding guard holds the panel steady; the final value commits on change.
+let ovSendScheduled = false;
+let pendingOvOpacity = null;
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-overlay-range]');
+  if (!range) return;
+  const o = singleSelected();
+  if (o?.type !== 'overlay') return;
+  gridSliding = true;
+  const readout = inspectorEl.querySelector('[data-readout="ov-opacity"]');
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} %`;
+  pendingOvOpacity = { id: o.id, opacity: Number(range.value) / 100 };
+  if (!ovSendScheduled) {
+    ovSendScheduled = true;
+    requestAnimationFrame(() => {
+      ovSendScheduled = false;
+      if (pendingOvOpacity) {
+        sendObject({ type: 'object/update', objectId: pendingOvOpacity.id, patch: { opacity: pendingOvOpacity.opacity } });
+        pendingOvOpacity = null;
+      }
+    });
+  }
+});
+inspectorEl.addEventListener('change', (e) => {
+  const range = e.target.closest('[data-overlay-range]');
+  if (!range) return;
+  const o = singleSelected();
+  if (o?.type === 'overlay') {
+    sendObject({ type: 'object/update', objectId: o.id, patch: { opacity: Number(range.value) / 100 } });
+  }
+  gridSliding = false;
+});
 
 // --- object list (the vector-tool layer stack) -------------------------------
 
@@ -1630,13 +1668,14 @@ inspectorEl.addEventListener('change', (e) => {
   if (sl.dataset.hsl === 'grid') {
     sendGrid({ color: hex });
     gridSliding = false;
-  } else if (sl.dataset.hsl === 'ping') {
-    pingTool.color = hex;
-    // Editing a saved colour: persist the recolour to the palette (server state).
-    if (activeCustom != null) sync.send({ type: 'palette/update', index: activeCustom, color: hex });
-  } else if (sl.dataset.hsl === 'text-fill' || sl.dataset.hsl === 'text-outline') {
-    applyTextSetting(sl.dataset.hsl === 'text-fill' ? { fill: hex } : { outlineColor: hex });
+  } else if (SWATCH_CONSUMERS[sl.dataset.hsl]) {
+    SWATCH_CONSUMERS[sl.dataset.hsl].set(hex);
     gridSliding = false;
+    // The popover edits a saved colour: persist the recolour to the palette
+    // (server state) on release, whichever consumer opened it.
+    if (activeSwatch?.consumer === sl.dataset.hsl) {
+      sync.send({ type: 'palette/update', index: activeSwatch.index, color: hex });
+    }
   }
 });
 
@@ -1710,8 +1749,8 @@ function textFormatFields(t) {
         <span class="switch-track"><span class="switch-thumb"></span></span>
       </span>
     </label>
-    ${hslControl('text-fill', 'Fill', t.fill)}
-    ${hslControl('text-outline', 'Outline', t.outlineColor)}
+    ${swatchPicker('Fill', 'text-fill', t.fill)}
+    ${swatchPicker('Outline', 'text-outline', t.outlineColor)}
     <div class="field field--row">
       <label class="field-label" for="text-outline-width">Outline width</label>
       <div class="field-inline">
@@ -1719,7 +1758,8 @@ function textFormatFields(t) {
                data-text-num="outlineWidth" aria-label="Outline width in Scene-Space pixels" />
         <span class="muted">px</span>
       </div>
-    </div>`;
+    </div>
+    ${pxRange('text-opacity', 'Opacity', 'opacity', Math.round(t.opacity * 100), 0, 100, { attr: 'text-range', unit: '%' })}`;
 }
 
 // The Text tool panel: the formatting the next Text takes (view-local until a
@@ -1805,7 +1845,27 @@ inspectorEl.addEventListener('change', (e) => {
     return;
   }
   const bold = e.target.closest('[data-text-bold]');
-  if (bold) applyTextSetting({ bold: bold.checked });
+  if (bold) {
+    applyTextSetting({ bold: bold.checked });
+    return;
+  }
+  const range = e.target.closest('[data-text-range]');
+  if (range) {
+    // Drag finished: commit the final value and let the panel rebuild again.
+    applyTextSetting({ opacity: Number(range.value) / 100 });
+    gridSliding = false;
+  }
+});
+
+// The Text opacity range streams live (readout in place, rAF-coalesced sends)
+// while the sliding guard holds the panel steady under the pointer.
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-text-range]');
+  if (!range) return;
+  gridSliding = true;
+  const readout = inspectorEl.querySelector('[data-readout="opacity"]');
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} %`;
+  scheduleTextSetting({ opacity: Number(range.value) / 100 });
 });
 
 // The Ping inspector: there's nothing to configure — a Ping is always shared and
@@ -1820,7 +1880,7 @@ function pingBody(scene) {
     <div class="inspector-body">
       <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
       ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit })}
-      ${swatchPicker(pingTool.color)}
+      ${swatchPicker('Ring colour', 'ping', pingTool.color)}
       <p class="hint grid-hint">${
         scene.background
           ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
@@ -1839,11 +1899,30 @@ inspectorEl.addEventListener('input', (e) => {
   if (readout) readout.textContent = `${Math.round(pingTool.radius)} ${range.dataset.unit || 'ft'}`;
 });
 
-// The Ping colour picker: two rows of swatches (predefined + the DM's saved custom
-// colours) with an HSL composer that opens when a custom swatch is selected, so it
-// can be recoloured or deleted. The predefined row is quick-pick; a saved colour is
-// server state (persisted). This is the paradigm for non-Grid colour selectors.
-function swatchPicker(current) {
+// Which tool a swatch picker reads and writes, keyed by consumer — the swatch
+// rows, the + save action and the HSL popover all route through this one map.
+// `get` is the colour the + would save; `set` applies a pick (the text setters
+// patch a selected Text live and keep the tool defaults current).
+const SWATCH_CONSUMERS = {
+  ping: { get: () => pingTool.color, set: (hex) => (pingTool.color = hex) },
+  'text-fill': {
+    get: () => (singleSelected()?.type === 'text' ? singleSelected().fill : textTool.fill),
+    set: (hex) => applyTextSetting({ fill: hex }),
+  },
+  'text-outline': {
+    get: () => (singleSelected()?.type === 'text' ? singleSelected().outlineColor : textTool.outlineColor),
+    set: (hex) => applyTextSetting({ outlineColor: hex }),
+  },
+};
+
+// A swatch colour picker: two rows of swatches (predefined + the DM's saved
+// custom colours) with a + that saves the current colour. Clicking a saved
+// swatch (or +) opens a small anchored popover holding the HSL composer, so it
+// can be recoloured (persisted on release) or deleted — the sliders never sit
+// inline eating panel room. The predefined row is quick-pick; saved colours
+// are server state (one palette shared by every consumer). This is the
+// paradigm for non-Grid colour selectors.
+function swatchPicker(label, consumer, current) {
   const custom = state.customColors ?? [];
   const cur = String(current || '').toLowerCase();
   const sw = (color, attr, extra = '') =>
@@ -1852,59 +1931,86 @@ function swatchPicker(current) {
   const predefined = PALETTE.map((c) => sw(c, `data-swatch data-color="${c}"`)).join('');
   const customSw = custom.map((c, i) => sw(c, `data-custom data-index="${i}"`)).join('');
   const add = `<button type="button" class="swatch swatch--add" data-swatch-add title="Save the current colour" aria-label="Save the current colour">+</button>`;
-  // Editing a saved colour: the HSL composer recolours it (persisted on release)
-  // and a Delete button drops it.
-  const editing = activeCustom != null;
-  const editor = editing
-    ? hslControl('ping', 'Edit colour', custom[activeCustom] ?? cur) +
-      `<button class="btn btn--ghost btn--sm swatch-delete" data-swatch-delete>Delete colour</button>`
+  const editing = activeSwatch?.consumer === consumer;
+  const popover = editing
+    ? `<div class="swatch-popover">
+         ${hslControl(consumer, 'Edit colour', custom[activeSwatch.index] ?? cur)}
+         <button class="btn btn--ghost btn--sm swatch-delete" data-swatch-delete>Delete colour</button>
+       </div>`
     : '';
   return `
-    <div class="field">
-      <span class="field-label">Ring colour</span>
+    <div class="field" data-swatch-picker="${consumer}">
+      <span class="field-label">${label}</span>
       <div class="swatch-row">${predefined}</div>
-      <div class="swatch-row swatch-row--custom">${customSw}${add}</div>
-      ${editor}
+      <div class="swatch-row swatch-row--custom">${customSw}${add}${popover}</div>
     </div>`;
 }
 
-// Swatch picker interaction: pick a predefined colour, pick/edit a saved one, save
-// the current colour to the palette, or delete a saved one. Saved colours are
-// server state, so add/remove go over the socket and re-render on the echo.
+// Swatch picker interaction: pick a predefined colour, open a saved one in the
+// popover, save the current colour to the palette (opening it for tweaks), or
+// delete a saved one. Saved colours are server state, so add/remove go over
+// the socket and re-render on the echo; which consumer acts comes from the
+// enclosing picker.
 inspectorEl.addEventListener('click', (e) => {
+  const picker = e.target.closest('[data-swatch-picker]');
+  if (!picker) return;
+  const consumer = picker.dataset.swatchPicker;
+  const tool = SWATCH_CONSUMERS[consumer];
+  if (!tool) return;
   const pre = e.target.closest('[data-swatch][data-color]');
   if (pre) {
-    pingTool.color = pre.dataset.color;
-    activeCustom = null;
+    tool.set(pre.dataset.color);
+    activeSwatch = null;
     renderInspector();
     return;
   }
   const cust = e.target.closest('[data-custom]');
   if (cust) {
-    activeCustom = Number(cust.dataset.index);
-    pingTool.color = (state.customColors ?? [])[activeCustom] ?? pingTool.color;
+    const index = Number(cust.dataset.index);
+    activeSwatch = { consumer, index };
+    tool.set((state.customColors ?? [])[index] ?? tool.get());
     renderInspector();
     return;
   }
   const add = e.target.closest('[data-swatch-add]');
   if (add) {
-    const c = pingTool.color.toLowerCase();
+    const color = tool.get().toLowerCase();
     const list = state.customColors ?? [];
-    const idx = list.indexOf(c);
-    if (idx >= 0) activeCustom = idx; // already saved — just open it
+    const idx = list.indexOf(color);
+    if (idx >= 0) activeSwatch = { consumer, index: idx }; // already saved — just open it
     else {
-      activeCustom = list.length; // the index it will land at once the echo arrives
-      sync.send({ type: 'palette/add', color: c });
+      activeSwatch = { consumer, index: list.length }; // where it lands once the echo arrives
+      sync.send({ type: 'palette/add', color });
     }
     renderInspector();
     return;
   }
   const del = e.target.closest('[data-swatch-delete]');
-  if (del && activeCustom != null) {
-    sync.send({ type: 'palette/remove', index: activeCustom });
-    activeCustom = null; // the echo re-renders without it
+  if (del && activeSwatch) {
+    sync.send({ type: 'palette/remove', index: activeSwatch.index });
+    activeSwatch = null; // the echo re-renders without it
   }
 });
+
+// The popover dismisses on a click anywhere outside it (a swatch pick inside
+// the picker already closed it above) and on Escape — captured so the Esc that
+// closes a popover doesn't also drop the map selection.
+document.addEventListener('click', (e) => {
+  if (!activeSwatch) return;
+  if (e.target.closest('.swatch-popover, [data-custom], [data-swatch-add]')) return;
+  activeSwatch = null;
+  renderInspector();
+});
+window.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key !== 'Escape' || !activeSwatch) return;
+    e.stopPropagation();
+    activeSwatch = null;
+    renderInspector();
+  },
+  true,
+);
 
 function gridBody(g, scene) {
   const cell = Math.round(g.cell);
@@ -3959,6 +4065,34 @@ function wireDragAndDrop() {
 function enableReorder(container, itemSelector, idAttr, onDrop) {
   const rows = () => [...container.children].filter((el) => el.matches?.(itemSelector));
 
+  // Where a drop at `clientY` would land among the non-dragged rows: the index
+  // onDrop speaks, and the on-screen edge the insertion line marks. Shared by
+  // dragover (the line) and drop (the reorder) so the line can never mark a
+  // slot the drop wouldn't use.
+  const insertionAt = (clientY) => {
+    const siblings = rows().filter((el) => !el.classList.contains('dragging'));
+    for (let i = 0; i < siblings.length; i++) {
+      const r = siblings[i].getBoundingClientRect();
+      if (clientY < r.top + r.height / 2) return { toIndex: i, edge: r.top, any: siblings.length > 0 };
+    }
+    return { toIndex: siblings.length, edge: siblings.at(-1)?.getBoundingClientRect().bottom, any: siblings.length > 0 };
+  };
+
+  // The insertion line, positioned at the marked edge (absolute within the
+  // container, so it scrolls with the rows). Stateless DOM queries, so any
+  // invocation's closure can drive any render's rows.
+  const showLine = (edge) => {
+    let line = container.querySelector(':scope > .drop-line');
+    if (!line) {
+      line = document.createElement('div');
+      line.className = 'drop-line';
+      container.appendChild(line);
+    }
+    const r = container.getBoundingClientRect();
+    line.style.top = `${edge - r.top + container.scrollTop}px`;
+  };
+  const hideLine = () => container.querySelector(':scope > .drop-line')?.remove();
+
   for (const el of rows()) {
     el.addEventListener('dragstart', (e) => {
       e.stopPropagation(); // don't also start a drag in the outer campaign scope
@@ -3968,6 +4102,7 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
     });
     el.addEventListener('dragend', () => {
       el.classList.remove('dragging');
+      hideLine();
       dragged = null;
     });
   }
@@ -3980,21 +4115,21 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
+    const at = insertionAt(e.clientY);
+    if (at.any && at.edge != null) showLine(at.edge);
+    else hideLine(); // only the dragged row itself — nothing to mark
+  });
+
+  container.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget && container.contains(e.relatedTarget)) return;
+    hideLine();
   });
 
   container.addEventListener('drop', (e) => {
     if (!dragged || dragged.container !== container) return;
     e.preventDefault();
     e.stopPropagation();
-    const siblings = rows().filter((el) => !el.classList.contains('dragging'));
-    let toIndex = siblings.length;
-    for (let i = 0; i < siblings.length; i++) {
-      const r = siblings[i].getBoundingClientRect();
-      if (e.clientY < r.top + r.height / 2) {
-        toIndex = i;
-        break;
-      }
-    }
-    onDrop(dragged.id, toIndex);
+    hideLine();
+    onDrop(dragged.id, insertionAt(e.clientY).toIndex);
   });
 }

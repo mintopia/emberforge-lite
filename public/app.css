@@ -1474,16 +1474,19 @@ body {
   color: var(--ember-bright);
 }
 
-/* Overlay images on the DM stage, positioned in % of Scene Space by the client. */
+/* Overlay images on the DM stage, positioned in % of Scene Space by the client.
+   `--obj-opacity` is the Object's own see-through slider (unset = opaque). */
 .stage-overlay {
   position: absolute;
   user-select: none;
   -webkit-user-drag: none;
   pointer-events: none; /* the edit frame above handles all interaction */
+  opacity: var(--obj-opacity, 1);
 }
 
 /* A hidden overlay is faded so the DM can still see and place it while prepping —
-   players never see it (it is absent on the Viewer entirely). */
+   players never see it (it is absent on the Viewer entirely). A fixed ghost
+   strength — the Object's own opacity would render a faint picture invisible. */
 .stage-overlay.is-hidden {
   opacity: 0.35;
 }
@@ -1491,9 +1494,10 @@ body {
 /* A DM-only (not-shared) Object renders semi-opaque on the DM stage — visibly
    "yours, not theirs" (DESIGN.md two-axis rendering); absent on the Viewer.
    Measurements are exempt: they recolour to `--dm` violet at full strength.
-   Hidden wins over DM-only (the :not), so a hidden ghost never brightens. */
+   Hidden wins over DM-only (the :not), so a hidden ghost never brightens. The
+   dim multiplies the Object's own opacity, so a faded picture stays faded. */
 .stage-overlay.is-dm-only:not(.is-hidden) {
-  opacity: 0.55;
+  opacity: calc(var(--obj-opacity, 1) * 0.55);
 }
 
 /* In the Overlays tool the Camera frame steps aside so overlays under or around it
@@ -1812,7 +1816,9 @@ body.viewer {
   opacity: 0.28;
 }
 .text-object.is-dm-only:not(.is-hidden) {
-  opacity: 0.55;
+  /* Multiplies the Text's own opacity (published as --obj-opacity by textSvg —
+     a plain CSS opacity here would override the SVG attribute outright). */
+  opacity: calc(var(--obj-opacity, 1) * 0.55);
 }
 
 /* The idle SVG steps aside while its words are in the inline editor. */
@@ -2649,6 +2655,49 @@ body.viewer {
 .swatch-delete {
   align-self: flex-start;
   color: var(--danger);
+}
+
+/* Drag-reorder: the insertion line marking exactly where the dragged row will
+   land on drop — an ember hairline between rows. Every reorder container (the
+   library scroll for campaigns, each scene list, the object list) anchors it. */
+.scroll,
+.scene-list,
+.obj-list {
+  position: relative;
+}
+.drop-line {
+  position: absolute;
+  left: var(--sp-2);
+  right: var(--sp-2);
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 1px;
+  background: var(--ember-bright);
+  box-shadow: 0 0 6px var(--ember-glow);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* The HSL popover a saved swatch (or +) opens: the composer floats over the
+   panel anchored under the custom row instead of sitting inline eating room.
+   Dismissed by a pick, an outside click, or Esc. */
+.swatch-row--custom {
+  position: relative;
+}
+.swatch-popover {
+  position: absolute;
+  top: calc(100% + var(--sp-2));
+  left: 0;
+  right: 0;
+  z-index: 30; /* the DESIGN z-scale's dropdown slot (between controls 10 and topbar 40) */
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
 }
 
 /* --- Measurement selection (Select tool) ------------------------------------ */

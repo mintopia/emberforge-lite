@@ -440,8 +440,8 @@ export class Store {
         const merged = { ...current };
         if (current.type === 'overlay') {
           // `rotation` is the spin about the rect's centre (ticket 03); x/y/w/h
-          // stay the unrotated placement.
-          for (const k of ['x', 'y', 'w', 'h', 'rotation']) {
+          // stay the unrotated placement; `opacity` is the see-through slider.
+          for (const k of ['x', 'y', 'w', 'h', 'rotation', 'opacity']) {
             if (Number.isFinite(patch[k])) merged[k] = patch[k];
           }
         } else if (current.type === 'measurement') {
@@ -458,7 +458,7 @@ export class Store {
           // Words, box (wrap width; height auto-fits), font scale and the
           // formatting fields — each type-checked here, value-checked by the
           // normalizeObject gate below (unknown font/align fall back there).
-          for (const k of ['x', 'y', 'w', 'size', 'outlineWidth', 'rotation']) {
+          for (const k of ['x', 'y', 'w', 'size', 'outlineWidth', 'rotation', 'opacity']) {
             if (Number.isFinite(patch[k])) merged[k] = patch[k];
           }
           for (const k of ['text', 'font', 'fill', 'outlineColor', 'align']) {

@@ -92,6 +92,8 @@ export function normalizeText(t) {
     outlineWidth: Math.max(0, num(o.outlineWidth, 0)),
     align: TEXT_ALIGNS.includes(o.align) ? o.align : 'left',
     bold: o.bold === true,
+    // How see-through the letters render, 0..1 (1 = opaque, the default).
+    opacity: Math.max(0, Math.min(1, num(o.opacity, 1))),
     // Spin about the derived box's centre, like an overlay (ticket 03 idiom);
     // x/y/w stay the unrotated placement.
     rotation: normalizeRotation(o.rotation),
@@ -241,8 +243,12 @@ export function textSvg(t, extraClass = '') {
     : '';
   const weight = s.bold ? 700 : 400;
   const cls = `text-object${extraClass ? ` ${extraClass}` : ''}`;
+  // Opacity rides as both the SVG attribute (the Viewer reads it as-is) and a
+  // custom property the DM View's dim rules multiply into (a CSS opacity rule
+  // would otherwise override the attribute outright). Opaque stays unmarked.
+  const fade = s.opacity < 1 ? ` opacity="${round(s.opacity)}" style="--obj-opacity:${round(s.opacity)}"` : '';
   return (
-    `<g class="${cls}" data-text-id="${s.id ?? ''}"${rot}>` +
+    `<g class="${cls}" data-text-id="${s.id ?? ''}"${rot}${fade}>` +
     `<text font-family="${fontById(s.font).family}" font-size="${round(s.size)}" font-weight="${weight}" ` +
     `fill="${s.fill}"${outline} text-anchor="${anchor}">${spans}</text></g>`
   );

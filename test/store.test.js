@@ -632,6 +632,19 @@ test('updating a Text edits its words, box and formatting through the gate', () 
   assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
 });
 
+test('updating opacity persists for Texts and overlays, clamped to 0..1', () => {
+  const store = storeWithBackground();
+  const tId = objectsOf(addText(store, 'id2'))[0].id;
+  const faded = store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { opacity: 0.4 } });
+  assert.equal(objectsOf(faded)[0].opacity, 0.4);
+  const clamped = store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { opacity: 7 } });
+  assert.equal(objectsOf(clamped)[0].opacity, 1);
+
+  const ovId = objectsOf(addOverlay(store, 'id2')).find((o) => o.type === 'overlay').id;
+  const ovFaded = store.apply({ type: 'object/update', id: 'id2', objectId: ovId, patch: { opacity: 0.25 } });
+  assert.equal(ovFaded.campaigns[0].scenes[0].objects.find((o) => o.id === ovId).opacity, 0.25);
+});
+
 test('updating an overlay moves/scales it and normalizes; a no-op returns null', () => {
   const store = storeWithBackground();
   const added = addOverlay(store, 'id2');

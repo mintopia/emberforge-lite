@@ -68,6 +68,9 @@ export function normalizeOverlay(overlay) {
     // paint it as a rotate about the rect's centre, so x/y/w/h stay the
     // unrotated placement.
     rotation: Number.isFinite(o.rotation) ? ((o.rotation % 360) + 360) % 360 : 0,
+    // How see-through the picture renders, 0..1 (1 = opaque, the default);
+    // clamped so junk can never make it vanish or over-paint.
+    opacity: Number.isFinite(o.opacity) ? Math.max(0, Math.min(1, o.opacity)) : 1,
   };
 }
 

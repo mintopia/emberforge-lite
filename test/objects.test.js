@@ -45,6 +45,7 @@ test('an overlay Object keeps its geometry and gains the common axes', () => {
     w: 300,
     h: 200,
     rotation: 0,
+    opacity: 1,
   });
 });
 

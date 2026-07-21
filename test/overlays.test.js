@@ -99,6 +99,14 @@ test('scaling cannot collapse the overlay below the minimum', () => {
   assert.ok(next.w >= 24 && next.h >= 12, 'clamped to a minimum, aspect held');
 });
 
+test('opacity defaults to fully opaque, clamps to 0..1, and shrugs off junk', () => {
+  assert.equal(normalizeOverlay({ file: 'a.png' }).opacity, 1);
+  assert.equal(normalizeOverlay({ file: 'a.png', opacity: 0.4 }).opacity, 0.4);
+  assert.equal(normalizeOverlay({ file: 'a.png', opacity: 7 }).opacity, 1);
+  assert.equal(normalizeOverlay({ file: 'a.png', opacity: -2 }).opacity, 0);
+  assert.equal(normalizeOverlay({ file: 'a.png', opacity: 'clear' }).opacity, 1);
+});
+
 test('rotation defaults to 0, wraps mod 360, and shrugs off junk (ticket 03)', () => {
   assert.equal(normalizeOverlay({ file: 'a.png' }).rotation, 0);
   assert.equal(normalizeOverlay({ file: 'a.png', rotation: 450 }).rotation, 90);

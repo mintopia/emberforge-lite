@@ -227,6 +227,17 @@ test('a rotation renders as a spin about the derived box centre', () => {
   assert.ok(!textSvg({ ...t, rotation: 0 }).includes('transform='), 'no transform when unrotated');
 });
 
+test('opacity defaults to fully opaque, clamps to 0..1, and renders only when set', () => {
+  assert.equal(normalizeText({}).opacity, 1);
+  assert.equal(normalizeText({ opacity: 0.4 }).opacity, 0.4);
+  assert.equal(normalizeText({ opacity: 7 }).opacity, 1);
+  assert.equal(normalizeText({ opacity: -2 }).opacity, 0);
+  const faded = textSvg(monoText({ opacity: 0.4 }));
+  assert.ok(faded.includes('opacity="0.4"'), 'the group carries the opacity');
+  assert.ok(faded.includes('--obj-opacity:0.4'), 'and publishes it for the DM dim to multiply');
+  assert.ok(!textSvg(monoText({})).includes('opacity='), 'fully opaque stays unmarked');
+});
+
 test('bold renders the heavier weight', () => {
   assert.ok(textSvg(monoText({ bold: true })).includes('font-weight="700"'));
   assert.ok(textSvg(monoText({ bold: false })).includes('font-weight="400"'));
