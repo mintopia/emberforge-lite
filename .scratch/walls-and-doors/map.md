@@ -31,10 +31,13 @@ amended Object entry).
   T-junction welding); vertex-drag never fuses; Locked walls never merge.
 - **Editing** (single selection, Select tool or Wall tool): drag vertex moves;
   click segment inserts a vertex; click vertex deletes it (refuses below the
-  minimum — no undo exists); pointerdown+move past threshold on the body drags
-  the whole wall. Walls/Doors join marquee and multi-drag; no per-object
-  rotate/scale gizmo, and **Walls/Doors never rotate** (group rotation doesn't
-  exist and never will — user decision, 2026-07-21).
+  minimum — no undo exists); **Alt-click a segment deletes it** — a loop opens
+  at the cut, a chain trims at an end or splits in two inside (ticket 08).
+  **A Wall never moves as a unit** (user ruling, 2026-07-21): no body drag,
+  and walls sit out of group-move translation — marquee selection is for bulk
+  delete/hide/lock only. No per-object rotate/scale gizmo, and **Walls/Doors
+  never rotate** (group rotation doesn't exist and never will — user decision,
+  2026-07-21).
 - **Door tool**: press-drag-release draws a free-standing Door; click a
   hover-highlighted wall segment converts it to a Door **in place**, splitting
   the Wall (closed loop → one open chain; open chain → two walls). Deleting
@@ -56,6 +59,8 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
 5. `05-door-object-and-tool` — free-standing Doors, Open/Closed, occlusion.
 6. `06-segment-to-door-conversion` — click segment → Door, wall splits.
 7. `07-show-wall-lines-toggle` — local chrome toggle.
+8. `08-no-whole-wall-move-segment-delete` — user ruling post-04: walls never
+   move whole; Alt-click deletes a segment (loop opens / chain splits).
 
 ## Notes
 
@@ -116,3 +121,11 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   after review) — it doesn't exist in the app and never will; a speculative
   `rotateWall` helper was deleted the same day. Walls never rotate: their
   orientation is their points.
+- 08 resolved (user ruling post-04): **walls never move as a unit** — body
+  drag gone (line movement just cancels the tap; cursor `pointer`), walls
+  filtered out of group-move translation again, `translateWall` deleted.
+  **Alt-click on the picked wall's line deletes the segment** via the pure
+  `removeWallSegment` plan: loop → opened chain rewound from the cut; end
+  segment → trim; interior → split (original keeps the head, tail lands as a
+  new wall, update-then-add). The split plan is the machinery ticket 06's
+  Door conversion will reuse.

@@ -290,8 +290,10 @@ export function fuseDraw(points, objects) {
 // The pure half of the Google Maps grips. Every editor returns a fresh
 // normalized geometry ({ points, closed }) or null for a refusal — a refusal
 // leaves the Wall exactly as it was, because with no undo the safe answer to
-// an illegal edit is nothing. Vertex edits never fuse walls (ADR-0010:
-// snapping and merging are draw-time moves, editing stays side-effect-free).
+// an illegal edit is nothing. (removeWallSegment returns a plan instead:
+// deleting a segment can open or split a wall, which is more than one
+// geometry.) Vertex edits never fuse walls (ADR-0010: snapping and merging
+// are draw-time moves, editing stays side-effect-free).
 
 // Grow a vertex on segment `segIndex`, projected ONTO the segment so the
 // wall's shape is unchanged until the new point is dragged — the "click the
@@ -325,11 +327,34 @@ export function moveWallVertex(w, index, p) {
   return normalizeWall({ points: s.points.with(index, { x: p.x, y: p.y }), closed: s.closed });
 }
 
-// Slide the whole chain by one delta — the body drag, and a wall's share of a
-// group move (every point translates; there is no x/y to move instead).
-export function translateWall(w, dx, dy) {
+// Knock one segment out of the chain — the Alt-click gesture (ticket 08; a
+// whole wall never moves, so reshaping is vertices and segments only). The
+// meaning depends on where the segment sits, returned as a plan like fuseDraw:
+//   null                                — refusal: bad index, or the only
+//                                         segment of a 2-point wall (deleting
+//                                         it would delete the wall, and a Wall
+//                                         dies by its list row)
+//   { op: 'update', points, closed }    — a loop opened (same points, rewound
+//                                         to walk from the cut), or an open
+//                                         chain trimmed at an end
+//   { op: 'split', keep, add }          — an interior segment removed: the
+//                                         original wall keeps its head chain,
+//                                         the tail becomes a new wall
+export function removeWallSegment(w, segIndex) {
   const s = normalizeWall(w);
-  return normalizeWall({ points: s.points.map((p) => ({ x: p.x + dx, y: p.y + dy })), closed: s.closed });
+  const count = wallSegments(s).length;
+  if (!Number.isInteger(segIndex) || segIndex < 0 || segIndex >= count) return null;
+  if (s.closed) {
+    // Any segment of a loop just opens it: the chain keeps every point but
+    // now starts at the cut's far side and walks all the way round to its
+    // near side. n ≥ 3 points, so the opened chain is always legal.
+    const points = [...s.points.slice(segIndex + 1), ...s.points.slice(0, segIndex + 1)];
+    return { op: 'update', points, closed: false };
+  }
+  if (count === 1) return null; // the wall IS this segment — refuse
+  if (segIndex === 0) return { op: 'update', points: s.points.slice(1), closed: false };
+  if (segIndex === count - 1) return { op: 'update', points: s.points.slice(0, -1), closed: false };
+  return { op: 'split', keep: s.points.slice(0, segIndex + 1), add: s.points.slice(segIndex + 1) };
 }
 
 // Proper segment-segment intersection (shared endpoints and collinear touches

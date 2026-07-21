@@ -2214,8 +2214,10 @@ body.viewer {
   pointer-events: stroke;
 }
 
+/* Pointer, not move: a wall line picks and tap-edits but never drags whole
+   (user ruling, ticket 08) — only the vertex grips wear the move cursor. */
 .scene-canvas.is-select .wall-object:not(.is-locked) path.wall-hit {
-  cursor: move;
+  cursor: pointer;
 }
 
 /* Tracing a Wall (ticket 03): the whole map is the trace surface, so the

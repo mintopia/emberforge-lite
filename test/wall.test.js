@@ -25,7 +25,7 @@ import {
   insertWallVertex,
   removeWallVertex,
   moveWallVertex,
-  translateWall,
+  removeWallSegment,
   wallHitsRect,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
@@ -479,10 +479,52 @@ test('moveWallVertex replaces one point, rounded like every stored coordinate', 
   assert.equal(moveWallVertex({ points: CHAIN }, 5, { x: 0, y: 0 }), null);
 });
 
-test('translateWall slides every point by the same delta', () => {
-  const slid = translateWall({ points: CHAIN, closed: true }, 10, -5);
-  assert.deepEqual(slid.points, [{ x: 10, y: -5 }, { x: 110, y: -5 }, { x: 110, y: 75 }]);
-  assert.equal(slid.closed, true);
+test('removeWallSegment opens a loop: same points, rewound to walk b → a', () => {
+  const square = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
+  // Delete BC (segment 1): the chain now walks C → D → A → B.
+  const plan = removeWallSegment({ points: square, closed: true }, 1);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.closed, false);
+  assert.deepEqual(plan.points, [
+    { x: 100, y: 100 },
+    { x: 0, y: 100 },
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+  ]);
+  // Deleting the closing run (segment 3, D → A) keeps the walk A → D.
+  const closing = removeWallSegment({ points: square, closed: true }, 3);
+  assert.deepEqual(closing.points, square);
+  assert.equal(closing.closed, false);
+});
+
+test('removeWallSegment trims an end segment of an open chain', () => {
+  const first = removeWallSegment({ points: CHAIN }, 0);
+  assert.equal(first.op, 'update');
+  assert.deepEqual(first.points, CHAIN.slice(1));
+  const last = removeWallSegment({ points: CHAIN }, 1);
+  assert.deepEqual(last.points, CHAIN.slice(0, 2));
+});
+
+test('removeWallSegment splits an open chain at an interior segment', () => {
+  const zig = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 80 }, { x: 0, y: 80 }];
+  const plan = removeWallSegment({ points: zig }, 1);
+  assert.equal(plan.op, 'split');
+  assert.deepEqual(plan.keep, zig.slice(0, 2)); // the original wall keeps its head
+  assert.deepEqual(plan.add, zig.slice(2)); // the tail becomes a new wall
+});
+
+test('removeWallSegment refuses a 2-point wall\'s only segment and bad indices', () => {
+  // Deleting the only segment would delete the wall — the list row does that.
+  assert.equal(removeWallSegment({ points: CHAIN.slice(0, 2) }, 0), null);
+  assert.equal(removeWallSegment({ points: CHAIN }, 2), null); // open: only 0..1
+  assert.equal(removeWallSegment({ points: CHAIN }, -1), null);
+});
+
+test('removeWallSegment on a triangle loop leaves a legal 3-point chain', () => {
+  const plan = removeWallSegment({ points: CHAIN, closed: true }, 2);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.points.length, 3);
+  assert.equal(plan.closed, false);
 });
 
 // --- wallHitsRect (the marquee's segment sweep) ---------------------------------

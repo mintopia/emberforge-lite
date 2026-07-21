@@ -16,12 +16,15 @@ body to move the whole wall — and walls ride along with marquee selections.
   - press-and-release on a vertex without movement → delete it; deleting
     below the minimum (2 open / 3 closed) **refuses** — no undo exists, the
     list row's delete is how a Wall dies
-  - pointerdown on a segment + movement past the threshold → drag the whole
-    wall (every point translates)
+  - ~~pointerdown on a segment + movement past the threshold → drag the whole
+    wall (every point translates)~~ — *superseded by ticket 08: a Wall never
+    moves as a unit; Alt-click on a segment deletes it instead*
 - Vertex-drag never fuses walls (ADR-0010) — snapping/merging is draw-time
   only (ticket 03).
-- Marquee & groups: walls join marquee hit-testing (region from segments),
-  multi-select drag translates all points. No per-object rotate/scale gizmo
+- Marquee & groups: walls join marquee hit-testing (region from segments).
+  ~~multi-select drag translates all points~~ — *superseded by ticket 08:
+  walls sit out of group-move translation; marquee selection serves bulk
+  delete/hide/lock.* No per-object rotate/scale gizmo
   for walls. ~~group rotation rotates them (pure point math)~~ — *dropped:
   group rotation doesn't exist and never will (user decision, 2026-07-21);
   walls simply don't rotate.*
@@ -34,13 +37,13 @@ Blocked by: 03 — Wall tool: drawing, snapping, fusing.
 
 Done when:
 
-- [x] Insert / delete / move vertices and whole-wall drag all work from both
-      Select and Wall tools, with Shift grid-snap on drags
+- [x] Insert / delete / move vertices work from both Select and Wall tools,
+      with Shift grid-snap on drags *(whole-wall drag shipped here, then
+      removed by ticket 08 — walls never move whole)*
 - [x] Deleting down to the minimum refuses (wall intact); closed loops keep
       ≥3 points, open chains ≥2
-- [x] Marquee catches walls; group drag moves their points correctly; Locked
-      walls sit out of all of it *(group rotate struck from the criterion —
-      see Answer)*
+- [x] Marquee catches walls; Locked walls sit out of all of it *(group rotate
+      struck — see Answer; group drag shipped here, then removed by ticket 08)*
 - [x] Point-math helpers (insert-on-segment, delete-with-minimum) covered by
       `node --test` *(rotate struck — walls never rotate)*
 

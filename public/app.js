@@ -46,7 +46,7 @@ import {
   insertWallVertex,
   removeWallVertex,
   moveWallVertex,
-  translateWall,
+  removeWallSegment,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from './wall.js';
@@ -1227,7 +1227,7 @@ function wallSelectionBody() {
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
       </div>
       <p class="insp-sub">Its line is DM chrome — players never see it. Show/hide and lock live on its row in the list below.</p>
-      <p class="hint grid-hint">Drag a corner to move it; click a corner to remove it. Click the line to add a corner there; drag the line to move the whole wall. Hold <b>Shift</b> while dragging to snap to the Grid.</p>
+      <p class="hint grid-hint">Drag a corner to move it; click a corner to remove it. Click the line to add a corner there; <b>Alt</b>-click a segment to delete it — a loop opens, a chain splits in two. Walls never move whole; hold <b>Shift</b> while dragging a corner to snap to the Grid.</p>
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
     </div>`;
 }
@@ -3818,10 +3818,10 @@ stageEl.addEventListener('pointerdown', (e) => {
     openTextEditor({ id: hit.id, t: { ...hit } });
     return;
   }
-  // A Wall alone edits like a Google Maps polygon (ticket 04): the press picks
-  // it, a real drag slides the whole chain, and a tap on the line of an
-  // already-picked wall grows a vertex there. In a multi-selection it rides
-  // the group move below like everything else.
+  // A Wall alone edits like a Google Maps polygon (tickets 04+08): the press
+  // picks it, and a tap on the line of an already-picked wall grows a vertex
+  // there (Alt-tap deletes the segment instead). A wall never moves as a unit
+  // — dragging its body does nothing, and it sits out the group move below.
   if (hit.type === 'wall' && (!selection.has(hit.id) || selection.size === 1)) {
     const wasPicked = !cameraSelected && singleSelected()?.id === hit.id;
     if (!wasPicked) {
@@ -3829,7 +3829,7 @@ stageEl.addEventListener('pointerdown', (e) => {
       renderStage();
       renderInspector();
     }
-    beginWallBodyDrag(e, hit, { canInsert: wasPicked });
+    beginWallLinePress(e, hit, { canEdit: wasPicked });
     return;
   }
   if (!selection.has(hit.id) || cameraSelected) {
@@ -3931,7 +3931,10 @@ function beginDrawingScale(e, rect, scene, dObj, handle) {
 // Drag the whole selection together: every unlocked member translates by the
 // same Scene-Space delta (group move — resize stays single-object).
 function beginGroupMove(e, scene) {
-  const movable = selectedObjects().filter((o) => !o.locked);
+  // A Wall never moves as a unit (user ruling, ticket 08) — not by body drag,
+  // not riding a group. It stays in the selection for bulk delete/hide/lock;
+  // a group drag just leaves its points where they stand.
+  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall');
   if (!movable.length) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);
@@ -3977,22 +3980,13 @@ function beginGroupMove(e, scene) {
                   startL: { ...o },
                   l: { ...o },
                 }
-              : o.type === 'wall'
-                ? {
-                    // A Wall has no x/y — its share of the move is every point
-                    // translated (pure point math, ticket 04).
-                    id: o.id,
-                    type: 'wall',
-                    startW: { ...o },
-                    w: { ...o },
-                  }
-                : {
-                    id: o.id,
-                    type: 'measurement',
-                    m: { ...o },
-                    startOrigin: { ...o.origin },
-                    startEnd: { ...o.end },
-                  },
+              : {
+                  id: o.id,
+                  type: 'measurement',
+                  m: { ...o },
+                  startOrigin: { ...o.origin },
+                  startEnd: { ...o.end },
+                },
     ),
   };
   canvas.setPointerCapture?.(e.pointerId);
@@ -4045,9 +4039,7 @@ function onObjMove(e) {
               ? (({ x, y }) => ({ x, y }))(drawingRect(ref.startD))
               : ref.type === 'light'
                 ? { x: ref.startL.x, y: ref.startL.y }
-                : ref.type === 'wall'
-                  ? (normalizeWall(ref.startW).points[0] ?? { x: 0, y: 0 })
-                  : ref.startOrigin;
+                : ref.startOrigin;
       const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
       dx = snapped.x - base.x;
       dy = snapped.y - base.y;
@@ -4061,8 +4053,6 @@ function onObjMove(e) {
         item.d = { ...item.startD, ...translateDrawing(item.startD, dx, dy) };
       } else if (item.type === 'light') {
         item.l = { ...item.startL, x: item.startL.x + dx, y: item.startL.y + dy };
-      } else if (item.type === 'wall') {
-        item.w = { ...item.startW, ...translateWall(item.startW, dx, dy) };
       } else {
         item.m = {
           ...item.m,
@@ -4073,9 +4063,8 @@ function onObjMove(e) {
       paintObjItem(item);
     }
     // A single pick's grips and rotation arm travel with the shape. (A Light
-    // has neither — its marker chrome repaints in paintObjItem — and a Wall's
-    // vertex grips ride along inside paintWallObject.)
-    if (d.items.length === 1 && d.items[0].type !== 'light' && d.items[0].type !== 'wall') {
+    // has neither — its marker chrome repaints in paintObjItem.)
+    if (d.items.length === 1 && d.items[0].type !== 'light') {
       const it = d.items[0];
       paintObjectChrome(
         it.type === 'overlay'
@@ -4142,8 +4131,6 @@ function paintObjItem(item) {
         dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
       );
     }
-  } else if (item.type === 'wall') {
-    paintWallObject(item.id, item.w);
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -4169,9 +4156,7 @@ function sendObjDrag() {
             ? { strokes: item.d.strokes, thickness: item.d.thickness }
             : item.type === 'light'
               ? { x: item.l.x, y: item.l.y }
-              : item.type === 'wall'
-                ? { points: item.w.points }
-                : { origin: item.m.origin, end: item.m.end };
+              : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
   }
 }
@@ -5607,7 +5592,7 @@ stageEl.addEventListener('pointerdown', (e) => {
         renderStage();
         renderInspector();
       }
-      beginWallBodyDrag(e, wall, { canInsert: wasPicked });
+      beginWallLinePress(e, wall, { canEdit: wasPicked });
       return;
     }
   }
@@ -5711,37 +5696,40 @@ function finishWallDraw(closed) {
   render();
 }
 
-// --- wall vertex editing (ticket 04) -----------------------------------------
+// --- wall vertex editing (tickets 04 + 08) -----------------------------------
 
 // The Google Maps grips, identical under the Select and Wall tools. One
 // gesture state serves both halves: a press on a vertex grip or on the picked
-// wall's line arms it, and what it means is decided by movement — past the
-// tap threshold it's a drag (move the vertex / slide the whole chain, Shift
-// snapping to the Grid), released still it's a tap (delete the vertex / grow
-// one on the line). Deleting below the shape's floor refuses in the pure core
-// — no undo exists, so the wall stays intact and its list row's delete stays
-// the only way a Wall dies. Vertex edits never fuse walls (ADR-0010).
+// wall's line arms it, and what it means is decided by movement. On a grip,
+// past the tap threshold it's a drag (move the vertex, Shift snapping to the
+// Grid), released still it's a tap (delete the vertex). On the line, only the
+// tap means anything — grow a vertex there, or with Alt held knock the whole
+// segment out (a loop opens, a chain trims or splits) — because a Wall never
+// moves as a unit (user ruling, ticket 08): movement just cancels the tap.
+// Refusals happen in the pure core — no undo exists, so an illegal edit
+// leaves the wall intact and its list row's delete stays the only way a Wall
+// dies. Vertex edits never fuse walls (ADR-0010).
 // (`wallEdit`, the gesture state, lives with the other drag states up top.)
 
 const WALL_TAP_PX = 4; // screen px a press may wander and still mean a tap
 // Segment-pick reach in screen px. Must cover the hit stroke's half-width
 // (14px wide in CSS, so 7) with margin — a press that landed ON the stroke
-// must always resolve to a segment, or a tap-to-insert would silently no-op.
+// must always resolve to a segment, or a tap would silently no-op.
 const WALL_PICK_PX = 10;
 
-// Arm the body gesture on `wall`: drag past the threshold slides every point;
-// a tap grows a vertex on the pressed segment — but only when the wall was
-// already the pick (`canInsert`), so the selecting click itself never edits.
-// Called after a possible renderStage, so the canvas is re-found live and, per
-// the Light-drag rule, never pointer-captured (the window listeners track).
-function beginWallBodyDrag(e, wall, { canInsert }) {
+// Arm the line press on `wall`. A tap edits the pressed segment — insert a
+// vertex, or Alt-delete the segment — but only when the wall was already the
+// pick (`canEdit`), so the selecting click itself never edits. Called after a
+// possible renderStage, so the canvas is re-found live and, per the
+// Light-drag rule, never pointer-captured (the window listeners track).
+function beginWallLinePress(e, wall, { canEdit }) {
   const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
   if (!canvas || !scene?.background) return;
   const rect = canvas.getBoundingClientRect();
   const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
   wallEdit = {
-    kind: 'body',
+    kind: 'line',
     sceneId: scene.id,
     scene: scene.background,
     grid: normalizeGrid(scene.grid),
@@ -5749,7 +5737,8 @@ function beginWallBodyDrag(e, wall, { canInsert }) {
     id: wall.id,
     w: { ...wall },
     at,
-    segIndex: canInsert ? wallHitSegment(wall, at, (WALL_PICK_PX * scene.background.w) / rect.width) : -1,
+    alt: e.altKey, // read at press: Alt-tap deletes the segment, plain tap inserts
+    segIndex: canEdit ? wallHitSegment(wall, at, (WALL_PICK_PX * scene.background.w) / rect.width) : -1,
     startX: e.clientX,
     startY: e.clientY,
     moved: false,
@@ -5795,30 +5784,18 @@ function onWallEditMove(e) {
   const d = wallEdit;
   if (!d) return;
   // Inside the tap threshold nothing happens yet — the press may still mean
-  // delete/insert. Once past it, the gesture is a drag for good.
+  // a tap. Once past it, the gesture is a drag for good.
   if (!d.moved && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) <= WALL_TAP_PX) return;
   d.moved = true;
-  let next = null;
-  if (d.kind === 'vertex') {
-    // The dragged corner follows the pointer absolutely, resolved from the
-    // pristine start geometry; Shift lands it on the Grid. Never an endpoint
-    // fuse — snapping and merging are draw-time moves (ADR-0010).
-    let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-    if (e.shiftKey) p = snapPointToGrid(d.grid, p);
-    next = moveWallVertex(d.w, d.index, p);
-  } else {
-    let dx = ((e.clientX - d.startX) / d.rect.width) * d.scene.w;
-    let dy = ((e.clientY - d.startY) / d.rect.height) * d.scene.h;
-    if (e.shiftKey) {
-      // Shift locks the slide to the Grid: snap the first point's landing and
-      // give every point the same adjusted delta (the group-move rule).
-      const base = normalizeWall(d.w).points[0] ?? { x: 0, y: 0 };
-      const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
-      dx = snapped.x - base.x;
-      dy = snapped.y - base.y;
-    }
-    next = translateWall(d.w, dx, dy);
-  }
+  // Dragging the line goes nowhere — a Wall never moves as a unit (ticket
+  // 08); the movement only cancels the tap on release.
+  if (d.kind !== 'vertex') return;
+  // The dragged corner follows the pointer absolutely, resolved from the
+  // pristine start geometry; Shift lands it on the Grid. Never an endpoint
+  // fuse — snapping and merging are draw-time moves (ADR-0010).
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+  const next = moveWallVertex(d.w, d.index, p);
   if (!next) return;
   d.live = { ...d.w, ...next };
   d.patch = { points: next.points };
@@ -5836,17 +5813,32 @@ function onWallEditUp() {
     render();
     return;
   }
-  // A tap: on a grip it deletes the corner (the pure core refuses at the
-  // shape's floor — the tap then simply does nothing); on the picked wall's
-  // line it grows a corner there, projected onto the segment so the shape
-  // holds until the new grip is dragged.
-  const next =
-    d.kind === 'vertex'
-      ? removeWallVertex(d.w, d.index)
-      : d.segIndex >= 0
-        ? insertWallVertex(d.w, d.segIndex, d.at)
-        : null;
-  if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
+  // A tap. On a grip: delete the corner (the pure core refuses at the shape's
+  // floor — the tap then simply does nothing). On the picked wall's line:
+  // Alt-tap knocks the segment out — a loop opens where the cut is, an end
+  // segment trims, an interior one splits the wall in two (ordered
+  // update-then-add on the socket, the fuse rule) — and a plain tap grows a
+  // corner there, projected onto the segment so the shape holds until dragged.
+  if (d.kind === 'vertex') {
+    const next = removeWallVertex(d.w, d.index);
+    if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
+  } else if (d.segIndex >= 0 && d.alt) {
+    const plan = removeWallSegment(d.w, d.segIndex);
+    if (plan) {
+      sync.send({
+        type: 'object/update',
+        id: d.sceneId,
+        objectId: d.id,
+        patch: { points: plan.op === 'split' ? plan.keep : plan.points, closed: false },
+      });
+      if (plan.op === 'split') {
+        sync.send({ type: 'object/add', id: d.sceneId, object: { type: 'wall', points: plan.add, closed: false } });
+      }
+    }
+  } else if (d.segIndex >= 0) {
+    const next = insertWallVertex(d.w, d.segIndex, d.at);
+    if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
+  }
   render();
 }
 
