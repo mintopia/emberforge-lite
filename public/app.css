@@ -2027,13 +2027,17 @@ body.viewer {
 }
 
 /* Under Select the letters are clickable (pick/move); under the Text tool a
-   press re-opens the words. */
-.scene-canvas.is-select .text-object {
-  pointer-events: auto;
-  cursor: move;
-}
+   press re-opens the words. A locked Text keeps taking the pointer (so
+   objectAtPoint can see and skip it) but drops the move/text cursor — the
+   press falls through, so the cursor mustn't promise a grab or an edit. */
+.scene-canvas.is-select .text-object,
 .scene-canvas.is-text-edit .text-object {
   pointer-events: auto;
+}
+.scene-canvas.is-select .text-object:not(.is-locked) {
+  cursor: move;
+}
+.scene-canvas.is-text-edit .text-object:not(.is-locked) {
   cursor: text;
 }
 
@@ -2084,9 +2088,13 @@ body.viewer {
 }
 
 /* Under Select the strokes are clickable (pick/move) — elementsFromPoint needs
-   them to take the pointer so a Drawing under the Camera frame is found. */
+   them to take the pointer so a Drawing under the Camera frame is found. A
+   locked one still takes the pointer (objectAtPoint skips it) but shows no
+   move cursor — the press falls through to whatever's beneath. */
 .scene-canvas.is-select .drawing-object {
   pointer-events: auto;
+}
+.scene-canvas.is-select .drawing-object:not(.is-locked) {
   cursor: move;
 }
 
@@ -2983,9 +2991,13 @@ body.viewer {
 /* --- Measurement selection (Select tool) ------------------------------------ */
 
 /* Under the Select tool the Measurement shapes become clickable (the layer itself
-   stays click-through) so one can be picked and dragged. */
+   stays click-through) so one can be picked and dragged. A locked one still
+   takes the pointer (objectAtPoint skips it) but shows no move cursor — the
+   press falls through to whatever's beneath. */
 .scene-canvas.is-select .measure {
   pointer-events: auto;
+}
+.scene-canvas.is-select .measure:not(.is-locked) {
   cursor: move;
 }
 /* The picked Measurement: a dashed, thicker, bright outline so it reads as selected

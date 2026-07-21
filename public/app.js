@@ -463,7 +463,10 @@ function gridLayer(grid, scene) {
 // describe a different shape.
 function measurementLayerContent(grid, scene, m) {
   const highlight = m.highlight && m.visible !== false ? measurementCellsSvg(grid, scene, m) : '';
-  const extra = (selection.has(m.id) ? ' is-selected' : '') + (m.visible === false ? ' is-hidden' : '');
+  const extra =
+    (selection.has(m.id) ? ' is-selected' : '') +
+    (m.visible === false ? ' is-hidden' : '') +
+    (m.locked ? ' is-locked' : '');
   const svg = measurementSvg(grid, m);
   return highlight + (extra ? svg.replace('<g class="measure', `<g class="measure${extra}`) : svg);
 }
@@ -542,6 +545,7 @@ function textLayerContent(t) {
     selection.has(t.id) ? 'is-selected' : '',
     t.visible === false ? 'is-hidden' : '',
     !t.shared ? 'is-dm-only' : '',
+    t.locked ? 'is-locked' : '',
     textEdit?.id === t.id ? 'is-editing' : '',
   ]
     .filter(Boolean)
@@ -567,6 +571,7 @@ function drawingLayerContent(d) {
     selection.has(d.id) ? 'is-selected' : '',
     d.visible === false ? 'is-hidden' : '',
     !d.shared ? 'is-dm-only' : '',
+    d.locked ? 'is-locked' : '',
   ]
     .filter(Boolean)
     .join(' ');
