@@ -1246,6 +1246,15 @@ body {
   box-shadow: 0 0 0 2px var(--ember-glow);
 }
 
+/* The Text font picker shares .num's chrome but holds names, not digits: give
+   it room for the full label and read it in the UI face, left-aligned. */
+select.text-font {
+  width: auto;
+  max-width: 12em;
+  text-align: left;
+  font-family: inherit;
+}
+
 /* Switch — on/off; azure track when on = "live to the Viewer". */
 .switch-field {
   border-top: 1px solid var(--border);
@@ -1433,19 +1442,21 @@ body {
   text-overflow: ellipsis;
 }
 /* Clicking the name renames it in place — a text cursor and a faint underline
-   on hover mark the affordance without shouting on every row. */
-.obj-name[data-obj-rename] {
+   on hover mark the affordance without shouting on every row. The affordance is
+   the inner text span only: the stretched remainder of .obj-name still selects
+   the row, so aiming at "the row" never renames by accident. */
+.obj-name-text[data-obj-rename] {
   cursor: text;
 }
-.obj-name[data-obj-rename]:hover {
+.obj-name-text[data-obj-rename]:hover {
   text-decoration: underline;
   text-decoration-color: var(--ink-faint);
   text-underline-offset: 2px;
 }
-/* The in-row rename box: the name span swapped for an input that keeps the
+/* The in-row rename box: the name text swapped for an input that keeps the
    row's type and footprint, marked as editable by the usual focus ring. */
 .obj-name-input {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   font: inherit;
   color: var(--ink);

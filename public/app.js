@@ -927,6 +927,10 @@ function renderScene(scene, campaign) {
 // selected Object's config, or nothing — with the object-list accordion below.
 function renderInspector() {
   if (gridSliding) return;
+  // An open row-rename editor must survive repaints — echoes stream in
+  // constantly when another window shares the session, and a rebuild here
+  // would rip the input out mid-edit. finish() repaints once it closes.
+  if (inspectorEl.querySelector('.obj-name-input')) return;
   inspectorEl.dataset.tool = activeTool;
   const editing = editingScene();
   const html = editing ? inspectorBody(editing.scene, editing.campaign) : '';
@@ -1131,11 +1135,11 @@ function objectRowHtml({ entry }, scene, campaign) {
          role="button" aria-pressed="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${glyph}
-      <span class="obj-name" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span>
+      <span class="obj-name"><span class="obj-name-text" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span></span>
       <span class="obj-actions">
         <button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
-                aria-label="Shared to players">${o.shared ? 'Shared' : 'DM'}</button>
+                aria-label="Shared to players">${o.shared ? 'Shared' : 'DM-only'}</button>
         <button class="btn btn--ghost btn--icon obj-eye" data-obj-eye="${o.id}" aria-pressed="${o.visible}"
                 title="${o.visible ? 'Hide' : 'Show'}" aria-label="Visible">${o.visible ? ICON_EYE : ICON_EYE_OFF}</button>
         <button class="btn btn--ghost btn--icon obj-lock${o.locked ? ' is-on' : ''}" data-obj-lock="${o.id}" aria-pressed="${o.locked}"
@@ -1839,7 +1843,7 @@ function measureBody(scene) {
       ${segmented('Visibility', 'shared', measureTool.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
       <p class="hint grid-hint">${
         scene.background
-          ? 'Drag on the map to draw. Drawn Measurements live in the object list below; pick one with the Select tool to edit it.'
+          ? 'Drawn Measurements live in the object list below; pick one with the Select tool to edit it.'
           : 'Add a background first — Measurements are drawn on the map.'
       }</p>
     </div>`;
@@ -2399,13 +2403,29 @@ inspectorEl.addEventListener('click', (e) => {
     selectCamera();
     return;
   }
+  if (e.target.closest('.obj-name-input')) return; // the click that opened the editor — not a row pick
   const rename = e.target.closest('[data-obj-rename]');
-  if (rename) {
-    beginObjectRename(rename); // the name click edits — it never selects the row
+  if (rename && !e.shiftKey) {
+    beginObjectRename(rename); // reached by synthetic clicks only — a real press opened it on mousedown
     return;
   }
+  // A shift-click extends the multi-selection even when it lands on the name.
   const row = e.target.closest('[data-obj-select]');
   if (row) selectObjectRow(row.dataset.objSelect, e.shiftKey);
+});
+
+// The rename opens on press, not on click. A click can be swallowed: any
+// repaint between mousedown and mouseup (an echo from the other window, or a
+// blurred field's change→send→echo) detaches the name and the browser drops
+// the click. On press the span is still live by definition. preventDefault
+// keeps the press from blurring a focused field first (beginObjectRename moves
+// focus itself); a Shift-press falls through to extend the selection on click.
+inspectorEl.addEventListener('mousedown', (e) => {
+  const span = e.target.closest('[data-obj-rename]');
+  if (!span) return;
+  e.preventDefault();
+  if (e.button !== 0 || e.shiftKey) return;
+  beginObjectRename(span);
 });
 
 // Click a row's name to rename it in place: the name span becomes an edit box
@@ -2415,6 +2435,12 @@ inspectorEl.addEventListener('click', (e) => {
 // selecting text can't start a reorder.
 function beginObjectRename(span) {
   const id = span.dataset.objRename;
+  const open = inspectorEl.querySelector('.obj-name-input');
+  if (open) {
+    open.blur(); // commits the other row's edit and repaints the list…
+    span = inspectorEl.querySelector(`[data-obj-rename="${CSS.escape(id)}"]`); // …so re-find this row's span
+    if (!span) return;
+  }
   const o = findObject(id);
   if (!o) return;
   const row = span.closest('.obj-row');
@@ -2432,6 +2458,7 @@ function beginObjectRename(span) {
     done = true;
     const name = input.value.trim();
     if (commit && name !== (o.name || '')) sendObject({ type: 'object/rename', objectId: id, name });
+    input.remove(); // release renderInspector's editor guard before repainting
     renderInspector(); // restore the row now; a real change re-renders on the echo too
   };
   input.addEventListener('blur', () => finish(true));
