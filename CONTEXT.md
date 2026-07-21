@@ -49,16 +49,24 @@ An Object whose content is an image layered on the background within Scene Space
 _Avoid_: token, sprite, layer
 
 **Text**:
-An Object that renders a run of words on the map in Scene Space. The DM types the words in place and formats them (font, fill, outline, size, alignment, weight). Sized and z-ordered like any Object; Shared Text appears to players.
+An Object that renders a run of words on the map in Scene Space. The DM types the words in place and formats them (font, fill, outline, size, alignment, weight). Sized and z-ordered like any Object; Shared Text appears to players. Unaffected by scene lighting unless its per-instance "affected by lighting" option is on.
 _Avoid_: label, caption, note, annotation
 
 **Drawing**:
-An Object made of freehand strokes the DM draws in Scene Space with a chosen colour and thickness. One Drawing collects every stroke made in a single drawing pass; z-ordered, movable, and scalable like any Object; a Shared Drawing appears to players.
+An Object made of freehand strokes the DM draws in Scene Space with a chosen colour and thickness. One Drawing collects every stroke made in a single drawing pass; z-ordered, movable, and scalable like any Object; a Shared Drawing appears to players. Unaffected by scene lighting unless its per-instance "affected by lighting" option is on.
 _Avoid_: sketch, scribble, ink, annotation
 
 **Measurement**:
 An Object that reports a distance or area the DM lays out in Scene Space (ruler, cone, circle, square), sized in real-world distance via the Grid scale (a 30 ft cone is really 30 ft on this map). Persisted and z-ordered like any Object. Its Shared axis is what the azure/DM signal was built for: a Shared Measurement shows on the Viewer in the Shared colour, a DM-only one shows only to the DM in the DM signal colour (a Measurement never dims when DM-only — it changes colour instead).
 _Avoid_: template, annotation, ruler (that's one kind)
+
+**Ambient Light**:
+The scene-wide light every point of a Scene receives before any placed Light is counted. Two knobs, set in the Scene's settings: **Light Level** (its brightness; 100% with a white Colour reproduces the unlit-feature look) and **Colour** (steel-blue for moonlight, amber for dusk). Illumination at a point is the Ambient Light plus every lit Light reaching it, summed and capped at full — lighting can darken or tint the map but never brighten it past its native pixels.
+_Avoid_: global light, environment, shade, darkness
+
+**Light**:
+An Object that emits light from a point in Scene Space, with a colour, intensity, radius, and falloff. Carries the universal Object axes (Visible, Shared, Locked) plus a Light-specific **Lit / Doused** toggle: a Doused Light keeps its marker in the DM View but emits nothing anywhere. A DM-only Light illuminates the DM View only; a Shared Light illuminates both views. Its position in the Object stack does not affect how its light renders.
+_Avoid_: light source, lamp, glow, emitter
 
 **Ping**:
 An ephemeral attention marker the DM drops on a point to draw players' eyes — an animated expanding ring that auto-expires after a couple of seconds. Always shared to the Viewer.
