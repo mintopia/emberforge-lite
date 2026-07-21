@@ -355,8 +355,15 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     if (!path) return sendJson(res, 404, { error: 'not found' });
     try {
       const body = await readFile(path);
+      // Scene assets are immutable at their URL: every background/overlay upload
+      // mints a fresh filename, and the fog mask is fetched with a ?rev= buster.
+      // So the browser may cache hard — a multi-MB map is re-downloaded only
+      // when its URL genuinely changes, not on every render.
       res
-        .writeHead(200, { 'Content-Type': contentTypeFor(path), 'Cache-Control': 'no-cache' })
+        .writeHead(200, {
+          'Content-Type': contentTypeFor(path),
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        })
         .end(body);
     } catch {
       sendJson(res, 404, { error: 'not found' });
