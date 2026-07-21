@@ -1,0 +1,126 @@
+// The pure Object list-core (Seam A). No DOM, no network, no disk — just the
+// shape of a Scene's ordered `objects[]` stack: the common axes every Object
+// carries, the per-type geometry gates, the Fog layer marker, and the one-time
+// overlays[] → objects[] migration.
+//
+// A Scene's content is one ordered array of typed Objects (ADR-0007):
+//   { id, type: overlay|measurement, visible, shared, locked, …typeSpecific }
+// Array order is the z-order (earlier paints underneath). Every Object carries
+// two independent axes — `visible` (off ⇒ hidden on the DM View and the Viewer
+// alike) and `shared` (off ⇒ the Viewer never sees it) — plus `locked`, the
+// edit-time pin. This module owns those common fields; each type's geometry is
+// normalised by its own core (overlays.js, measure.js) behind the same Seam-A
+// contract (ADR-0005), so a new Object type is a new entry in the registry.
+//
+// Fog is a layer in the same stack but not an Object (ADR-0008): the ordering
+// carries a single marker row `{ id: 'fog', type: 'fog' }` for its z-position.
+// Objects below the marker are occluded by fog on the Viewer, Objects above it
+// float over; the marker can only be re-ordered — never hidden, locked, shared
+// or removed. Text and Drawing join the registry in later tickets.
+
+import { normalizeOverlay } from './overlays.js';
+import { normalizeMeasurement } from './measure.js';
+
+export const FOG_LAYER_ID = 'fog';
+
+// The Fog marker row. A bare `{ id, type }` — deliberately no visible/shared/
+// locked, so nothing can treat it as an Object by accident.
+export function fogLayer() {
+  return { id: FOG_LAYER_ID, type: 'fog' };
+}
+
+export function isFogLayer(entry) {
+  return (
+    entry != null &&
+    typeof entry === 'object' &&
+    (entry.type === 'fog' || entry.id === FOG_LAYER_ID)
+  );
+}
+
+// Each type's geometry, read through its own core's gate so an Object and a
+// standalone shape can never normalise differently. The common axes are owned
+// here, so the per-type slice carries geometry only.
+const GEOMETRY = {
+  overlay(o) {
+    const g = normalizeOverlay(o);
+    return { file: g.file, mime: g.mime, x: g.x, y: g.y, w: g.w, h: g.h };
+  },
+  measurement(o) {
+    const g = normalizeMeasurement(o);
+    return { shape: g.shape, origin: g.origin, end: g.end, highlight: g.highlight };
+  },
+};
+
+export const OBJECT_TYPES = Object.keys(GEOMETRY);
+
+// Coerce any inbound Object into a valid stored shape — the single gate every
+// stored or rendered Object passes through. Common axes default visible-on,
+// not-shared (a new Object is composed privately, then revealed — ADR-0007)
+// and unlocked; an unknown type falls back to overlay, like the shape cores'
+// own fallbacks.
+export function normalizeObject(obj) {
+  const o = obj && typeof obj === 'object' ? obj : {};
+  if (isFogLayer(o)) return fogLayer();
+  const type = OBJECT_TYPES.includes(o.type) ? o.type : 'overlay';
+  return {
+    id: o.id,
+    type,
+    visible: o.visible !== false,
+    shared: o.shared === true,
+    locked: o.locked === true,
+    ...GEOMETRY[type](o),
+  };
+}
+
+// Where Fog sits in the stack. A stack with no marker treats Fog as topmost —
+// the fixed slot it held before it became movable — so callers can always
+// split "below fog" from "above fog" without a special case.
+export function fogIndex(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const i = list.findIndex(isFogLayer);
+  return i === -1 ? list.length : i;
+}
+
+// One Scene's overlays[] → objects[] migration (ADR-0007). Existing overlays
+// become `type:'overlay', shared:true` in their old z-order — a visible overlay
+// was on the players' screen before the two axes existed, so migrating it
+// not-shared would yank it off mid-campaign. The Fog marker lands on top, the
+// fixed slot it occupied in the old layer cake (ADR-0008). Idempotent: an
+// already-migrated scene just re-normalises (and regains a lost Fog marker), so
+// the Store can run it on every load.
+export function migrateSceneObjects(scene) {
+  const s = scene && typeof scene === 'object' ? scene : {};
+  let objects;
+  if (Array.isArray(s.objects)) {
+    // Re-normalise, keeping only the first Fog marker — the stack carries
+    // exactly one (ADR-0008), whatever a hand-edited save might hold.
+    let seenFog = false;
+    objects = [];
+    for (const o of s.objects) {
+      if (isFogLayer(o)) {
+        if (seenFog) continue;
+        seenFog = true;
+      }
+      objects.push(normalizeObject(o));
+    }
+  } else {
+    objects = (s.overlays ?? []).map((o) => normalizeObject({ ...o, type: 'overlay', shared: true }));
+  }
+  if (!objects.some(isFogLayer)) objects.push(fogLayer());
+  const { overlays, ...rest } = s;
+  return { ...rest, objects };
+}
+
+// The whole library's migration: every Scene in every Campaign, everything else
+// untouched. The Store runs this on construction, so a legacy library.json (or
+// an in-memory seed from an old test) is migrated before the first message.
+export function migrateLibrary(state) {
+  const s = state && typeof state === 'object' ? state : {};
+  return {
+    ...s,
+    campaigns: (s.campaigns ?? []).map((c) => ({
+      ...c,
+      scenes: (c.scenes ?? []).map(migrateSceneObjects),
+    })),
+  };
+}

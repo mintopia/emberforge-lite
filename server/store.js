@@ -15,8 +15,17 @@ import { randomUUID } from 'node:crypto';
 
 import { defaultCamera, clampCamera } from '../public/camera.js';
 import { defaultGrid, normalizeGrid } from '../public/grid.js';
-import { defaultOverlay, normalizeOverlay } from '../public/overlays.js';
+import { defaultOverlay } from '../public/overlays.js';
+import { measurementPixels } from '../public/measure.js';
 import { fogMaskSize } from '../public/fog.js';
+import {
+  normalizeObject,
+  isFogLayer,
+  fogLayer,
+  fogIndex,
+  migrateLibrary,
+  FOG_LAYER_ID,
+} from '../public/objects.js';
 
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
@@ -40,12 +49,15 @@ function validHex(c) {
 // `grid` is the square/hex cell overlay and measurement scale (Seam A); it exists
 // from the start (a default 5 ft square) so the DM can align it and toggle it per
 // Scene, and it is persistent state that mirrors to the Viewer (spec, stories
-// 17-23). `overlays` is an ordered list of layered images (spec, stories 12-16);
-// array order is the z-order (earlier paints underneath), each carries its own
-// placement and a play-time `visible` toggle. Image bytes live on disk in the
-// Scene's own asset folder; only this metadata is part of the library state.
-// Keeping the factory in one place means later tickets extend the shape here and
-// duplication/round-trips follow for free.
+// 17-23). `objects` is the Scene's content stack (ADR-0007): one ordered array of
+// typed Objects (overlays, measurements; text and drawings later) whose array
+// order is the z-order (earlier paints underneath), each carrying the common
+// visible/shared/locked axes plus its own geometry. The stack also holds the Fog
+// layer's z-position as a single non-Object marker row (ADR-0008) — present from
+// birth, since it is pure ordering. Image bytes live on disk in the Scene's own
+// asset folder; only metadata is part of the library state. Keeping the factory in
+// one place means later tickets extend the shape here and duplication/round-trips
+// follow for free.
 // `fog` is the reduced-resolution Fog mask descriptor (spec, stories 32-40; ADR-
 // 0003). Like the Camera it needs Scene Space to size the mask, so it is null
 // until a background exists, then becomes { file, w, h, rev }: `w`/`h` the mask
@@ -61,7 +73,7 @@ function newScene(id, name) {
     camera: null,
     cameraLocked: false,
     grid: defaultGrid(),
-    overlays: [],
+    objects: [fogLayer()],
     fog: null,
   };
 }
@@ -130,9 +142,12 @@ export class Store {
   #newId;
 
   // `newId` is injectable so tests can assert on stable ids; production uses a
-  // UUID. Deep-clones the seed so an external reference can't mutate our state.
+  // UUID. Deep-clones the seed so an external reference can't mutate our state,
+  // and runs the overlays[] → objects[] migration (ADR-0007) so a legacy
+  // library.json is current before the first message; on an already-migrated
+  // state the migration is a no-op re-normalisation.
   constructor(state = emptyLibrary(), { newId = randomUUID } = {}) {
-    this.#state = structuredClone(state);
+    this.#state = migrateLibrary(structuredClone(state));
     this.#newId = newId;
   }
 
@@ -350,120 +365,137 @@ export class Store {
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
-      case 'overlay/add': {
-        // The server writes the image into the Scene's asset folder first, then
-        // applies this to record the descriptor. `overlay` carries the file, its
-        // mime, and the image's native pixel size (w, h) — used only to place and
-        // aspect-fit it; the stored overlay's own w/h are its placed size. Overlays
-        // layer on Scene Space, so the Scene must already have a background.
-        const desc = message.overlay;
-        if (!desc || typeof desc !== 'object' || !isNonEmptyString(desc.file)) return null;
-        if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
+      case 'object/add': {
+        // Add an Object to the Scene's stack (ADR-0007). For an overlay, the server
+        // has already written the image into the Scene's asset folder; `object`
+        // carries the file, its mime, and the image's native pixel size (w, h) —
+        // used only to place and aspect-fit it; the stored Object's own w/h are its
+        // placed size. For a measurement, the client sends the drawn geometry and
+        // the store mints the id. Objects live on Scene Space, so the Scene must
+        // already have a background. Each type keeps its pre-migration stacking:
+        // overlays slide in just below the Fog marker (the old overlay band),
+        // measurements land on top of everything (the old ephemeral band). New
+        // Objects default not-shared unless the message says otherwise (ADR-0007:
+        // compose privately, then reveal).
+        const desc = message.object;
+        if (!desc || typeof desc !== 'object') return null;
         const found = locateScene(campaigns, message.id);
         if (!found || !found.scene.background) return null;
-        const rect = defaultOverlay(found.scene.background, { w: desc.w, h: desc.h });
-        const overlay = normalizeOverlay({
-          id: this.#newId(),
-          file: desc.file,
-          mime: desc.mime ?? '',
-          ...rect,
-          visible: true,
-        });
-        const overlays = [...(found.scene.overlays ?? []), overlay];
+        const objects = found.scene.objects ?? [];
+        let object;
+        let at;
+        if (desc.type === 'measurement') {
+          const pts = [desc.origin, desc.end];
+          if (!pts.every((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))) return null;
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'measurement' });
+          if (measurementPixels(object) <= 0) return null; // a zero-size draw is nothing
+          at = objects.length;
+        } else if (desc.type === 'overlay' || desc.type === undefined) {
+          if (!isNonEmptyString(desc.file)) return null;
+          if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
+          const rect = defaultOverlay(found.scene.background, { w: desc.w, h: desc.h });
+          object = normalizeObject({
+            id: this.#newId(),
+            type: 'overlay',
+            file: desc.file,
+            mime: desc.mime ?? '',
+            ...rect,
+            shared: desc.shared,
+          });
+          at = fogIndex(objects);
+        } else {
+          return null; // text/drawing arrive with their own tickets
+        }
+        const nextObjects = objects.slice();
+        nextObjects.splice(at, 0, object);
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays };
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
-      case 'overlay/update': {
-        // Edit-time placement: the DM pans/scales an overlay. The patch carries any
-        // of x/y/w/h in Scene Space; it merges onto the current overlay and passes
-        // through normalizeOverlay (the shared gate). A patch that changes nothing
-        // returns null so no needless broadcast fires. Never repositions during
-        // play — the client only sends this from the edit surface (spec, story 13).
+      case 'object/update': {
+        // Edit-time geometry: the DM pans/scales an overlay (any of x/y/w/h) or
+        // moves/resizes a measurement (origin/end points, plus its grid-cell
+        // highlight flag). The patch merges onto the current Object and passes
+        // through normalizeObject (the shared gate), so a stray message can never
+        // wedge NaN geometry in. A patch that changes nothing returns null so no
+        // needless broadcast fires. The Fog marker carries no geometry — it can
+        // only be re-ordered — so it is never matched here.
         const patch = message.patch;
         if (!patch || typeof patch !== 'object') return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const overlays = found.scene.overlays ?? [];
-        const oi = overlays.findIndex((o) => o.id === message.overlayId);
+        const objects = found.scene.objects ?? [];
+        const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
         if (oi === -1) return null;
-        const current = normalizeOverlay(overlays[oi]);
+        const current = normalizeObject(objects[oi]);
         const merged = { ...current };
-        for (const k of ['x', 'y', 'w', 'h']) {
-          if (Number.isFinite(patch[k])) merged[k] = patch[k];
+        if (current.type === 'overlay') {
+          for (const k of ['x', 'y', 'w', 'h']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+        } else if (current.type === 'measurement') {
+          for (const k of ['origin', 'end']) {
+            const p = patch[k];
+            if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) merged[k] = { x: p.x, y: p.y };
+          }
+          if (typeof patch.highlight === 'boolean') merged.highlight = patch.highlight;
+          // The same zero-size gate as object/add: a patch (say, Size set to 0)
+          // must not collapse the shape into an invisible, unpickable Object.
+          if (measurementPixels(merged) <= 0) return null;
         }
-        const overlay = normalizeOverlay(merged);
-        if (JSON.stringify(overlay) === JSON.stringify(current)) return null;
-        const nextOverlays = overlays.slice();
-        nextOverlays[oi] = overlay;
+        const object = normalizeObject(merged);
+        if (JSON.stringify(object) === JSON.stringify(current)) return null;
+        const nextObjects = objects.slice();
+        nextObjects[oi] = object;
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
-      case 'overlay/set-visible': {
-        // The one overlay edit that happens live during play: toggling visibility,
-        // which mirrors to the Viewer immediately for the Presented Scene (spec,
-        // stories 14-15). Persistent per Scene like any other overlay state.
-        if (typeof message.visible !== 'boolean') return null;
+      case 'object/set-visible':
+        // The play-time show/hide: hidden means gone from the DM View and the
+        // Viewer alike; mirrors to the Viewer immediately for the Presented Scene.
+        return this.#setObjectFlag(message, 'visible', message.visible);
+
+      case 'object/set-shared':
+        // The reveal axis: shared means the Viewer renders it; DM-only means the
+        // players never see it (the DM View shows it in the DM signal instead).
+        return this.#setObjectFlag(message, 'shared', message.shared);
+
+      case 'object/set-lock':
+        // Pin or release an Object so it can't be dragged/scaled at edit time.
+        // Edit-only, so it never reaches the Viewer's rendering.
+        return this.#setObjectFlag(message, 'locked', message.locked);
+
+      case 'object/reorder': {
+        // Change z-order by moving an entry within the Scene's stack (earlier =
+        // underneath). The Fog marker rides the same message — dragging Fog up or
+        // down is exactly how the DM controls what fog occludes (ADR-0008).
+        // `reordered` returns null for a missing id or a no-op move, which we pass
+        // straight through as "nothing changed".
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const overlays = found.scene.overlays ?? [];
-        const oi = overlays.findIndex((o) => o.id === message.overlayId);
-        if (oi === -1) return null;
-        const current = normalizeOverlay(overlays[oi]);
-        if (current.visible === message.visible) return null;
-        const nextOverlays = overlays.slice();
-        nextOverlays[oi] = { ...current, visible: message.visible };
+        const nextObjects = reordered(found.scene.objects ?? [], message.objectId, message.toIndex);
+        if (!nextObjects) return null;
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
-      case 'overlay/set-lock': {
-        // Pin or release an overlay so it can't be dragged/scaled at edit time.
-        // Persistent per Scene like visibility; edit-only, so it never reaches the
-        // Viewer's rendering. No-op for a missing id or an unchanged flag.
-        if (typeof message.locked !== 'boolean') return null;
+      case 'object/remove': {
+        // Drop an Object from the Scene. The server retires an overlay's image file
+        // from disk after this applies (it reads the filename from the pre-change
+        // state). No-op if the id is unknown; the Fog marker can never be removed —
+        // fog is a permanent layer, only its position moves.
+        if (message.objectId === FOG_LAYER_ID) return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const overlays = found.scene.overlays ?? [];
-        const oi = overlays.findIndex((o) => o.id === message.overlayId);
-        if (oi === -1) return null;
-        const current = normalizeOverlay(overlays[oi]);
-        if (current.locked === message.locked) return null;
-        const nextOverlays = overlays.slice();
-        nextOverlays[oi] = { ...current, locked: message.locked };
+        const objects = found.scene.objects ?? [];
+        if (!objects.some((o) => !isFogLayer(o) && o.id === message.objectId)) return null;
+        const nextObjects = objects.filter((o) => isFogLayer(o) || o.id !== message.objectId);
         const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
-        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
-      }
-
-      case 'overlay/reorder': {
-        // Change z-order by moving an overlay within the Scene's list (earlier =
-        // underneath). Edit-time only. `reordered` returns null for a missing id or
-        // a no-op move, which we pass straight through as "nothing changed".
-        const found = locateScene(campaigns, message.id);
-        if (!found) return null;
-        const nextOverlays = reordered(found.scene.overlays ?? [], message.overlayId, message.toIndex);
-        if (!nextOverlays) return null;
-        const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
-        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
-      }
-
-      case 'overlay/remove': {
-        // Drop an overlay from the Scene. The server retires the image file from
-        // disk after this applies (it reads the file to remove from the pre-change
-        // state). No-op if the id is unknown.
-        const found = locateScene(campaigns, message.id);
-        if (!found) return null;
-        const overlays = found.scene.overlays ?? [];
-        if (!overlays.some((o) => o.id === message.overlayId)) return null;
-        const nextOverlays = overlays.filter((o) => o.id !== message.overlayId);
-        const scenes = found.campaign.scenes.slice();
-        scenes[found.si] = { ...scenes[found.si], overlays: nextOverlays };
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
@@ -507,5 +539,26 @@ export class Store {
       default:
         return null;
     }
+  }
+
+  // Flip one of an Object's common axes (visible / shared / locked) — the three
+  // object/set-* messages share this shape exactly. Only a real boolean lands;
+  // an unchanged flag or an unknown id is a no-op; the Fog marker is skipped —
+  // it carries none of the axes (ADR-0008).
+  #setObjectFlag(message, field, value) {
+    if (typeof value !== 'boolean') return null;
+    const state = this.#state;
+    const found = locateScene(state.campaigns, message.id);
+    if (!found) return null;
+    const objects = found.scene.objects ?? [];
+    const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
+    if (oi === -1) return null;
+    const current = normalizeObject(objects[oi]);
+    if (current[field] === value) return null;
+    const nextObjects = objects.slice();
+    nextObjects[oi] = { ...current, [field]: value };
+    const scenes = found.campaign.scenes.slice();
+    scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+    return { ...state, campaigns: withScenes(state.campaigns, found.ci, scenes) };
   }
 }

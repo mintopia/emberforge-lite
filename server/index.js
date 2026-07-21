@@ -155,12 +155,13 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     broadcast({ type: 'state', state: nextState });
   }
 
-  // Look up the on-disk file an overlay/remove message will orphan: its campaign
+  // Look up the on-disk file an object/remove message will orphan: its campaign
   // and filename, read from the current state before the descriptor is dropped.
-  function overlayFileFor(message) {
+  // Only image-backed Objects (overlays) carry a file; the rest return null.
+  function objectFileFor(message) {
     const located = locateSceneInState(store.getState(), message.id);
-    const overlay = located?.scene.overlays?.find((o) => o.id === message.overlayId);
-    return overlay ? { campaignId: located.campaign.id, file: overlay.file } : null;
+    const object = located?.scene.objects?.find((o) => o.id === message.objectId);
+    return object?.file ? { campaignId: located.campaign.id, file: object.file } : null;
   }
 
   function handleRequest(req, res) {
@@ -246,11 +247,12 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     sendJson(res, 200, { ok: true, background });
   }
 
-  // Add an Overlay image to a Scene. Mirrors uploadBackground: the bytes are too
-  // big for the socket, so they arrive as a plain POST; the file is copied into
-  // the Scene's own folder and the resulting state change flows back over the
-  // socket. Overlays layer on Scene Space, so the Scene must already have a
-  // background. The store mints the overlay id and its initial placement.
+  // Add an Overlay image to a Scene as a new Object in its stack (ADR-0007).
+  // Mirrors uploadBackground: the bytes are too big for the socket, so they
+  // arrive as a plain POST; the file is copied into the Scene's own folder and
+  // the resulting state change flows back over the socket. Overlays layer on
+  // Scene Space, so the Scene must already have a background. The store mints
+  // the Object id and its initial placement.
   async function uploadOverlay(req, res, sceneId, params) {
     if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
 
@@ -280,10 +282,15 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     const filename = `ov-${randomUUID().slice(0, 8)}.${ext}`;
     await assets.save(campaignId, sceneId, filename, body);
 
+    // `shared: true` keeps upload→players-see-it parity with the pre-Objects
+    // behaviour: the interim UI has no share control for overlays yet, so a
+    // not-shared default would strand new overlays off the Viewer. Ticket 2's
+    // object list adds the control and flips this to the compose-then-reveal
+    // default (ADR-0007).
     const nextState = store.apply({
-      type: 'overlay/add',
+      type: 'object/add',
       id: sceneId,
-      overlay: { file: filename, mime, w: Math.round(w), h: Math.round(h) },
+      object: { type: 'overlay', file: filename, mime, w: Math.round(w), h: Math.round(h), shared: true },
     });
     if (!nextState) {
       // The scene vanished between lookup and apply: don't orphan the new file.
@@ -292,10 +299,10 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
     }
 
     commit(nextState);
-    // The reducer appends the new overlay last; hand it back for good measure.
+    // The freshly-minted filename is unique, so it finds the new Object exactly.
     const scene = locateSceneInState(nextState, sceneId).scene;
-    const overlay = scene.overlays[scene.overlays.length - 1];
-    sendJson(res, 200, { ok: true, overlay });
+    const object = scene.objects.find((o) => o.file === filename);
+    sendJson(res, 200, { ok: true, object });
   }
 
   // Persist the DM-painted Fog mask. The browser authors the reduced-resolution
@@ -381,19 +388,8 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
         return;
       }
 
-      // A shared-Measurement set is likewise ephemeral (spec, story 44): the DM
-      // holds the working list, the store never sees it. Relay the shared set to
-      // the other windows (the Viewer, chiefly) so drawing, dismissing or clearing
-      // a shared Measurement lands live. DM-only Measurements are never sent.
-      if (message.type === 'measure/set') {
-        if (message.id && Array.isArray(message.measurements)) {
-          broadcast(
-            { type: 'measure/set', id: message.id, measurements: message.measurements },
-            socket,
-          );
-        }
-        return;
-      }
+      // (Measurements used to ride an ephemeral relay here; they are persisted
+      // Objects now — ADR-0007 — so they flow through the store like overlays.)
 
       // A dropped Ping is likewise ephemeral (spec, story 57): a fire-and-forget
       // attention marker, always shared (story 58), never persisted. Relay it to
@@ -409,10 +405,10 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
         return;
       }
 
-      // Removing an overlay retires its image file — capture the filename from the
-      // pre-change state, since the apply below drops the descriptor that names it.
-      const overlayToPurge =
-        message.type === 'overlay/remove' && assets ? overlayFileFor(message) : null;
+      // Removing an image-backed Object retires its file — capture the filename
+      // from the pre-change state, since the apply below drops the descriptor.
+      const objectToPurge =
+        message.type === 'object/remove' && assets ? objectFileFor(message) : null;
 
       const nextState = store.apply(message);
       if (!nextState) return;
@@ -433,8 +429,8 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
       commit(nextState);
 
       // The descriptor is gone from state now; delete the file it named.
-      if (overlayToPurge) {
-        await assets.remove(overlayToPurge.campaignId, message.id, overlayToPurge.file);
+      if (objectToPurge) {
+        await assets.remove(objectToPurge.campaignId, message.id, objectToPurge.file);
       }
     });
   });

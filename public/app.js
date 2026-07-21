@@ -6,7 +6,8 @@
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, UNITS } from './grid.js';
-import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
+import { moveOverlay, scaleOverlay } from './overlays.js';
+import { isFogLayer } from './objects.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import {
@@ -45,16 +46,27 @@ const ZOOM_MAX = 8;
 let spaceDown = false; // Space held → left-drag pans the stage (also middle-drag)
 let panDrag = null; // in-flight stage pan gesture, or null when idle
 
-// Locks (the Camera frame and individual Overlays the DM has pinned so they can't
+// Locks (the Camera frame and individual Objects the DM has pinned so they can't
 // be dragged or resized) are Scene state now — persisted on the server, so they
 // survive reloads and hold across every DM window. Read them off the edited Scene.
 function cameraLockedNow() {
   return editingScene()?.scene.cameraLocked === true;
 }
-function overlayLocked(id) {
-  const scene = editingScene()?.scene;
-  const ov = (scene?.overlays ?? []).find((o) => o.id === id);
-  return ov ? normalizeOverlay(ov).locked : false;
+
+// A Scene's content stack (ADR-0007): the ordered objects[] array, and the two
+// per-type slices most of the UI works over. The server normalises every Object
+// on write and migrates on load, so these read the state as-is.
+function sceneObjects(scene) {
+  return scene?.objects ?? [];
+}
+function sceneOverlays(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'overlay');
+}
+function sceneMeasurements(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'measurement');
+}
+function objectLocked(id) {
+  return sceneObjects(editingScene()?.scene).find((o) => o.id === id)?.locked === true;
 }
 
 let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
@@ -70,13 +82,11 @@ let selectedOverlayId = null; // the overlay being placed on the stage, or null
 let selectedMeasureId = null; // the Measurement picked with the Select tool, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
 let measureMove = null; // in-flight Measurement move (Select tool), or null when idle
-// Measurements are ephemeral (never persisted, never in server state): the DM's
-// working list for the presented Scene, cleared when the presented Scene changes.
-// `measureTool` is the view-local choice — shape, and DM-only vs shared — the next
-// drawn Measurement takes. Shared ones broadcast to the Viewer; DM-only never do.
+// Measurements are persisted Objects in the Scene's stack now (ADR-0007) — the
+// server owns the list like everything else. Only the draw/move gestures live
+// here. `measureTool` is the view-local choice — shape, and DM-only vs shared —
+// the next drawn Measurement takes.
 const measureTool = { shape: 'ruler', shared: false };
-let measurements = []; // { id, shape, origin, end, shared } for measureSceneId
-let measureSceneId = null; // the Scene the current measurements belong to
 let measureDrag = null; // in-flight draw gesture, or null when idle
 // Pings are ephemeral too (never persisted, never in server state), but unlike
 // Measurements they're fire-and-forget: the DM drops one, it rings for a couple of
@@ -274,7 +284,6 @@ function cameraFrame(cam, scene) {
 
 function render() {
   reconcileEditing();
-  syncMeasureScene();
   syncPingScene();
   renderPresentStatus();
   renderToolbar();
@@ -282,19 +291,6 @@ function render() {
   renderInspector();
   renderLibrary();
   renderStatusbar();
-}
-
-// Measurements belong to the Scene on air and are cleared when it changes (spec,
-// story 44). When the presented Scene switches, drop the working list; if any
-// were shared, tell the Viewer to drop them too so re-presenting the old Scene
-// never brings its stale Measurements back.
-function syncMeasureScene() {
-  if (editingSceneId === measureSceneId) return;
-  if (measureSceneId && measurements.some((m) => m.shared)) {
-    sync.send({ type: 'measure/set', id: measureSceneId, measurements: [] });
-  }
-  measurements = [];
-  measureSceneId = editingSceneId;
 }
 
 // Pings belong to the Scene they were dropped on. When the presented Scene
@@ -324,44 +320,69 @@ function gridLayer(grid, scene) {
     </svg>`;
 }
 
-// The Measurements drawn over the whole Scene as one SVG layer whose viewBox is
-// Scene Space, so each shape lines up with the map at any display size. It sits
-// above the Fog and below the Camera frame (DESIGN layer order: ephemeral over
-// fog), and renders whenever there are Measurements or the Measure tool is open
-// (so an in-progress draw has a layer to paint into). DM-only ones glow ember,
-// shared ones azure — the same markup the Viewer renders for the shared set.
-function measureLayer(scene) {
-  if (measurements.length === 0 && !isMeasureTool()) return '';
-  return `
-    <svg class="measure-layer" data-measure-layer viewBox="0 0 ${scene.w} ${scene.h}"
-         preserveAspectRatio="none" aria-hidden="true">${measureItemsSvg()}</svg>`;
+// One Measurement's layer contents: its grid-cell highlight (under the outline)
+// plus the shape itself, tagged with the selection/hidden classes. Shared by the
+// full render and the in-place repaint during a move drag, so the two can never
+// describe a different shape.
+function measurementLayerContent(grid, scene, m) {
+  const highlight = m.highlight && m.visible !== false ? measurementCellsSvg(grid, scene, m) : '';
+  const extra = (m.id === selectedMeasureId ? ' is-selected' : '') + (m.visible === false ? ' is-hidden' : '');
+  const svg = measurementSvg(grid, m);
+  return highlight + (extra ? svg.replace('<g class="measure', `<g class="measure${extra}`) : svg);
 }
 
-// The committed Measurements plus, mid-draw, the shape being dragged — the layer's
-// full contents, rebuilt in place during a gesture and on every render.
-function measureItemsSvg() {
-  const editing = editingScene();
-  const grid = normalizeGrid(editing?.scene.grid);
-  const scene = editing?.scene.background;
-  // A hidden Measurement is dropped from the map, but still shows faded while the
-  // Select or Measure tools are active so it can be re-found and un-hidden.
+// A Measurement rendered as its own Scene-Space SVG layer, so it can sit at its
+// own z-position inside the Object stack (an overlay may paint above one
+// Measurement and below another). DM-only ones read violet, shared ones azure —
+// the same markup the Viewer renders for shared ones.
+function measurementLayerSvg(grid, scene, m) {
+  return `
+    <svg class="measure-layer" data-object-svg="${m.id}" viewBox="0 0 ${scene.w} ${scene.h}"
+         preserveAspectRatio="none" aria-hidden="true">${measurementLayerContent(grid, scene, m)}</svg>`;
+}
+
+// The Scene's Object stack in z-order (array order), with the Fog canvas emitted
+// at the Fog marker's slot (ADR-0008) so Objects below it sit under the fog tint
+// and Objects above it float over. Two-axis rendering (DESIGN.md): hidden ⇒ gone
+// from the map — though it stays as a faded ghost while a tool that could
+// re-show it is open, so it can be re-found; DM-only overlays go semi-opaque
+// (Measurements recolour violet via their shared class instead).
+function objectStackLayers(scene, campaign) {
+  const grid = normalizeGrid(scene.grid);
+  const editing = isPickTool();
   const reachable = activeTool === 'select' || isMeasureTool();
-  const shown = measurements.filter((m) => m.visible !== false || reachable);
-  // Grid-cell highlights render first so they sit under the outlines (only for a
-  // shown, highlighted Measurement).
-  const highlights = scene
-    ? shown
-        .filter((m) => m.highlight && m.visible !== false)
-        .map((m) => measurementCellsSvg(grid, scene, m))
-        .join('')
-    : '';
-  const items = shown.map((m) => {
-    const extra = (m.id === selectedMeasureId ? ' is-selected' : '') + (m.visible === false ? ' is-hidden' : '');
-    const svg = measurementSvg(grid, m);
-    return extra ? svg.replace('<g class="measure', `<g class="measure${extra}`) : svg;
-  });
-  if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
-  return highlights + items.join('');
+  return sceneObjects(scene)
+    .map((o) => {
+      if (isFogLayer(o)) {
+        return scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
+      }
+      if (o.type === 'overlay') {
+        if (!o.visible && !editing) return '';
+        const p = rectPercents(o, scene.background);
+        const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+        return `<img class="stage-overlay${o.visible ? '' : ' is-hidden'}${o.shared ? '' : ' is-dm-only'}" data-overlay="${o.id}"
+                  src="${bgUrl(campaign.id, scene.id, o.file)}" style="${style}"
+                  draggable="false" alt="" aria-hidden="true" />`;
+      }
+      if (o.type === 'measurement') {
+        if (o.visible === false && !reachable) return '';
+        return measurementLayerSvg(grid, scene.background, o);
+      }
+      return '';
+    })
+    .join('');
+}
+
+// The in-progress Measurement draw, previewed on its own topmost layer until the
+// release commits it to the stack (object/add). Only present while the Measure
+// tool is open, so there is always a surface to paint the drag into.
+function measurePreviewLayer(scene) {
+  if (!isMeasureTool()) return '';
+  const grid = normalizeGrid(editingScene()?.scene.grid);
+  const preview = measureDrag?.preview ? measurementSvg(grid, measureDrag.preview) : '';
+  return `
+    <svg class="measure-layer" data-measure-preview viewBox="0 0 ${scene.w} ${scene.h}"
+         preserveAspectRatio="none" aria-hidden="true">${preview}</svg>`;
 }
 
 // The Pings ringing over the whole Scene as one SVG layer whose viewBox is Scene
@@ -380,25 +401,6 @@ function pingItemsSvg() {
   return pings.map((p) => pingSvg(grid, p)).join('');
 }
 
-// The Overlay images layered over the background, in z-order (array order). A
-// visible overlay always shows; a hidden one shows only while the Overlays tool
-// is open (faded, so the DM can still see and place it) and is otherwise absent,
-// exactly as the Viewer treats it. Positioned in % of Scene Space like the Camera.
-function overlayLayer(scene, campaign) {
-  const editing = isPickTool();
-  return (scene.overlays ?? [])
-    .map((raw) => {
-      const o = normalizeOverlay(raw);
-      if (!o.visible && !editing) return '';
-      const p = rectPercents(o, scene.background);
-      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
-      return `<img class="stage-overlay${o.visible ? '' : ' is-hidden'}" data-overlay="${o.id}"
-                src="${bgUrl(campaign.id, scene.id, o.file)}" style="${style}"
-                draggable="false" alt="" aria-hidden="true" />`;
-    })
-    .join('');
-}
-
 // The edit surface for Overlays: a transparent frame over each overlay that the
 // DM grabs to move (body) or scale (corner/edge handles), only rendered while the
 // Overlays tool is open. The selected overlay shows handles; the rest just show a
@@ -408,9 +410,8 @@ function overlayLayer(scene, campaign) {
 // only per spec story 13).
 function overlayEditLayer(scene) {
   const handleNames = ['nw', 'ne', 'sw', 'se', 'e', 'w', 'n', 's'];
-  return (scene.overlays ?? [])
-    .map((raw) => {
-      const o = normalizeOverlay(raw);
+  return sceneOverlays(scene)
+    .map((o) => {
       const locked = o.locked;
       const selected = o.id === selectedOverlayId && !locked;
       const p = rectPercents(o, scene.background);
@@ -465,19 +466,18 @@ function renderStage() {
     const paintingFog = isFogTool();
     const drawingMeasure = isMeasureTool();
     const dropping = activeTool === 'ping';
-    // Fog is a persistent layer above the grid and below the Camera frame (DESIGN
-    // layer order); it renders in every tool. Only the Fog tool paints it, and then
-    // the Camera frame steps aside so the whole map is a paintable surface. The Fog
+    // The layer cake (DESIGN.md): background → the Object stack with the Fog
+    // canvas at its marker's slot → grid → the draw preview → pings → the Camera
+    // frame. Fog renders in every tool; only the Fog tool paints it, and then the
+    // Camera frame steps aside so the whole map is a paintable surface. The Fog
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
-    const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       <div class="stage-scene">
         <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
-          ${overlayLayer(scene, campaign)}
+          ${objectStackLayers(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
-          ${fogCanvas}
-          ${measureLayer(scene.background)}
+          ${measurePreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
@@ -582,10 +582,12 @@ function inspectorBody(scene, campaign) {
   if (activeTool === 'select') {
     // Select shows a panel only for what's picked on the map; nothing picked → the
     // rail collapses.
-    if ((scene.overlays ?? []).some((o) => o.id === selectedOverlayId)) {
+    if (sceneOverlays(scene).some((o) => o.id === selectedOverlayId)) {
       return overlaySelectionBody(scene, campaign);
     }
-    if (measurements.some((m) => m.id === selectedMeasureId)) return measureSelectionBody(scene);
+    if (sceneMeasurements(scene).some((m) => m.id === selectedMeasureId)) {
+      return measureSelectionBody(scene);
+    }
     return '';
   }
   return '';
@@ -594,23 +596,24 @@ function inspectorBody(scene, campaign) {
 // The Select-tool panel for a picked Overlay: the same row controls as the Overlays
 // list (visibility, lock, z-order, delete), reusing the existing delegated handlers.
 function overlaySelectionBody(scene, campaign) {
-  const overlays = (scene.overlays ?? []).map(normalizeOverlay);
-  const i = overlays.findIndex((o) => o.id === selectedOverlayId);
+  const rows = overlayListRows(scene);
+  const i = rows.findIndex(({ o }) => o.id === selectedOverlayId);
   if (i < 0) return '';
   return `
     <div class="inspector-body">
       <p class="insp-sub">Drag the frame to move it, its handles to scale. Manage every Overlay in the Overlays tool.</p>
-      <div class="ov-list">${overlayRow(overlays[i], i, overlays.length, campaign, scene)}</div>
+      <div class="ov-list">${overlayRow(rows[i], i, rows, campaign, scene)}</div>
     </div>`;
 }
 
 // The Measurement info panel (Select tool): the focused Measurement over its
 // options — show/hide, size, show-to-players (public), and the grid effect. A public
 // Measurement carries its show/hide and grid effect to the Viewer too. Measurements
-// are ephemeral, so this edits the working list directly.
+// are persisted Objects, so every edit here is an object/* message; the echo
+// repaints the panel like any other Scene edit.
 function measureSelectionBody(scene) {
   const grid = normalizeGrid(scene.grid);
-  const m = measurements.find((x) => x.id === selectedMeasureId);
+  const m = sceneMeasurements(scene).find((x) => x.id === selectedMeasureId);
   if (!m) return '';
   const feet = Math.round(measurementFeet(grid, m));
   const label = m.shape[0].toUpperCase() + m.shape.slice(1);
@@ -651,9 +654,10 @@ function measureSelectionBody(scene) {
     </div>`;
 }
 
-// Resize a Measurement to a target size in the Grid's scale units, keeping its
-// origin and direction — the inspector's editable Size does this.
-function setMeasurementSize(m, units, grid) {
+// The end point that resizes a Measurement to a target size in the Grid's scale
+// units, keeping its origin and direction — the inspector's editable Size sends
+// this as an object/update patch.
+function measurementEndForSize(m, units, grid) {
   const px = feetToPixels(grid, Math.max(0, units));
   const dx = m.end.x - m.origin.x;
   const dy = m.end.y - m.origin.y;
@@ -661,12 +665,11 @@ function setMeasurementSize(m, units, grid) {
   if (m.shape === 'square') {
     const sx = dx < 0 ? -1 : 1;
     const sy = dy < 0 ? -1 : 1;
-    m.end = { x: m.origin.x + sx * px, y: m.origin.y + sy * px };
-  } else {
-    const ux = len > 1e-6 ? dx / len : 1;
-    const uy = len > 1e-6 ? dy / len : 0;
-    m.end = { x: m.origin.x + ux * px, y: m.origin.y + uy * px };
+    return { x: m.origin.x + sx * px, y: m.origin.y + sy * px };
   }
+  const ux = len > 1e-6 ? dx / len : 1;
+  const uy = len > 1e-6 ? dy / len : 0;
+  return { x: m.origin.x + ux * px, y: m.origin.y + uy * px };
 }
 
 // Config's two tabs. `configTab` is view-local; the click handler swaps it.
@@ -953,13 +956,22 @@ window.addEventListener('keydown', (e) => {
   setActiveTool(tool);
 });
 
+// The Scene's overlays paired with their index in the full Object stack — the
+// index an object/reorder must target, since Measurements and the Fog marker
+// share the same array (ADR-0007).
+function overlayListRows(scene) {
+  return sceneObjects(scene)
+    .map((o, stackIndex) => ({ o, stackIndex }))
+    .filter(({ o }) => o.type === 'overlay');
+}
+
 // The Overlays panel: add an image, then manage the layered list — each row toggles
 // visibility (live during play), re-orders z, or deletes. The list shows topmost
 // first (last in array), matching how they stack on the map.
 function overlaysBody(scene, campaign) {
-  const overlays = scene.overlays ?? [];
-  const rows = overlays
-    .map((raw, i) => overlayRow(normalizeOverlay(raw), i, overlays.length, campaign, scene))
+  const list = overlayListRows(scene);
+  const rows = list
+    .map((row, i) => overlayRow(row, i, list, campaign, scene))
     .reverse()
     .join('');
   return `
@@ -967,7 +979,7 @@ function overlaysBody(scene, campaign) {
       <p class="insp-sub">Images layered on the background. Placed &amp; z-ordered at prep time; during play you only toggle visibility.</p>
       <button class="btn btn--ghost ov-add" data-action="overlay-add"${scene.background ? '' : ' disabled'}>+ Add overlay</button>
       <div class="ov-list">${
-        overlays.length
+        list.length
           ? rows
           : `<p class="empty">${scene.background ? 'No overlays yet.' : 'Add a background first.'}</p>`
       }</div>
@@ -977,8 +989,9 @@ function overlaysBody(scene, campaign) {
 
 // One overlay row: thumbnail, z-index, visibility switch, z-order and delete. The
 // row selects the overlay for placement on the stage; `data-value` on the z-order
-// buttons is the target array index the reorder moves it to.
-function overlayRow(o, i, count, campaign, scene) {
+// buttons is the neighbouring overlay's index in the full stack — the slot the
+// reorder moves this one to.
+function overlayRow({ o, stackIndex }, i, list, campaign, scene) {
   const selected = o.id === selectedOverlayId;
   const locked = o.locked;
   const thumb = `background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')`;
@@ -990,9 +1003,9 @@ function overlayRow(o, i, count, campaign, scene) {
       <span class="ov-actions">
         <button class="btn btn--ghost btn--icon${locked ? ' is-on' : ''}" data-action="overlay-lock" data-id="${o.id}"
                 title="${locked ? 'Unlock — allow moving' : 'Lock in place'}" aria-label="Lock overlay in place" aria-pressed="${locked}">${locked ? '🔒' : '🔓'}</button>
-        <button class="btn btn--ghost btn--icon" data-action="overlay-up" data-id="${o.id}" data-value="${i + 1}"
-                title="Bring forward" aria-label="Bring forward"${i === count - 1 ? ' disabled' : ''}>▲</button>
-        <button class="btn btn--ghost btn--icon" data-action="overlay-down" data-id="${o.id}" data-value="${i - 1}"
+        <button class="btn btn--ghost btn--icon" data-action="overlay-up" data-id="${o.id}" data-value="${list[i + 1]?.stackIndex ?? stackIndex}"
+                title="Bring forward" aria-label="Bring forward"${i === list.length - 1 ? ' disabled' : ''}>▲</button>
+        <button class="btn btn--ghost btn--icon" data-action="overlay-down" data-id="${o.id}" data-value="${list[i - 1]?.stackIndex ?? stackIndex}"
                 title="Send backward" aria-label="Send backward"${i === 0 ? ' disabled' : ''}>▼</button>
         <button class="btn btn--ghost btn--icon" data-action="overlay-delete" data-id="${o.id}"
                 title="Delete overlay" aria-label="Delete overlay">🗑</button>
@@ -1194,8 +1207,9 @@ function fogBody(scene) {
 function measureBody(scene) {
   const grid = normalizeGrid(scene.grid);
   const shape = activeTool[0].toUpperCase() + activeTool.slice(1);
-  const rows = measurements
-    .map((m, i) => {
+  const list = sceneMeasurements(scene);
+  const rows = list
+    .map((m) => {
       const feet = Math.round(measurementFeet(grid, m));
       const label = m.shape[0].toUpperCase() + m.shape.slice(1);
       const tag = m.shared
@@ -1206,7 +1220,7 @@ function measureBody(scene) {
           <span class="measure-row-name">${label}</span>
           <span class="mono measure-row-size">${feet} ${grid.unit}</span>
           ${tag}
-          <button class="btn btn--ghost btn--icon" data-measure-dismiss="${i}" title="Dismiss" aria-label="Dismiss measurement">✕</button>
+          <button class="btn btn--ghost btn--icon" data-measure-dismiss="${m.id}" title="Delete" aria-label="Delete measurement">✕</button>
         </li>`;
     })
     .reverse()
@@ -1217,11 +1231,11 @@ function measureBody(scene) {
       ${segmented('Visibility', 'shared', measureTool.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
       <p class="hint grid-hint">${
         scene.background
-          ? 'Drag on the map to draw. Measurements are ephemeral — dismiss them below or clear all; they vanish on scene change.'
+          ? 'Drag on the map to draw. Measurements stay on the Scene until you delete them; pick one with the Select tool to edit it.'
           : 'Add a background first — Measurements are drawn on the map.'
       }</p>
       ${
-        measurements.length
+        list.length
           ? `<ul class="measure-list">${rows}</ul>
              <button class="btn btn--ghost measure-clear" data-measure-clear>Clear all</button>`
           : '<p class="empty measure-empty">No measurements yet.</p>'
@@ -1440,7 +1454,7 @@ inspectorEl.addEventListener('input', (e) => {
 
 // --- overlays inspector -----------------------------------------------------
 
-function sendOverlay(message) {
+function sendObject(message) {
   const id = editingSceneId;
   if (id) sync.send({ ...message, id });
 }
@@ -1462,18 +1476,18 @@ inspectorEl.addEventListener('click', (e) => {
       }
       break;
     case 'overlay-lock': {
-      const nextLocked = !overlayLocked(id);
+      const nextLocked = !objectLocked(id);
       if (nextLocked && selectedOverlayId === id) selectedOverlayId = null; // drop the handles
-      sendOverlay({ type: 'overlay/set-lock', overlayId: id, locked: nextLocked });
+      sendObject({ type: 'object/set-lock', objectId: id, locked: nextLocked });
       break;
     }
     case 'overlay-up':
     case 'overlay-down':
-      sendOverlay({ type: 'overlay/reorder', overlayId: id, toIndex: Number(value) });
+      sendObject({ type: 'object/reorder', objectId: id, toIndex: Number(value) });
       break;
     case 'overlay-delete': {
       if (selectedOverlayId === id) selectedOverlayId = null;
-      sendOverlay({ type: 'overlay/remove', overlayId: id });
+      sendObject({ type: 'object/remove', objectId: id });
       break;
     }
   }
@@ -1496,7 +1510,7 @@ inspectorEl.addEventListener('keydown', (e) => {
 inspectorEl.addEventListener('change', (e) => {
   const vis = e.target.closest('[data-overlay-visible]');
   if (!vis) return;
-  sendOverlay({ type: 'overlay/set-visible', overlayId: vis.dataset.overlayVisible, visible: vis.checked });
+  sendObject({ type: 'object/set-visible', objectId: vis.dataset.overlayVisible, visible: vis.checked });
 });
 
 // --- fog inspector ----------------------------------------------------------
@@ -2075,7 +2089,7 @@ document.getElementById('library-expand')?.addEventListener('click', () => setLi
 // With the Overlays tool open, the DM moves an overlay by dragging its frame body
 // and scales it by dragging a handle — the same screen→Scene-Space idiom as the
 // Camera, run through the shared overlays core so images keep their aspect. Each
-// gesture streams `overlay/update` to the server (the source of truth); the frame
+// gesture streams `object/update` to the server (the source of truth); the frame
 // and its image move in place during the drag (renderStage bows out while ovDrag
 // is set) so the element under the pointer is never rebuilt. This surface only
 // exists in edit mode, so overlays can never be repositioned during play.
@@ -2087,11 +2101,11 @@ stageEl.addEventListener('pointerdown', (e) => {
   const frameEl = e.target.closest('.overlay-frame');
   if (!frameEl || !stageEl.contains(frameEl)) return;
   const overlayId = frameEl.dataset.overlay;
-  if (overlayLocked(overlayId)) return; // pinned in place (persisted lock)
+  if (objectLocked(overlayId)) return; // pinned in place (persisted lock)
   const presented = editingScene();
   const scene = presented?.scene;
   if (!scene?.background) return;
-  const ov = (scene.overlays ?? []).map(normalizeOverlay).find((o) => o.id === overlayId);
+  const ov = sceneOverlays(scene).find((o) => o.id === overlayId);
   if (!ov) return;
 
   // A handle is only present on the already-selected overlay; clicking any other
@@ -2161,7 +2175,7 @@ function scheduleOvSend() {
 }
 
 function sendOverlayRect(drag) {
-  sync.send({ type: 'overlay/update', id: drag.sceneId, overlayId: drag.overlayId, patch: drag.rect });
+  sync.send({ type: 'object/update', id: drag.sceneId, objectId: drag.overlayId, patch: drag.rect });
 }
 
 // Escape an id for use inside a CSS attribute selector (server ids are UUIDs, but
@@ -2388,10 +2402,10 @@ function onRelayedFogStroke(msg) {
 
 // --- measurements -----------------------------------------------------------
 
-// The Measure inspector controls: pick the shape or the DM-only/shared choice the
-// next draw takes, dismiss one Measurement, or clear them all. View-local, except
-// that dismissing or clearing a shared one re-broadcasts the shared set so the
-// Viewer drops it too.
+// The Measure inspector controls: pick the DM-only/shared choice the next draw
+// takes (view-local), delete one Measurement, or clear them all. Deletes are
+// object/remove messages — Measurements are ordinary Objects in the Scene's
+// stack now, so the echo repaints every window including the Viewer.
 inspectorEl.addEventListener('click', (e) => {
   const seg = e.target.closest('[data-measure-set]');
   if (seg && inspectorEl.contains(seg)) {
@@ -2404,32 +2418,27 @@ inspectorEl.addEventListener('click', (e) => {
   const del = e.target.closest('[data-measure-del]');
   if (del) {
     const id = del.dataset.measureDel;
-    const removed = measurements.find((m) => m.id === id);
-    measurements = measurements.filter((m) => m.id !== id);
     if (selectedMeasureId === id) selectedMeasureId = null;
-    if (removed?.shared) broadcastSharedMeasurements();
-    render();
+    sendObject({ type: 'object/remove', objectId: id });
     return;
   }
   const dismiss = e.target.closest('[data-measure-dismiss]');
   if (dismiss) {
-    const [removed] = measurements.splice(Number(dismiss.dataset.measureDismiss), 1);
-    if (removed?.shared) broadcastSharedMeasurements();
-    render();
+    sendObject({ type: 'object/remove', objectId: dismiss.dataset.measureDismiss });
     return;
   }
   if (e.target.closest('[data-measure-clear]')) {
-    const hadShared = measurements.some((m) => m.shared);
-    measurements = [];
-    if (hadShared) broadcastSharedMeasurements();
-    render();
+    for (const m of sceneMeasurements(editingScene()?.scene)) {
+      sendObject({ type: 'object/remove', objectId: m.id });
+    }
+    selectedMeasureId = null;
   }
 });
 
-// The Measurement info panel's edits (all change events): size, show/hide (visible),
-// show-to-players (public), grid effect (highlight). Resizing keeps the shape's
-// origin/direction. Any edit re-broadcasts the shared set when the Measurement is (or
-// was) a visible public one, so the Viewer stays in step, then re-renders.
+// The Measurement info panel's edits (all change events): size, show/hide
+// (visible), show-to-players (shared), grid effect (highlight). Each is one
+// object/* message; resizing keeps the shape's origin/direction. The server echo
+// re-renders every window, so the Viewer stays in step for shared ones.
 inspectorEl.addEventListener('change', (e) => {
   const el = e.target.closest(
     '[data-measure-size], [data-measure-visible], [data-measure-public], [data-measure-highlight]',
@@ -2437,41 +2446,34 @@ inspectorEl.addEventListener('change', (e) => {
   if (!el) return;
   const id =
     el.dataset.measureSize || el.dataset.measureVisible || el.dataset.measurePublic || el.dataset.measureHighlight;
-  const m = measurements.find((x) => x.id === id);
+  const m = sceneMeasurements(editingScene()?.scene).find((x) => x.id === id);
   if (!m) return;
-  const wasLive = m.shared && m.visible !== false; // was it reaching the Viewer?
   if (el.hasAttribute('data-measure-size')) {
     const value = Number(el.value);
-    if (Number.isFinite(value)) setMeasurementSize(m, value, normalizeGrid(editingScene()?.scene.grid));
+    if (Number.isFinite(value)) {
+      const end = measurementEndForSize(m, value, normalizeGrid(editingScene()?.scene.grid));
+      sendObject({ type: 'object/update', objectId: id, patch: { end } });
+    }
   } else if (el.hasAttribute('data-measure-visible')) {
-    m.visible = el.checked;
+    sendObject({ type: 'object/set-visible', objectId: id, visible: el.checked });
   } else if (el.hasAttribute('data-measure-public')) {
-    m.shared = el.checked;
+    sendObject({ type: 'object/set-shared', objectId: id, shared: el.checked });
   } else if (el.hasAttribute('data-measure-highlight')) {
-    m.highlight = el.checked;
+    sendObject({ type: 'object/update', objectId: id, patch: { highlight: el.checked } });
   }
-  if (wasLive || (m.shared && m.visible !== false)) broadcastSharedMeasurements();
-  render();
 });
 
-// Broadcast the presented Scene's shared Measurements to the Viewer — sent whenever
-// the shared set changes (one drawn, dismissed, or cleared). Ephemeral: it never
-// touches the store, the server just relays it (like a Fog stroke). DM-only
-// Measurements are never included, so they never leave the DM View (spec, story 43).
-function broadcastSharedMeasurements() {
-  const id = editingSceneId;
-  if (!id) return;
-  const shared = measurements
-    .filter((m) => m.shared && m.visible !== false)
-    .map((m) => normalizeMeasurement(m));
-  sync.send({ type: 'measure/set', id, measurements: shared });
-}
-
-// Rebuild just the measure layer in place during a draw — renderStage bows out
-// while measureDrag is set, like the other live gestures.
-function paintMeasureLayer() {
-  const layer = stageEl.querySelector('[data-measure-layer]');
-  if (layer) layer.innerHTML = measureItemsSvg();
+// Repaint one Measurement's own stack layer in place during a move drag —
+// renderStage bows out while measureMove is set, like the other live gestures.
+function paintMeasureObject(id, m) {
+  const layer = stageEl.querySelector(`[data-object-svg="${cssId(id)}"]`);
+  const editing = editingScene();
+  if (!layer || !editing?.scene.background) return;
+  layer.innerHTML = measurementLayerContent(
+    normalizeGrid(editing.scene.grid),
+    editing.scene.background,
+    m,
+  );
 }
 
 // The Measurement (if any) directly under the pointer. Uses elementsFromPoint so a
@@ -2482,13 +2484,16 @@ function measureAtPoint(clientX, clientY) {
     .map((el) => el.closest?.('[data-measure-id]'))
     .find(Boolean);
   const id = g?.dataset.measureId;
-  return id ? measurements.find((m) => m.id === id) : null;
+  return id ? sceneMeasurements(editingScene()?.scene).find((m) => m.id === id) : null;
 }
 
 // Select tool: click a Measurement to select it, drag to move it. Overlays and the
 // Camera sit above Measurements, so their own handlers take a click on them; this
 // only fires for a Measurement (found via elementsFromPoint so one under the Camera
-// still selects). Moving translates its origin and end together.
+// still selects). Moving translates its origin and end together, streaming
+// object/update like an Overlay drag; a locked one only selects.
+let measureSendScheduled = false; // rAF-coalesced send, at most one per frame
+
 stageEl.addEventListener('pointerdown', (e) => {
   if (activeTool !== 'select' || isPanGesture(e)) return;
   if (e.target.closest('.overlay-frame, .handle')) return; // overlays/handles win
@@ -2501,22 +2506,26 @@ stageEl.addEventListener('pointerdown', (e) => {
 
   selectedMeasureId = m.id;
   selectedOverlayId = null;
-  const rect = canvas.getBoundingClientRect();
-  measureMove = {
-    id: m.id,
-    scene: scene.background,
-    rect,
-    startX: e.clientX,
-    startY: e.clientY,
-    origin: { ...m.origin },
-    end: { ...m.end },
-  };
+  if (!m.locked) {
+    const rect = canvas.getBoundingClientRect();
+    measureMove = {
+      id: m.id,
+      sceneId: scene.id,
+      m: { ...m },
+      scene: scene.background,
+      rect,
+      startX: e.clientX,
+      startY: e.clientY,
+      origin: { ...m.origin },
+      end: { ...m.end },
+    };
+    canvas.setPointerCapture?.(e.pointerId);
+    window.addEventListener('pointermove', onMeasureMoveDrag);
+    window.addEventListener('pointerup', onMeasureMoveUp, { once: true });
+  }
   e.preventDefault();
-  canvas.setPointerCapture?.(e.pointerId);
-  window.addEventListener('pointermove', onMeasureMoveDrag);
-  window.addEventListener('pointerup', onMeasureMoveUp, { once: true });
   renderInspector(); // show the selection panel
-  paintMeasureLayer(); // highlight the pick
+  paintMeasureObject(m.id, m); // highlight the pick
 });
 
 function onMeasureMoveDrag(e) {
@@ -2524,19 +2533,37 @@ function onMeasureMoveDrag(e) {
   if (!d) return;
   const dx = ((e.clientX - d.startX) / d.rect.width) * d.scene.w;
   const dy = ((e.clientY - d.startY) / d.rect.height) * d.scene.h;
-  const m = measurements.find((x) => x.id === d.id);
-  if (!m) return;
-  m.origin = { x: d.origin.x + dx, y: d.origin.y + dy };
-  m.end = { x: d.end.x + dx, y: d.end.y + dy };
-  paintMeasureLayer();
+  d.m = {
+    ...d.m,
+    origin: { x: d.origin.x + dx, y: d.origin.y + dy },
+    end: { x: d.end.x + dx, y: d.end.y + dy },
+  };
+  paintMeasureObject(d.id, d.m);
+  scheduleMeasureSend();
+}
+
+function scheduleMeasureSend() {
+  if (measureSendScheduled) return;
+  measureSendScheduled = true;
+  requestAnimationFrame(() => {
+    measureSendScheduled = false;
+    if (measureMove) sendMeasurePoints(measureMove);
+  });
+}
+
+function sendMeasurePoints(d) {
+  sync.send({
+    type: 'object/update',
+    id: d.sceneId,
+    objectId: d.id,
+    patch: { origin: d.m.origin, end: d.m.end },
+  });
 }
 
 function onMeasureMoveUp() {
   window.removeEventListener('pointermove', onMeasureMoveDrag);
-  const d = measureMove;
+  if (measureMove) sendMeasurePoints(measureMove); // flush the final position
   measureMove = null;
-  const m = d && measurements.find((x) => x.id === d.id);
-  if (m?.shared) broadcastSharedMeasurements(); // moved shape re-broadcasts to the Viewer
   render();
 }
 
@@ -2577,7 +2604,10 @@ function onMeasureMove(e) {
     end: scenePoint(measureDrag.rect, measureDrag.scene, e.clientX, e.clientY),
     shared: measureTool.shared,
   });
-  paintMeasureLayer();
+  const layer = stageEl.querySelector('[data-measure-preview]');
+  if (layer) {
+    layer.innerHTML = measurementSvg(normalizeGrid(editingScene()?.scene.grid), measureDrag.preview);
+  }
 }
 
 function onMeasureUp() {
@@ -2585,8 +2615,18 @@ function onMeasureUp() {
   const drag = measureDrag;
   measureDrag = null;
   if (drag?.preview && measurementPixels(drag.preview) > 0) {
-    measurements.push({ ...drag.preview, id: crypto.randomUUID() });
-    if (drag.preview.shared) broadcastSharedMeasurements();
+    // Commit the draw as a persisted Object — the server mints the id and the
+    // echo renders it into the stack on every window (ADR-0007).
+    sendObject({
+      type: 'object/add',
+      object: {
+        type: 'measurement',
+        shape: drag.preview.shape,
+        origin: drag.preview.origin,
+        end: drag.preview.end,
+        shared: measureTool.shared,
+      },
+    });
   }
   render(); // rebuild the stage cleanly now the draw is done
 }

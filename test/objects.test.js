@@ -1,0 +1,185 @@
+// Seam A — the shared Object list-core: the common fields every Object carries
+// (visible / shared / locked), the per-type geometry gates it delegates to, the
+// Fog layer marker inside the stack, and the one-time overlays[] → objects[]
+// migration (ADR-0007, ADR-0008).
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  normalizeObject,
+  isFogLayer,
+  fogLayer,
+  fogIndex,
+  FOG_LAYER_ID,
+  OBJECT_TYPES,
+  migrateSceneObjects,
+  migrateLibrary,
+} from '../public/objects.js';
+
+// --- normalizeObject ---------------------------------------------------------
+
+test('an overlay Object keeps its geometry and gains the common axes', () => {
+  const o = normalizeObject({
+    id: 'o1',
+    type: 'overlay',
+    file: 'ov.png',
+    mime: 'image/png',
+    x: 10,
+    y: 20,
+    w: 300,
+    h: 200,
+  });
+  assert.deepEqual(o, {
+    id: 'o1',
+    type: 'overlay',
+    visible: true,
+    shared: false,
+    locked: false,
+    file: 'ov.png',
+    mime: 'image/png',
+    x: 10,
+    y: 20,
+    w: 300,
+    h: 200,
+  });
+});
+
+test('a measurement Object keeps shape geometry and its highlight flag', () => {
+  const m = normalizeObject({
+    id: 'm1',
+    type: 'measurement',
+    shape: 'cone',
+    origin: { x: 1, y: 2 },
+    end: { x: 31, y: 2 },
+    shared: true,
+    highlight: true,
+  });
+  assert.deepEqual(m, {
+    id: 'm1',
+    type: 'measurement',
+    visible: true,
+    shared: true,
+    locked: false,
+    shape: 'cone',
+    origin: { x: 1, y: 2 },
+    end: { x: 31, y: 2 },
+    highlight: true,
+  });
+});
+
+test('the common axes default: visible on, shared off, unlocked', () => {
+  const o = normalizeObject({ type: 'overlay', file: 'x.png' });
+  assert.equal(o.visible, true);
+  assert.equal(o.shared, false, 'new Objects default not-shared (compose then reveal)');
+  assert.equal(o.locked, false);
+});
+
+test('shared and locked only switch on an explicit true; visible off an explicit false', () => {
+  const o = normalizeObject({ type: 'overlay', file: 'x.png', visible: false, shared: 'yes', locked: 1 });
+  assert.equal(o.visible, false);
+  assert.equal(o.shared, false);
+  assert.equal(o.locked, false);
+});
+
+test('junk input and an unknown type coerce to a sane overlay', () => {
+  const o = normalizeObject(null);
+  assert.equal(o.type, 'overlay');
+  assert.equal(normalizeObject({ type: 'sprite' }).type, 'overlay');
+});
+
+test('the advertised Object types each have a geometry gate', () => {
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement']);
+});
+
+// --- the Fog layer marker ----------------------------------------------------
+
+test('the Fog marker is a bare layer row — no Object axes', () => {
+  assert.deepEqual(fogLayer(), { id: FOG_LAYER_ID, type: 'fog' });
+  assert.deepEqual(normalizeObject({ type: 'fog', visible: false, shared: true }), fogLayer());
+});
+
+test('isFogLayer spots the marker and nothing else', () => {
+  assert.ok(isFogLayer(fogLayer()));
+  assert.ok(isFogLayer({ id: 'fog' }));
+  assert.ok(!isFogLayer({ id: 'o1', type: 'overlay' }));
+  assert.ok(!isFogLayer(null));
+});
+
+test('fogIndex finds the marker; a stack without one treats Fog as on top', () => {
+  const objects = [{ id: 'a', type: 'overlay' }, fogLayer(), { id: 'b', type: 'measurement' }];
+  assert.equal(fogIndex(objects), 1);
+  assert.equal(fogIndex([{ id: 'a' }, { id: 'b' }]), 2);
+  assert.equal(fogIndex([]), 0);
+});
+
+// --- migration ---------------------------------------------------------------
+
+test('a legacy scene migrates overlays[] to objects[] as shared overlays under Fog', () => {
+  const scene = {
+    id: 's1',
+    name: 'Cave',
+    overlays: [
+      { id: 'a', file: 'a.png', x: 0, y: 0, w: 100, h: 100, visible: true },
+      { id: 'b', file: 'b.png', x: 5, y: 5, w: 50, h: 50, visible: false, locked: true },
+    ],
+  };
+  const next = migrateSceneObjects(scene);
+  assert.equal('overlays' in next, false, 'the old array is gone');
+  assert.deepEqual(
+    next.objects.map((o) => o.id),
+    ['a', 'b', FOG_LAYER_ID],
+    'z-order preserved, Fog marker on top (the old fixed slot)',
+  );
+  const [a, b] = next.objects;
+  assert.equal(a.type, 'overlay');
+  assert.equal(a.shared, true, 'existing overlays stay on the players’ screen');
+  assert.equal(b.shared, true);
+  assert.equal(b.visible, false, 'play state survives the migration');
+  assert.equal(b.locked, true);
+});
+
+test('a scene with no overlays migrates to just the Fog marker', () => {
+  const next = migrateSceneObjects({ id: 's1', name: 'Bare' });
+  assert.deepEqual(next.objects, [fogLayer()]);
+});
+
+test('migration is idempotent and repairs a missing Fog marker', () => {
+  const once = migrateSceneObjects({
+    id: 's1',
+    overlays: [{ id: 'a', file: 'a.png', x: 0, y: 0, w: 100, h: 100 }],
+  });
+  const twice = migrateSceneObjects(once);
+  assert.deepEqual(twice, once);
+
+  const repaired = migrateSceneObjects({ id: 's2', objects: [{ id: 'a', type: 'overlay', file: 'a.png' }] });
+  assert.equal(fogIndex(repaired.objects), 1, 'Fog marker re-added on top');
+  assert.equal(repaired.objects.length, 2);
+});
+
+test('migration keeps a single Fog marker even if the stack somehow has two', () => {
+  const next = migrateSceneObjects({ id: 's1', objects: [fogLayer(), { id: 'a', type: 'overlay', file: 'a.png' }, fogLayer()] });
+  assert.equal(next.objects.filter(isFogLayer).length, 1);
+  assert.equal(fogIndex(next.objects), 0, 'the first marker keeps its slot');
+});
+
+test('migrateLibrary walks every scene and leaves the rest of the state alone', () => {
+  const state = {
+    campaigns: [
+      {
+        id: 'c1',
+        name: 'C',
+        scenes: [{ id: 's1', name: 'S', overlays: [{ id: 'a', file: 'a.png', x: 0, y: 0, w: 10, h: 10 }] }],
+      },
+    ],
+    presentedSceneId: 's1',
+    customColors: ['#aabbcc'],
+    rev: 7,
+  };
+  const next = migrateLibrary(state);
+  assert.equal(next.presentedSceneId, 's1');
+  assert.deepEqual(next.customColors, ['#aabbcc']);
+  assert.equal(next.rev, 7);
+  assert.equal(next.campaigns[0].scenes[0].objects.length, 2);
+  assert.equal('overlays' in next.campaigns[0].scenes[0], false);
+});

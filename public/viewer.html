@@ -32,10 +32,6 @@
       const stageEl = document.getElementById("stage");
 
       let currentState = { campaigns: [], presentedSceneId: null };
-      // The presented Scene's shared Measurements, relayed live by the DM. Ephemeral
-      // (never in server state): kept keyed by scene id so a stale set never renders
-      // over a different Scene, and dropped when the presented Scene changes.
-      let measure = { sceneId: null, list: [] };
       // The Pings ringing on the presented Scene, each relayed as the DM drops it
       // (always shared, spec story 58). Ephemeral like Measurements — keyed by scene
       // id so a stale ring never shows over a different Scene — but fire-and-forget:
@@ -89,36 +85,35 @@
           // framing the whole Scene for any older state that predates it.
           const cam = p.scene.camera ?? defaultCamera(p.scene.background);
           const asset = (f) => `/assets/${p.campaign.id}/${p.scene.id}/${encodeURIComponent(f)}`;
-          // Visible Overlays layer over the background, in z-order (array order:
-          // earlier underneath). A hidden overlay is not rendered at all, so the
-          // reveal appears only when the DM toggles it on (spec, stories 14-15).
-          // They share the background's viewBox, so they crop to the Camera identically.
-          const overlaySvg = (p.scene.overlays ?? [])
-            .filter((o) => o.visible !== false)
-            .map(
-              (o) =>
-                `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none" />`,
-            )
-            .join("");
-          // The Grid shares the background's viewBox, so it crops to the Camera
-          // identically. It shows unless the DM has hidden it from the Viewer for
-          // this Scene (spec, story 22); the DM View keeps showing it regardless.
           const grid = normalizeGrid(p.scene.grid);
+          // The Scene's Object stack in z-order (array order: earlier underneath),
+          // with the solid-black fog emitted at the Fog marker's slot (ADR-0008) —
+          // Objects below it are swallowed by fog, Objects above it float over.
+          // Only a visible AND shared Object renders here (the two axes,
+          // ADR-0007): hidden or DM-only ones never reach the players at all.
+          // Everything shares the background's viewBox, so it all crops to the
+          // Camera identically. A shared Measurement renders with its grid effect
+          // under its outline, exactly the markup the DM View draws.
+          const objectsSvg = (p.scene.objects ?? [])
+            .map((o) => {
+              if (o.type === "fog") return p.scene.fog ? fogImage(p.scene) : "";
+              if (o.visible === false || o.shared !== true) return "";
+              if (o.type === "overlay") {
+                return `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none" />`;
+              }
+              if (o.type === "measurement") {
+                const hl = o.highlight ? measurementCellsSvg(grid, { w, h }, o) : "";
+                return `<g class="measure-layer">${hl}${measurementSvg(grid, o)}</g>`;
+              }
+              return "";
+            })
+            .join("");
+          // The Grid sits above the Object stack (DESIGN layer cake). It shows
+          // unless the DM has hidden it from the Viewer for this Scene (spec,
+          // story 22); the DM View keeps showing it regardless.
           const gridSvg = grid.showOnViewer
             ? `<path class="grid-lines" d="${gridPath(grid, w, h)}" vector-effect="non-scaling-stroke" style="--grid-color:${grid.color};--grid-line-width:${grid.lineWidth};--grid-opacity:${grid.opacity}" />`
             : "";
-          const fogSvg = p.scene.fog ? fogImage(p.scene) : "";
-          // Shared Measurements are the top layer, above the fog (DESIGN layer
-          // order: ephemeral over fog), so a shared ruler or cone stays visible for
-          // players even over hidden ground. Only the set for this Scene renders;
-          // DM-only ones never reach the Viewer at all (spec, stories 42-43).
-          const forScene = measure.sceneId === p.scene.id;
-          // A public Measurement's grid effect renders under its outline (only ones
-          // the DM flagged reach the Viewer at all).
-          const measureHlSvg = forScene
-            ? measure.list.filter((m) => m.highlight).map((m) => measurementCellsSvg(grid, { w, h }, m)).join("")
-            : "";
-          const measureSvg = forScene ? measure.list.map((m) => measurementSvg(grid, m)).join("") : "";
           // Pings ring above everything (topmost ephemeral layer, DESIGN order), so
           // a marker draws the eye even over fogged ground. Only the set for this
           // Scene renders; a Ping never persists, so a Viewer that joined mid-ring
@@ -129,10 +124,8 @@
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
                 <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
-                ${overlaySvg}
+                ${objectsSvg}
                 ${gridSvg}
-                ${fogSvg}
-                <g class="measure-layer">${measureHlSvg}${measureSvg}</g>
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;
@@ -181,15 +174,8 @@
         repaintFog();
       }
 
-      // A relayed shared-Measurement set for the presented Scene: replace the live
-      // list and repaint. The DM sends an empty set when its Scene changes, so a
-      // dismissed or cleared Measurement disappears here too (spec, story 44).
-      function onMeasureSet(msg) {
-        const p = presented(currentState);
-        if (!p || msg.id !== p.scene.id) return;
-        measure = { sceneId: msg.id, list: Array.isArray(msg.measurements) ? msg.measurements : [] };
-        render(currentState);
-      }
+      // (Measurements used to arrive on an ephemeral relay here; they are
+      // persisted Objects in the Scene state now — ADR-0007.)
 
       // A relayed Ping drop for the presented Scene: ring it here at the same spot
       // the DM dropped it and arm its expiry. Append the ring in place so an earlier
@@ -217,11 +203,8 @@
       connectSync({
         onState(state) {
           currentState = state;
-          // A different Scene on air clears the previous one's Measurements.
-          if (measure.sceneId && measure.sceneId !== state.presentedSceneId) {
-            measure = { sceneId: null, list: [] };
-          }
-          // …and its Pings, cancelling their pending expiries so none fire late.
+          // A different Scene on air clears the previous one's Pings, cancelling
+          // their pending expiries so none fire late.
           if (ping.sceneId && ping.sceneId !== state.presentedSceneId) {
             for (const t of pingTimers.values()) clearTimeout(t);
             pingTimers.clear();
@@ -231,7 +214,6 @@
         },
         onMessage(msg) {
           if (msg.type === "fog/stroke") onFogStroke(msg);
-          else if (msg.type === "measure/set") onMeasureSet(msg);
           else if (msg.type === "ping/drop") onPingDrop(msg);
         },
       });

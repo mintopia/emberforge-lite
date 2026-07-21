@@ -93,6 +93,13 @@
   --live-tint: oklch(0.78 0.125 225 / 0.16);
   --live-glow: oklch(0.78 0.125 225 / 0.45);
 
+  /* Violet — "DM-only / for your eyes" (DESIGN.md): azure's deliberate
+     counterpart on the shared axis. DM-only Measurements recolour to this; the
+     object list's DM-only signal reads it too. */
+  --dm: oklch(0.72 0.16 305);
+  --dm-tint: oklch(0.72 0.16 305 / 0.16);
+  --dm-glow: oklch(0.72 0.16 305 / 0.45);
+
   --success: oklch(0.78 0.14 155);
   --warning: oklch(0.82 0.135 85);
   --danger: oklch(0.68 0.175 25);
@@ -1359,6 +1366,14 @@ body {
   opacity: 0.35;
 }
 
+/* A DM-only (not-shared) Object renders semi-opaque on the DM stage — visibly
+   "yours, not theirs" (DESIGN.md two-axis rendering); absent on the Viewer.
+   Measurements are exempt: they recolour to `--dm` violet at full strength.
+   Hidden wins over DM-only (the :not), so a hidden ghost never brightens. */
+.stage-overlay.is-dm-only:not(.is-hidden) {
+  opacity: 0.55;
+}
+
 /* In the Overlays tool the Camera frame steps aside so overlays under or around it
    stay grabbable (the Camera isn't grabbable there anyway). NOT under the Select
    tool, where the Camera IS grabbable — overlay frames sit on top of it, so they
@@ -1465,12 +1480,13 @@ body.viewer {
   font-size: clamp(18px, 3vw, 32px);
 }
 
-/* --- Measurements (ephemeral ruler / cone / circle / square) ---------------- */
+/* --- Measurements (persisted ruler / cone / circle / square Objects) --------- */
 
-/* The Measure layer sits above the Fog and below the Camera frame (DESIGN layer
-   order: ephemeral over fog). It never eats pointer events — drawing is handled on
-   the scene canvas, like Fog. On the Viewer the same shapes render inside a
-   <g class="measure-layer"> that shares the Camera viewBox. */
+/* Each Measurement renders as its own Scene-Space SVG layer at its Object's slot
+   in the stack (ADR-0007), below the Camera frame; the in-progress draw previews
+   on a topmost layer of the same class. It never eats pointer events — drawing is
+   handled on the scene canvas, like Fog. On the Viewer the same shapes render
+   inside a <g class="measure-layer"> that shares the Camera viewBox. */
 .measure-layer {
   position: absolute;
   inset: 0;
@@ -1480,10 +1496,12 @@ body.viewer {
 }
 
 /* A Measurement's outline. Stroke stays crisp at any zoom (non-scaling-stroke,
-   like the Grid). DM-only glows ember; shared glows azure — the one colour
-   reserved for "live to the players' screen" (DESIGN.md). Area shapes carry a
-   faint fill so a cone or circle reads as a region, not just an edge; the ruler
-   is a bare line. */
+   like the Grid). DM-only reads `--dm` violet — the "yours, not theirs" signal;
+   shared glows azure — the one colour reserved for "live to the players' screen"
+   (DESIGN.md). A DM-only Measurement never dims like other DM-only Objects: a
+   ruler you can't read is useless, so it switches colour instead. Area shapes
+   carry a faint fill so a cone or circle reads as a region, not just an edge;
+   the ruler is a bare line. */
 .measure line,
 .measure polygon,
 .measure circle,
@@ -1500,20 +1518,20 @@ body.viewer {
 .measure polygon,
 .measure circle,
 .measure rect {
-  fill: var(--ember);
+  fill: var(--dm);
   fill-opacity: 0.16;
 }
 
 /* A glow lifts the outline off any map so the shape reads bright at a glance —
-   ember for DM-only, azure for shared (the reserved "live to players" colour). */
+   violet for DM-only, azure for shared (the reserved "live to players" colour). */
 .measure--dm {
-  filter: drop-shadow(0 0 3px var(--ember-glow));
+  filter: drop-shadow(0 0 3px var(--dm-glow));
 }
 .measure--dm line,
 .measure--dm polygon,
 .measure--dm circle,
 .measure--dm rect {
-  stroke: var(--ember-bright);
+  stroke: var(--dm);
 }
 
 .measure--shared {
@@ -1534,11 +1552,11 @@ body.viewer {
 
 /* The size readout: mono numerals (every measured number is mono, DESIGN.md), with
    a dark stroke drawn under the fill (paint-order) so it stays legible over any
-   map. Tinted to match its Measurement's ember/azure signal. */
+   map. Tinted to match its Measurement's violet/azure signal. */
 .measure-label {
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-weight: 700;
-  fill: var(--ember-bright);
+  fill: var(--dm);
   stroke: oklch(0.16 0.005 45 / 0.9);
   stroke-width: 5px;
   paint-order: stroke fill;
@@ -2437,12 +2455,12 @@ body.viewer {
 /* --- Measurement grid highlight --------------------------------------------- */
 
 /* The cells a highlighted Measurement touches — a soft fill under its outline,
-   ember for DM-only, azure for shared. Non-interactive (it's not a .measure). */
+   violet for DM-only, azure for shared. Non-interactive (it's not a .measure). */
 .measure-hl rect,
 .measure-hl polygon {
-  fill: var(--ember-bright);
+  fill: var(--dm);
   fill-opacity: 0.22;
-  stroke: var(--ember-bright);
+  stroke: var(--dm);
   stroke-opacity: 0.35;
   stroke-width: calc(1 / var(--zoom, 1));
   vector-effect: non-scaling-stroke;

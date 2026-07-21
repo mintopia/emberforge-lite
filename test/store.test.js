@@ -12,6 +12,7 @@ import { join } from 'node:path';
 
 import { Store, emptyLibrary } from '../server/store.js';
 import { createPersistence, createAssetStore } from '../server/persistence.js';
+import { measurementFeet } from '../public/measure.js';
 
 // A Store whose ids are stable (c1, c2, … / s1, s2, …) so tests can reference
 // what they create without reaching into internals.
@@ -466,88 +467,192 @@ test('duplicating a scene carries its Fog descriptor to the copy', () => {
   assert.deepEqual(state.campaigns[0].scenes[1].fog, { file: 'fog.png', w: 400, h: 250, rev: 1 });
 });
 
-// --- Overlays (layered images) ----------------------------------------------
+// --- Objects (the Scene's content stack, ADR-0007) ---------------------------
 
-// storeWithBackground's scene id2 is 1600×1000; overlay ids continue from the
+// storeWithBackground's scene id2 is 1600×1000; object ids continue from the
 // seeded factory (id3, id4, …).
 function addOverlay(store, sceneId, image = { w: 400, h: 200 }, file = 'ov.png') {
-  return store.apply({ type: 'overlay/add', id: sceneId, overlay: { file, mime: 'image/png', ...image } });
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'overlay', file, mime: 'image/png', ...image },
+  });
 }
 
-test('adding an overlay appends it centred, sized to its native pixels and visible', () => {
+function addMeasurement(store, sceneId, m = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'measurement', shape: 'ruler', origin: { x: 0, y: 0 }, end: { x: 300, y: 0 }, ...m },
+  });
+}
+
+// The Scene's Objects without the Fog marker (most assertions care about those).
+function objectsOf(state) {
+  return state.campaigns[0].scenes[0].objects.filter((o) => o.type !== 'fog');
+}
+
+test('a fresh scene starts with just the Fog marker in its stack', () => {
+  const store = storeWithOneScene();
+  assert.deepEqual(store.getState().campaigns[0].scenes[0].objects, [{ id: 'fog', type: 'fog' }]);
+});
+
+test('adding an overlay places it centred, native-sized, visible and below Fog', () => {
   const store = storeWithBackground();
   const state = addOverlay(store, 'id2', { w: 400, h: 200 });
-  const overlays = state.campaigns[0].scenes[0].overlays;
-  assert.equal(overlays.length, 1);
+  const objects = state.campaigns[0].scenes[0].objects;
   assert.deepEqual(
-    [overlays[0].file, overlays[0].x, overlays[0].y, overlays[0].w, overlays[0].h, overlays[0].visible],
+    objects.map((o) => o.type),
+    ['overlay', 'fog'],
+    'the overlay slides in below the Fog marker (the old overlay band)',
+  );
+  const ov = objects[0];
+  assert.deepEqual(
+    [ov.file, ov.x, ov.y, ov.w, ov.h, ov.visible],
     ['ov.png', 600, 400, 400, 200, true],
   );
-  assert.ok(overlays[0].id, 'gets a server-minted id');
+  assert.equal(ov.shared, false, 'a new Object defaults not-shared (compose, then reveal)');
+  assert.ok(ov.id, 'gets a server-minted id');
 });
 
 test('an overlay larger than the Scene is scaled to fit on add', () => {
   const store = storeWithBackground();
   const state = addOverlay(store, 'id2', { w: 3200, h: 1600 });
-  const ov = state.campaigns[0].scenes[0].overlays[0];
+  const ov = objectsOf(state)[0];
   assert.equal(ov.w, 1600);
   assert.equal(ov.h, 800);
 });
 
-test('adding an overlay to a scene with no background is rejected', () => {
+test('adding an Object to a scene with no background is rejected', () => {
   const store = storeWithOneScene(); // id2 has no background
   assert.equal(addOverlay(store, 'id2'), null);
+  assert.equal(addMeasurement(store, 'id2'), null);
 });
 
-test('a malformed overlay descriptor is ignored', () => {
+test('a malformed Object descriptor is ignored', () => {
   const store = storeWithBackground();
-  assert.equal(store.apply({ type: 'overlay/add', id: 'id2', overlay: { file: 'x.png' } }), null); // no dims
-  assert.equal(store.apply({ type: 'overlay/add', id: 'id2', overlay: { w: 10, h: 10 } }), null); // no file
-  assert.equal(store.apply({ type: 'overlay/add', id: 'ghost', overlay: { file: 'x.png', w: 1, h: 1 } }), null);
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'overlay', file: 'x.png' } }), null); // no dims
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'overlay', w: 10, h: 10 } }), null); // no file
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'wormhole' } }), null); // unknown type
+  assert.equal(
+    store.apply({ type: 'object/add', id: 'ghost', object: { type: 'overlay', file: 'x.png', w: 1, h: 1 } }),
+    null,
+  );
+});
+
+test('a drawn measurement persists as an Object on top of the stack', () => {
+  const store = storeWithBackground();
+  const state = addMeasurement(store, 'id2', { shape: 'cone', shared: true, highlight: true });
+  const objects = state.campaigns[0].scenes[0].objects;
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['fog', 'measurement'],
+    'a measurement lands above Fog (the old ephemeral band)',
+  );
+  const m = objects[1];
+  assert.equal(m.shape, 'cone');
+  assert.equal(m.shared, true, 'the DM chose to share this one');
+  assert.equal(m.highlight, true, 'the grid effect rides along');
+  assert.equal(m.visible, true);
+  assert.ok(m.id, 'gets a server-minted id');
+});
+
+test('a measurement defaults not-shared and rejects junk or zero-size geometry', () => {
+  const store = storeWithBackground();
+  const state = addMeasurement(store, 'id2');
+  assert.equal(objectsOf(state)[0].shared, false);
+  assert.equal(
+    addMeasurement(store, 'id2', { origin: { x: 5, y: 5 }, end: { x: 5, y: 5 } }),
+    null,
+    'a click that never moved is nothing',
+  );
+  assert.equal(addMeasurement(store, 'id2', { origin: { x: NaN, y: 0 } }), null);
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'measurement' } }), null);
 });
 
 test('updating an overlay moves/scales it and normalizes; a no-op returns null', () => {
   const store = storeWithBackground();
   const added = addOverlay(store, 'id2');
-  const id = added.campaigns[0].scenes[0].overlays[0].id;
+  const id = objectsOf(added)[0].id;
 
-  const moved = store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 10, y: 20, w: 800 } });
-  const ov = moved.campaigns[0].scenes[0].overlays[0];
+  const moved = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { x: 10, y: 20, w: 800 } });
+  const ov = objectsOf(moved)[0];
   assert.deepEqual([ov.x, ov.y, ov.w], [10, 20, 800]);
   assert.equal(ov.h, 200, 'a field left out of the patch is unchanged');
 
   // Re-sending the same geometry changes nothing.
-  assert.equal(store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 10, y: 20 } }), null);
-  // An unknown overlay id is ignored.
-  assert.equal(store.apply({ type: 'overlay/update', id: 'id2', overlayId: 'nope', patch: { x: 1 } }), null);
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { x: 10, y: 20 } }), null);
+  // An unknown object id is ignored.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: 'nope', patch: { x: 1 } }), null);
 });
 
-test('toggling overlay visibility flips it; re-toggling to the same value is a no-op', () => {
+test('updating a measurement moves its points and flips its highlight', () => {
   const store = storeWithBackground();
-  const added = addOverlay(store, 'id2');
-  const id = added.campaigns[0].scenes[0].overlays[0].id;
+  const added = addMeasurement(store, 'id2');
+  const id = objectsOf(added)[0].id;
 
-  const hidden = store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id, visible: false });
-  assert.equal(hidden.campaigns[0].scenes[0].overlays[0].visible, false);
-  assert.equal(store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id, visible: false }), null);
-  assert.equal(store.apply({ type: 'overlay/set-visible', id: 'id2', overlayId: id }), null); // non-boolean
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { origin: { x: 100, y: 50 }, end: { x: 400, y: 50 }, highlight: true },
+  });
+  const m = objectsOf(moved)[0];
+  assert.deepEqual([m.origin, m.end], [{ x: 100, y: 50 }, { x: 400, y: 50 }]);
+  assert.equal(m.highlight, true);
+  // A junk point is dropped from the patch rather than corrupting the shape.
+  assert.equal(
+    store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { origin: { x: NaN, y: 1 } } }),
+    null,
+  );
+  // A patch may not collapse the shape to zero size (an invisible, unpickable
+  // Object) — the same gate object/add applies to a zero-size draw.
+  assert.equal(
+    store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { end: { x: 100, y: 50 } } }),
+    null,
+    'end == origin is rejected',
+  );
 });
 
-test('locking an overlay persists the flag; re-locking to the same value is a no-op', () => {
+test('toggling Object visibility flips it; re-toggling to the same value is a no-op', () => {
   const store = storeWithBackground();
   const added = addOverlay(store, 'id2');
-  const id = added.campaigns[0].scenes[0].overlays[0].id;
-  assert.equal(added.campaigns[0].scenes[0].overlays[0].locked, false, 'defaults unlocked');
+  const id = objectsOf(added)[0].id;
 
-  const locked = store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id, locked: true });
-  assert.equal(locked.campaigns[0].scenes[0].overlays[0].locked, true);
+  const hidden = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
+  assert.equal(objectsOf(hidden)[0].visible, false);
+  assert.equal(store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false }), null);
+  assert.equal(store.apply({ type: 'object/set-visible', id: 'id2', objectId: id }), null); // non-boolean
+});
+
+test('sharing an Object flips the axis; the Fog marker has no axes to flip', () => {
+  const store = storeWithBackground();
+  const added = addMeasurement(store, 'id2');
+  const id = objectsOf(added)[0].id;
+
+  const shared = store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: true });
+  assert.equal(objectsOf(shared)[0].shared, true);
+  assert.equal(store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: true }), null); // no-op
+  assert.equal(store.apply({ type: 'object/set-shared', id: 'id2', objectId: 'fog', shared: true }), null);
+  assert.equal(store.apply({ type: 'object/set-visible', id: 'id2', objectId: 'fog', visible: false }), null);
+  assert.equal(store.apply({ type: 'object/set-lock', id: 'id2', objectId: 'fog', locked: true }), null);
+});
+
+test('locking an Object persists the flag; re-locking to the same value is a no-op', () => {
+  const store = storeWithBackground();
+  const added = addOverlay(store, 'id2');
+  const id = objectsOf(added)[0].id;
+  assert.equal(objectsOf(added)[0].locked, false, 'defaults unlocked');
+
+  const locked = store.apply({ type: 'object/set-lock', id: 'id2', objectId: id, locked: true });
+  assert.equal(objectsOf(locked)[0].locked, true);
   // A move still applies while locked (the flag only gates the UI), and it keeps the lock.
-  const moved = store.apply({ type: 'overlay/update', id: 'id2', overlayId: id, patch: { x: 5 } });
-  assert.equal(moved.campaigns[0].scenes[0].overlays[0].locked, true, 'lock survives an update');
+  const moved = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { x: 5 } });
+  assert.equal(objectsOf(moved)[0].locked, true, 'lock survives an update');
 
-  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id, locked: true }), null); // no-op
-  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: id }), null); // non-boolean
-  assert.equal(store.apply({ type: 'overlay/set-lock', id: 'id2', overlayId: 'nope', locked: true }), null); // unknown
+  assert.equal(store.apply({ type: 'object/set-lock', id: 'id2', objectId: id, locked: true }), null); // no-op
+  assert.equal(store.apply({ type: 'object/set-lock', id: 'id2', objectId: id }), null); // non-boolean
+  assert.equal(store.apply({ type: 'object/set-lock', id: 'id2', objectId: 'nope', locked: true }), null); // unknown
 });
 
 test('locking the Camera persists per Scene; re-locking to the same value is a no-op', () => {
@@ -562,38 +667,102 @@ test('locking the Camera persists per Scene; re-locking to the same value is a n
   assert.equal(store.apply({ type: 'scene/set-camera-lock', id: 'ghost', locked: true }), null); // unknown scene
 });
 
-test('reordering overlays changes z-order (array order)', () => {
+test('reordering Objects changes z-order (array order)', () => {
   const store = storeWithBackground();
   addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
   addOverlay(store, 'id2', { w: 100, h: 100 }, 'b.png');
-  const before = store.getState().campaigns[0].scenes[0].overlays;
-  assert.deepEqual(before.map((o) => o.file), ['a.png', 'b.png']);
+  const before = store.getState().campaigns[0].scenes[0].objects;
+  assert.deepEqual(before.map((o) => o.file ?? o.type), ['a.png', 'b.png', 'fog']);
 
-  const state = store.apply({ type: 'overlay/reorder', id: 'id2', overlayId: before[0].id, toIndex: 1 });
-  assert.deepEqual(state.campaigns[0].scenes[0].overlays.map((o) => o.file), ['b.png', 'a.png']);
+  const state = store.apply({ type: 'object/reorder', id: 'id2', objectId: before[0].id, toIndex: 1 });
+  assert.deepEqual(
+    state.campaigns[0].scenes[0].objects.map((o) => o.file ?? o.type),
+    ['b.png', 'a.png', 'fog'],
+  );
   // A no-op move is ignored.
-  const same = store.getState().campaigns[0].scenes[0].overlays;
-  assert.equal(store.apply({ type: 'overlay/reorder', id: 'id2', overlayId: same[0].id, toIndex: 0 }), null);
+  const same = store.getState().campaigns[0].scenes[0].objects;
+  assert.equal(store.apply({ type: 'object/reorder', id: 'id2', objectId: same[0].id, toIndex: 0 }), null);
 });
 
-test('removing an overlay drops it from the Scene', () => {
+test('the Fog marker re-orders like any row, so Objects can sit above fog (ADR-0008)', () => {
+  const store = storeWithBackground();
+  addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
+  // Drag Fog below the overlay: the overlay now floats above fog on the Viewer.
+  const state = store.apply({ type: 'object/reorder', id: 'id2', objectId: 'fog', toIndex: 0 });
+  assert.deepEqual(
+    state.campaigns[0].scenes[0].objects.map((o) => o.file ?? o.type),
+    ['fog', 'a.png'],
+  );
+});
+
+test('removing an Object drops it from the Scene; the Fog marker never leaves', () => {
   const store = storeWithBackground();
   addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
   const two = addOverlay(store, 'id2', { w: 100, h: 100 }, 'b.png');
-  const [a, b] = two.campaigns[0].scenes[0].overlays;
+  const [a, b] = objectsOf(two);
 
-  const state = store.apply({ type: 'overlay/remove', id: 'id2', overlayId: a.id });
-  assert.deepEqual(state.campaigns[0].scenes[0].overlays.map((o) => o.id), [b.id]);
-  assert.equal(store.apply({ type: 'overlay/remove', id: 'id2', overlayId: 'ghost' }), null);
+  const state = store.apply({ type: 'object/remove', id: 'id2', objectId: a.id });
+  assert.deepEqual(objectsOf(state).map((o) => o.id), [b.id]);
+  assert.equal(store.apply({ type: 'object/remove', id: 'id2', objectId: 'ghost' }), null);
+  assert.equal(store.apply({ type: 'object/remove', id: 'id2', objectId: 'fog' }), null);
 });
 
-test('duplicating a scene carries its overlays to the copy', () => {
+test('duplicating a scene carries its Object stack to the copy', () => {
   const store = storeWithBackground();
   addOverlay(store, 'id2', { w: 100, h: 100 }, 'a.png');
+  addMeasurement(store, 'id2');
   const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
   const copy = state.campaigns[0].scenes[1];
-  assert.equal(copy.overlays.length, 1);
-  assert.equal(copy.overlays[0].file, 'a.png');
+  assert.deepEqual(copy.objects.map((o) => o.file ?? o.type), ['a.png', 'fog', 'measurement']);
+});
+
+test('a legacy library with overlays[] migrates on load and keeps working', () => {
+  // A pre-Objects save: overlays[], no objects[] — what an old library.json holds.
+  const legacy = {
+    campaigns: [
+      {
+        id: 'c1',
+        name: 'Old',
+        scenes: [
+          {
+            id: 's1',
+            name: 'Cave',
+            background: { file: 'bg.png', w: 1600, h: 1000, mime: 'image/png' },
+            camera: null,
+            cameraLocked: false,
+            grid: undefined,
+            overlays: [
+              { id: 'a', file: 'a.png', mime: 'image/png', x: 0, y: 0, w: 100, h: 100, visible: true },
+              { id: 'b', file: 'b.png', mime: 'image/png', x: 5, y: 5, w: 50, h: 50, visible: false, locked: true },
+            ],
+            fog: { file: null, w: 400, h: 250, rev: 0 },
+          },
+        ],
+      },
+    ],
+    presentedSceneId: 's1',
+    customColors: [],
+    rev: 9,
+  };
+  const store = new Store(legacy, { newId: () => 'id-x' });
+  const scene = store.getState().campaigns[0].scenes[0];
+  assert.equal('overlays' in scene, false, 'the old array is gone');
+  assert.deepEqual(scene.objects.map((o) => o.id), ['a', 'b', 'fog']);
+  assert.equal(scene.objects[0].shared, true, 'existing overlays stay on the players’ screen');
+  assert.equal(scene.objects[1].visible, false, 'play state survives');
+  assert.equal(scene.objects[1].locked, true);
+  // And the generalised messages act on the migrated stack.
+  const state = store.apply({ type: 'object/set-visible', id: 's1', objectId: 'b', visible: true });
+  assert.equal(state.campaigns[0].scenes[0].objects[1].visible, true);
+});
+
+test('a stored measurement reads its size through the Grid scale (size-in-feet)', () => {
+  const store = storeWithBackground();
+  // The default Grid is 70 px per 5 ft cell; a 350 px ruler is 25 ft.
+  const state = addMeasurement(store, 'id2', { origin: { x: 0, y: 0 }, end: { x: 350, y: 0 } });
+  const scene = state.campaigns[0].scenes[0];
+  const m = scene.objects.find((o) => o.type === 'measurement');
+  assert.equal(measurementFeet(scene.grid, m), 25);
 });
 
 // --- Presenting -------------------------------------------------------------
