@@ -633,6 +633,15 @@ function sceneTabBody(scene, campaign) {
           ${bg ? 'Replace background' : 'Set background'}
         </button>
       </div>
+      ${
+        bg
+          ? `<div class="bg-rotate" role="group" aria-label="Rotate background">
+               <span class="muted">Rotate</span>
+               <button class="btn btn--ghost btn--icon" data-action="rotate-bg-ccw" title="Rotate 90° left" aria-label="Rotate background 90° left">⟲</button>
+               <button class="btn btn--ghost btn--icon" data-action="rotate-bg-cw" title="Rotate 90° right" aria-label="Rotate background 90° right">⟳</button>
+             </div>`
+          : ''
+      }
       <label class="scene-head-lock">
         <span class="switch">
           <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
@@ -675,7 +684,7 @@ function sceneIdentity(scene) {
 // ancestor) since the background button sits inside a tab body.
 inspectorEl.addEventListener('click', async (e) => {
   const actionEl = e.target.closest(
-    '[data-action="scene-rename"], [data-action="scene-duplicate"], [data-action="scene-delete"], [data-action="pick-bg"], [data-action="replace-bg"]',
+    '[data-action="scene-rename"], [data-action="scene-duplicate"], [data-action="scene-delete"], [data-action="pick-bg"], [data-action="replace-bg"], [data-action="rotate-bg-cw"], [data-action="rotate-bg-ccw"]',
   );
   if (!actionEl) return;
   const { action, id } = actionEl.dataset;
@@ -683,6 +692,12 @@ inspectorEl.addEventListener('click', async (e) => {
     case 'pick-bg':
     case 'replace-bg':
       filePicker.click();
+      break;
+    case 'rotate-bg-cw':
+      rotateBackground(editingSceneId, 'cw');
+      break;
+    case 'rotate-bg-ccw':
+      rotateBackground(editingSceneId, 'ccw');
       break;
     case 'scene-rename': {
       const name = await promptDialog({
@@ -1562,6 +1577,52 @@ async function uploadBackground(sceneId, file) {
     body: file,
   });
   // No local state change: the server's broadcast re-renders the stage/thumb.
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+// Rotate the Scene's background 90° (the pixels themselves, so Scene Space swaps to
+// match). The browser re-encodes the rotated image and re-POSTs it as the background,
+// reusing the upload path — so the server resizes the Fog mask and re-clamps the
+// Camera to the new dimensions for free (like any Replace). Overlays keep their
+// Scene-Space placement, as they do on any background swap.
+async function rotateBackground(sceneId, dir) {
+  const found = findScene(sceneId);
+  const bg = found?.scene.background;
+  if (!bg) return;
+  let img;
+  try {
+    img = await loadImage(bgUrl(found.campaign.id, sceneId, bg.file));
+  } catch {
+    return;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = bg.h; // dimensions swap on a 90° turn
+  canvas.height = bg.w;
+  const ctx = canvas.getContext('2d');
+  if (dir === 'cw') {
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+  } else {
+    ctx.translate(0, canvas.height);
+    ctx.rotate(-Math.PI / 2);
+  }
+  ctx.drawImage(img, 0, 0);
+  const type = bg.mime && bg.mime.startsWith('image/') ? bg.mime : 'image/png';
+  const blob = await new Promise((res) => canvas.toBlob(res, type));
+  if (!blob) return;
+  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/background?w=${canvas.width}&h=${canvas.height}`, {
+    method: 'POST',
+    headers: { 'Content-Type': blob.type || type },
+    body: blob,
+  });
 }
 
 // Add an Overlay image to the Presented Scene. Like a background, the bytes POST

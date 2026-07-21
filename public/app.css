@@ -2400,3 +2400,19 @@ body.viewer {
 .measure.is-selected {
   filter: drop-shadow(0 0 6px oklch(1 0 0 / 0.55));
 }
+
+/* --- Background rotate ------------------------------------------------------- */
+
+.bg-rotate {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+}
+.bg-rotate .btn--icon {
+  font-size: 16px;
+  color: var(--ink-muted);
+}
+.bg-rotate .btn--icon:hover {
+  color: var(--ink);
+}
