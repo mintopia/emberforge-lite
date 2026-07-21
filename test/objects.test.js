@@ -35,6 +35,7 @@ test('an overlay Object keeps its geometry and gains the common axes', () => {
   assert.deepEqual(o, {
     id: 'o1',
     type: 'overlay',
+    name: '',
     visible: true,
     shared: false,
     locked: false,
@@ -62,6 +63,7 @@ test('a measurement Object keeps shape geometry and its highlight flag', () => {
   assert.deepEqual(m, {
     id: 'm1',
     type: 'measurement',
+    name: '',
     visible: true,
     shared: true,
     locked: false,
@@ -128,6 +130,14 @@ test('a text Object keeps its words, box and formatting through the gate (ticket
   assert.equal(t.shared, true);
   assert.equal(t.visible, true);
   assert.equal(t.locked, false);
+});
+
+test('an Object keeps the DM’s own name through the gate; junk clears it', () => {
+  const named = normalizeObject({ type: 'drawing', name: '  North wall  ' });
+  assert.equal(named.name, 'North wall', 'trimmed');
+  assert.equal(normalizeObject({ type: 'overlay' }).name, '', 'unnamed by default');
+  assert.equal(normalizeObject({ type: 'overlay', name: 42 }).name, '', 'a non-string clears');
+  assert.equal(normalizeObject({ type: 'overlay', name: 'x'.repeat(200) }).name.length, 80, 'capped');
 });
 
 test('a drawing Object keeps its strokes and style through the gate (ticket 05)', () => {

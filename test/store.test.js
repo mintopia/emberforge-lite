@@ -713,6 +713,25 @@ test('updating a Drawing replaces strokes and restyles through the gate', () => 
   assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
 });
 
+test('object/rename sets the DM’s label; empty clears it; a no-op returns null', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addDrawing(store, 'id2'))[0].id;
+
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: '  North wall  ' });
+  assert.equal(objectsOf(named)[0].name, 'North wall', 'trimmed through the gate');
+
+  // Re-sending the same name changes nothing.
+  assert.equal(store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'North wall' }), null);
+  // A non-string name never lands.
+  assert.equal(store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 42 }), null);
+  // An unknown id (or the Fog marker) is ignored.
+  assert.equal(store.apply({ type: 'object/rename', id: 'id2', objectId: 'nope', name: 'x' }), null);
+  assert.equal(store.apply({ type: 'object/rename', id: 'id2', objectId: 'fog', name: 'x' }), null);
+
+  const cleared = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: '' });
+  assert.equal(objectsOf(cleared)[0].name, '', 'an empty name restores the derived default');
+});
+
 test('updating opacity persists for Texts and overlays, clamped to 0..1', () => {
   const store = storeWithBackground();
   const tId = objectsOf(addText(store, 'id2'))[0].id;

@@ -4,7 +4,7 @@
 // overlays[] → objects[] migration.
 //
 // A Scene's content is one ordered array of typed Objects (ADR-0007):
-//   { id, type: overlay|measurement|text|drawing, visible, shared, locked, …typeSpecific }
+//   { id, type: overlay|measurement|text|drawing, name, visible, shared, locked, …typeSpecific }
 // Array order is the z-order (earlier paints underneath). Every Object carries
 // two independent axes — `visible` (off ⇒ hidden on the DM View and the Viewer
 // alike) and `shared` (off ⇒ the Viewer never sees it) — plus `locked`, the
@@ -82,7 +82,9 @@ export const OBJECT_TYPES = Object.keys(GEOMETRY);
 // stored or rendered Object passes through. Common axes default visible-on,
 // not-shared (a new Object is composed privately, then revealed — ADR-0007)
 // and unlocked; an unknown type falls back to overlay, like the shape cores'
-// own fallbacks.
+// own fallbacks. `name` is the DM's own label for the object list — empty
+// means unnamed (the list derives a per-type default), capped so a stray
+// message can't wedge an essay into every row.
 export function normalizeObject(obj) {
   const o = obj && typeof obj === 'object' ? obj : {};
   if (isFogLayer(o)) return fogLayer();
@@ -90,6 +92,7 @@ export function normalizeObject(obj) {
   return {
     id: o.id,
     type,
+    name: typeof o.name === 'string' ? o.name.trim().slice(0, 80) : '',
     visible: o.visible !== false,
     shared: o.shared === true,
     locked: o.locked === true,

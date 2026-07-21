@@ -129,6 +129,21 @@ function pruneSelection() {
 function shapeLabel(shape) {
   return shape[0].toUpperCase() + shape.slice(1);
 }
+// An Object's display name: the DM's own label when one is set (click the name
+// on its list row to edit it), else the type's derived default — a Text is
+// named by its words (the vector-tool idiom), clipped to fit. Shared by the
+// list rows and the selection panels' headers, so a renamed Object reads the
+// same everywhere.
+function objectDisplayName(o) {
+  if (o.name) return o.name;
+  if (o.type === 'overlay') return 'Overlay';
+  if (o.type === 'text') {
+    const words = o.text.length > 18 ? `${o.text.slice(0, 18)}…` : o.text;
+    return words || 'Text';
+  }
+  if (o.type === 'drawing') return 'Drawing';
+  return shapeLabel(o.shape);
+}
 
 let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
@@ -983,7 +998,7 @@ function overlaySelectionBody(scene, campaign) {
     <div class="inspector-body">
       <div class="sel-focus">
         <span class="obj-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')"></span>
-        <span class="sel-focus-name">Overlay</span>
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
         ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
       <p class="insp-sub">Drag it on the map to move it, its handles to scale. Show/hide and sharing live on its row in the list below.</p>
@@ -1110,23 +1125,13 @@ function objectRowHtml({ entry }, scene, campaign) {
         : o.type === 'drawing'
           ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
           : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
-  // A Text row is named by its words (the vector-tool idiom), clipped to fit.
-  const textName = o.type === 'text' ? (o.text.length > 18 ? `${o.text.slice(0, 18)}…` : o.text) : '';
-  const name =
-    o.type === 'overlay'
-      ? 'Overlay'
-      : o.type === 'text'
-        ? esc(textName || 'Text')
-        : o.type === 'drawing'
-          ? 'Drawing'
-          : shapeLabel(o.shape);
   return `
     <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
          role="button" aria-pressed="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${glyph}
-      <span class="obj-name">${name}</span>
+      <span class="obj-name" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span>
       <span class="obj-actions">
         <button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
@@ -1169,7 +1174,7 @@ function measureSelectionBody(scene) {
   return `
     <div class="inspector-body">
       <div class="sel-focus">
-        <span class="sel-focus-name">${shapeLabel(m.shape)}</span>
+        <span class="sel-focus-name">${esc(objectDisplayName(m))}</span>
         <span class="mono sel-focus-size">${feet} ${grid.unit}</span>
         ${m.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
@@ -1355,13 +1360,6 @@ function sceneTabBody(scene, campaign) {
              </div>`
           : ''
       }
-      <label class="scene-head-lock">
-        <span class="switch">
-          <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-        </span>
-        <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
-      </label>
       <p class="hint grid-hint">${
         bg
           ? 'Drop an image on the stage to replace the background — its pixel size sets Scene Space. Grab the Camera with the Select tool to frame the Viewer.'
@@ -1439,13 +1437,8 @@ inspectorEl.addEventListener('click', async (e) => {
   }
 });
 
-inspectorEl.addEventListener('change', (e) => {
-  const lock = e.target.closest('[data-camera-lock]');
-  if (!lock || !editingSceneId) return;
-  // Persist the Camera lock; the server's echo repaints the frame with/without
-  // handles, like every other Scene edit.
-  sync.send({ type: 'scene/set-camera-lock', id: editingSceneId, locked: lock.checked });
-});
+// (The Camera lock lives on the Camera's pinned object-list row — its padlock
+// sends scene/set-camera-lock; the Scene config tab no longer duplicates it.)
 
 // The canvas tools, in rail/keyboard order. Each is a way a pointer acts on the
 // map, with a mnemonic hotkey and a glyph. `group` clusters related tools (a hair
@@ -1919,7 +1912,7 @@ function textSelectionBody() {
   return `
     <div class="inspector-body">
       <div class="sel-focus">
-        <span class="sel-focus-name">Text</span>
+        <span class="sel-focus-name">${esc(objectDisplayName(t))}</span>
         ${t.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
       <p class="insp-sub">Double-click it on the map to edit the words. Corners scale the letters; side handles set where they wrap.</p>
@@ -2034,7 +2027,7 @@ function drawingSelectionBody() {
   return `
     <div class="inspector-body">
       <div class="sel-focus">
-        <span class="sel-focus-name">Drawing</span>
+        <span class="sel-focus-name">${esc(objectDisplayName(d))}</span>
         ${d.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
       <p class="insp-sub">Drag it on the map to move it; its corner handles scale the whole path, thickness and all.</p>
@@ -2406,9 +2399,55 @@ inspectorEl.addEventListener('click', (e) => {
     selectCamera();
     return;
   }
+  const rename = e.target.closest('[data-obj-rename]');
+  if (rename) {
+    beginObjectRename(rename); // the name click edits — it never selects the row
+    return;
+  }
   const row = e.target.closest('[data-obj-select]');
   if (row) selectObjectRow(row.dataset.objSelect, e.shiftKey);
 });
+
+// Click a row's name to rename it in place: the name span becomes an edit box
+// right there in the row. Enter or clicking away commits (object/rename — the
+// echo repaints every window), Esc cancels, and clearing the box restores the
+// type's derived default name. The row's drag is parked while editing so
+// selecting text can't start a reorder.
+function beginObjectRename(span) {
+  const id = span.dataset.objRename;
+  const o = findObject(id);
+  if (!o) return;
+  const row = span.closest('.obj-row');
+  if (row) row.draggable = false;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'obj-name-input';
+  input.maxLength = 80;
+  input.value = o.name || '';
+  input.placeholder = objectDisplayName({ ...o, name: '' });
+  input.setAttribute('aria-label', 'Object name');
+  let done = false; // finish() runs once — removing the input fires its blur
+  const finish = (commit) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    if (commit && name !== (o.name || '')) sendObject({ type: 'object/rename', objectId: id, name });
+    renderInspector(); // restore the row now; a real change re-renders on the echo too
+  };
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.stopPropagation(); // this Esc closes the edit box, not the selection
+      finish(false);
+    }
+  });
+  span.replaceWith(input);
+  input.focus();
+  input.select();
+}
 
 // Selecting from the list lands on the neutral pointer with that Object picked
 // (tool and selection are mutually exclusive) — and it's the one way a locked

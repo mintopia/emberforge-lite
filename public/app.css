@@ -1432,6 +1432,29 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Clicking the name renames it in place — a text cursor and a faint underline
+   on hover mark the affordance without shouting on every row. */
+.obj-name[data-obj-rename] {
+  cursor: text;
+}
+.obj-name[data-obj-rename]:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--ink-faint);
+  text-underline-offset: 2px;
+}
+/* The in-row rename box: the name span swapped for an input that keeps the
+   row's type and footprint, marked as editable by the usual focus ring. */
+.obj-name-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 0 4px;
+  margin: -1px 0;
+}
 
 .obj-actions {
   display: flex;
@@ -2362,17 +2385,6 @@ body.viewer {
 .scene-head-bgbtn {
   flex: 1;
 }
-.scene-head-lock {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  cursor: pointer;
-}
-.scene-head-lock-label {
-  font-size: var(--text-sm);
-  color: var(--ink);
-}
-
 /* A locked Camera: dimmed, dashed frame, no grab cursor. */
 .camera.is-locked {
   cursor: default;

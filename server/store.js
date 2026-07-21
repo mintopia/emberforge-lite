@@ -522,6 +522,27 @@ export class Store {
         // Edit-only, so it never reaches the Viewer's rendering.
         return this.#setObjectFlag(message, 'locked', message.locked);
 
+      case 'object/rename': {
+        // The DM's own label for an object-list row. An empty (or whitespace)
+        // name clears back to the list's derived per-type default; trimming
+        // and the length cap live in the normalizeObject gate. The Fog marker
+        // is skipped — it carries no name (ADR-0008).
+        if (typeof message.name !== 'string') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const objects = found.scene.objects ?? [];
+        const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
+        if (oi === -1) return null;
+        const current = normalizeObject(objects[oi]);
+        const object = normalizeObject({ ...current, name: message.name });
+        if (object.name === current.name) return null;
+        const nextObjects = objects.slice();
+        nextObjects[oi] = object;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
       case 'object/reorder': {
         // Change z-order by moving an entry within the Scene's stack (earlier =
         // underneath). The Fog marker rides the same message — dragging Fog up or
