@@ -672,8 +672,8 @@ function pingItemsSvg() {
 // Viewer). States echo the row/handle signal language: off dims and hollows
 // the flame, DM-only wears the violet signal, hidden ghosts only while Select
 // (or the Light tool) could act on it. The selected Light also wears its
-// radius ring, with a grip on the ring's east point to resize (Select only,
-// never on a locked one — the overlay-handle rule).
+// radius ring, with a grip on the ring's east point to resize (Select or the
+// Light tool, never on a locked one — the overlay-handle rule).
 function lightMarkerLayer(scene) {
   const bg = scene.background;
   const grid = normalizeGrid(scene.grid);
@@ -1038,7 +1038,11 @@ function contextSection(scene, campaign) {
   if (isMeasureTool()) return measureBody(scene);
   if (isTextTool()) return textBody(scene);
   if (isDrawTool()) return drawBody(scene);
-  if (isLightTool()) return lightBody(scene);
+  if (isLightTool()) {
+    // The Light tool can pick its own markers (ticket 06), so a picked Light's
+    // config wins over the tool defaults — the Select-tool rule, in-tool.
+    return singleSelected()?.type === 'light' ? lightSelectionBody(scene) : lightBody(scene);
+  }
   if (activeTool === 'ping') return pingBody(scene);
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
@@ -2357,7 +2361,7 @@ function lightBody(scene) {
   const unit = normalizeGrid(scene.grid).unit;
   return `
     <div class="inspector-body">
-      <p class="insp-sub">The <b>Light</b> tool is active — click the map to place a Light there. New Lights are on and shared; switch one off or retune it by selecting it.</p>
+      <p class="insp-sub">The <b>Light</b> tool is active — click the map to place a Light there, or click a Light's marker to pick it instead. New Lights are on and shared.</p>
       ${lightFormatFields(normalizeLight(lightTool), unit)}
       <p class="hint grid-hint">${
         scene.background
@@ -4141,7 +4145,7 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && isSelectTool() && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
@@ -4997,6 +5001,9 @@ window.addEventListener('keydown', (e) => {
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isLightTool() || isPanGesture(e)) return;
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
+  // A press on an existing Light's marker or ring grip picks/drags it instead
+  // of stacking a new Light on top (ticket 06) — the handler below takes it.
+  if (e.target.closest('[data-light-marker], [data-light-grip]')) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const scene = editingScene()?.scene;
@@ -5006,6 +5013,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     return; // only the map surface places a Light
   }
   e.preventDefault();
+  if (selection.size) clearSelection(); // placing on empty map drops a stale pick (the echo repaints)
   const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
   const { color, intensity, radius, falloff, flicker, animation, speed } = lightTool;
   sendObject({
@@ -5014,13 +5022,14 @@ stageEl.addEventListener('pointerdown', (e) => {
   });
 });
 
-// Grab a Light under Select: its marker moves it, the radius grip on its ring
-// resizes it — both live (marker/ring/glow repaint in place, rAF-coalesced
-// object/update stream), the measureMove idiom. Shift-click toggles the marker
-// in a multi-selection instead of dragging. A locked Light is row-pick only —
-// its marker is pointer-inert (CSS), like a locked overlay's frame.
+// Grab a Light under Select or the Light tool (ticket 06): its marker moves
+// it, the radius grip on its ring resizes it — both live (marker/ring/glow
+// repaint in place, rAF-coalesced object/update stream), the measureMove
+// idiom. Shift-click toggles the marker in a multi-selection instead of
+// dragging. A locked Light is row-pick only — its marker is pointer-inert
+// (CSS), like a locked overlay's frame.
 stageEl.addEventListener('pointerdown', (e) => {
-  if (!isSelectTool() || isPanGesture(e)) return;
+  if (!(isSelectTool() || isLightTool()) || isPanGesture(e)) return;
   const grip = e.target.closest('[data-light-grip]');
   const marker = grip ? null : e.target.closest('[data-light-marker]');
   if (!grip && !marker) return;

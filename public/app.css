@@ -1112,6 +1112,12 @@ body {
 .is-select .light-marker {
   pointer-events: auto;
 }
+/* The Light tool picks its own markers too (ticket 06) — a press on the icon
+   selects/drags the Light instead of stacking a new one on top. Only the
+   marker takes the pointer; the radius stays a placement surface. */
+.is-light-edit .light-marker {
+  pointer-events: auto;
+}
 .light-marker.is-locked {
   pointer-events: none;
 }
