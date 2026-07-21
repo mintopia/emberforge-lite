@@ -62,6 +62,26 @@ All colors are OKLCH so lightness is perceptually even across the ramp.
 | `--live-tint` | `live / 0.16` | Backgrounds for shared/live chips & fills |
 | `--live-glow` | `live / 0.45` | Glow on live elements |
 
+### Violet — "DM-only / for your eyes" (the second signal)
+
+Azure means *shared to players*; violet is its deliberate counterpart — *DM-only*, the
+thing players can't see. It is the one colour that reads as "yours, not theirs," so it
+never decorates and never competes with ember (brand/selection) or the semantics.
+
+| Token | OKLCH | Role |
+|---|---|---|
+| `--dm` | `0.72 0.16 305` | DM-only Measurements, DM-only signal on object rows/handles |
+| `--dm-tint` | `dm / 0.16` | Backgrounds for DM-only chips & fills |
+| `--dm-glow` | `dm / 0.45` | Glow on DM-only elements |
+
+Every persisted **Object** carries two axes — **Visible** and **Shared** — surfaced in
+the object list and on the canvas:
+- **Hidden** — gone from both DM View and Viewer.
+- **Visible + Shared** — rendered normally on both; azure signal on its row.
+- **Visible + DM-only** — the Viewer never sees it; the DM sees it **semi-opaque**, *except*
+  a **Measurement**, which stays full-strength and switches to `--dm` violet (a ruler you
+  can't read is useless). DM-only shows the violet signal on its row.
+
 ### Semantic & fog
 
 `--success 0.78 0.14 155` · `--warning 0.82 0.135 85` · `--danger 0.68 0.175 25`.
@@ -132,11 +152,24 @@ Semantic, never arbitrary: `--z-canvas 0` → `controls 10` → `panel 20` →
   52px top bar spanning the top. The tool palette is a **floating rail** docked
   to the stage's inner-left edge (Figma/Excalidraw idiom), so tools sit over the
   canvas they act on. A contextual toolbar (top) and status strip (bottom) float
-  over the stage. The inspector is **contextual**: it swaps its panel to match
-  the active tool (`inspector[data-tool="…"]`).
+  over the stage. The inspector is **contextual**. Config is the one exception —
+  a tabbed multi-panel (Scene / Grid). Every other (non-config) mode is a
+  two-part panel: a **context section** on top + an **object-list accordion**
+  below. Tool and selection are mutually exclusive, so the context section shows
+  exactly one thing — the active creation/brush tool's settings, or the selected
+  Object's config, or nothing (neutral pointer, no selection). The object list is
+  the vector-tool layer list: one draggable row per Object (plus the pinned
+  Camera row at top and the Fog row in place), each with an eye (visible), a
+  padlock (locked), and the azure/violet shared signal. Selected Objects get a
+  clear outline + drag/resize handles on the canvas; Locked Objects are pickable
+  only from their row.
 - **The stage is a stack of layers** in Scene Space, bottom to top: map →
-  overlays → grid → fog → ephemeral (measurements, pings) → camera frame. Each
-  layer is an SVG with `viewBox="0 0 1600 1000"` so it scales with the frame.
+  Objects-below-fog → **fog** → Objects-above-fog → grid → ephemeral pings →
+  camera frame. The Object band (Overlays, Text, Drawings, Measurements) is one
+  reorderable z-stack that Fog sits inside as a movable layer; the DM drags
+  things above or below Fog to control what it hides. Pings stay ephemeral above
+  the lot; the camera frame is DM-only edit chrome pinned on top. Each layer is
+  an SVG with `viewBox="0 0 1600 1000"` so it scales with the frame.
 - **Viewer** — a pure output surface. No chrome, no controls, `cursor: none`. It
   renders **exactly the Camera crop** by giving every layer the same
   `viewBox="<cam x y w h>"`, so cropping is declarative and identical across

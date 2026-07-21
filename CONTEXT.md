@@ -21,8 +21,16 @@ A named collection of Scenes belonging to one game. The top level of the library
 _Avoid_: game, project, folder
 
 **Scene**:
-A single prepared map belonging to a Campaign: one background image, zero or more overlay images, a grid, and a fog mask. The unit the DM creates, edits, and presents.
+A single prepared map belonging to a Campaign: one background image, a grid, and an ordered stack of Objects (Overlays, Text, Drawings, Measurements) interleaved with the Fog layer. The unit the DM creates, edits, and presents.
 _Avoid_: map, board, level
+
+**Object**:
+A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, or a Measurement. Every Object carries the same two independent axes and a lock, whatever its type:
+- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer.
+- **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal.
+- **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list.
+The Fog is a layer in the same stack but is not an Object: it can't be hidden, locked, or shared, only re-ordered.
+_Avoid_: item, element, shape, entity
 
 **Scene Space**:
 The coordinate system for a Scene, defined as the background image's native pixel dimensions. Overlays, the grid, the fog mask, and the Camera are all expressed in these pixels; the Camera is bounded within them.
@@ -33,15 +41,23 @@ The cell overlay on a Scene. Square or hex (hex carries an orientation); configu
 _Avoid_: mesh, tiles, squares
 
 **Fog**:
-A freeform raster mask over a Scene's Scene Space that hides map areas. The DM paints it with reveal and hide brushes of varying size; brush edges have a short soft falloff. Stored per Scene as a reduced-resolution 8-bit PNG. The DM sees hidden areas as a translucent tint (so they can prep through it); the Viewer renders hidden areas as solid black.
+A freeform raster mask over a Scene's Scene Space that hides map areas. The DM paints it with reveal and hide brushes of varying size; brush edges have a short soft falloff. Stored per Scene as a reduced-resolution 8-bit PNG. The DM sees hidden areas as a translucent tint (so they can prep through it); the Viewer renders hidden areas as solid black. Fog is a single layer positioned within the Scene's Object stack: Objects below it are occluded by fog on the Viewer, Objects above it float over fog — so dragging Fog up or down in the object list is how the DM controls what fog hides. Fog itself is never hidden, locked, or shared.
 _Avoid_: fog of war (in code), mask (ambiguous), cover
 
 **Overlay**:
-An image layered on the background within Scene Space. Positioned, scaled, and z-ordered by the DM at edit time. During play the DM only toggles its visibility, which broadcasts to the Viewer — overlays are never dragged or repositioned live.
+An Object whose content is an image layered on the background within Scene Space. Positioned, scaled, and z-ordered by the DM at edit time. Like every Object it carries Visible, Shared, and Locked; a Shared, visible Overlay appears on the Viewer.
 _Avoid_: token, sprite, layer
 
+**Text**:
+An Object that renders a run of words on the map in Scene Space. The DM types the words in place and formats them (font, fill, outline, size, alignment, weight). Sized and z-ordered like any Object; Shared Text appears to players.
+_Avoid_: label, caption, note, annotation
+
+**Drawing**:
+An Object made of freehand strokes the DM draws in Scene Space with a chosen colour and thickness. One Drawing collects every stroke made in a single drawing pass; z-ordered, movable, and scalable like any Object; a Shared Drawing appears to players.
+_Avoid_: sketch, scribble, ink, annotation
+
 **Measurement**:
-An ephemeral distance/area shape the DM draws in Scene Space (e.g. ruler, cone, square), sized in real-world distance via the Grid scale. Each instance is either DM-only or shared to the Viewer, chosen as it's drawn. Never persisted; cleared on scene change.
+An Object that reports a distance or area the DM lays out in Scene Space (ruler, cone, circle, square), sized in real-world distance via the Grid scale (a 30 ft cone is really 30 ft on this map). Persisted and z-ordered like any Object. Its Shared axis is what the azure/DM signal was built for: a Shared Measurement shows on the Viewer in the Shared colour, a DM-only one shows only to the DM in the DM signal colour (a Measurement never dims when DM-only — it changes colour instead).
 _Avoid_: template, annotation, ruler (that's one kind)
 
 **Ping**:
