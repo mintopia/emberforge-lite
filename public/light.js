@@ -32,6 +32,20 @@ const MIN_RADIUS_FT = 1; // below a foot a light is an invisible, unpickable poi
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
+// Preset rigs — the table's vocabulary for a light, one click instead of six
+// knobs. Each is a complete emission slice (colour, intensity, radius-in-feet,
+// falloff, flicker, animation, speed), so applying one fully replaces whatever
+// was dialled in before. Radii follow the rulebook where one exists (candle 5,
+// torch 20, lamp 15, hooded lantern 30).
+export const LIGHT_PRESETS = [
+  { id: 'candle', label: 'Candle', color: '#ffd08a', intensity: 0.65, radius: 5, falloff: 0.6, flicker: true, animation: 'none', speed: 0.5 },
+  { id: 'torch', label: 'Torch', color: '#ff9a3c', intensity: 1, radius: 20, falloff: 0.5, flicker: true, animation: 'none', speed: 0.5 },
+  { id: 'lamp', label: 'Lamp', color: '#ffc46b', intensity: 0.9, radius: 15, falloff: 0.4, flicker: false, animation: 'none', speed: 0.5 },
+  { id: 'lantern', label: 'Lantern', color: '#ffd08a', intensity: 1, radius: 30, falloff: 0.5, flicker: false, animation: 'none', speed: 0.5 },
+  { id: 'campfire', label: 'Campfire', color: '#ff7a2f', intensity: 1, radius: 25, falloff: 0.65, flicker: true, animation: 'none', speed: 0.6 },
+  { id: 'moonbeam', label: 'Moonbeam', color: '#9fc4ff', intensity: 0.6, radius: 15, falloff: 0.7, flicker: false, animation: 'none', speed: 0.5 },
+];
+
 function num(value, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
@@ -268,8 +282,10 @@ export function lightAtTime(light, seconds) {
     intensity *= 0.7 + 0.3 * w;
     radius *= 0.92 + 0.08 * w;
   } else if (l.animation === 'colour-wave') {
-    // The hue cycles ±60° around the base colour.
-    color = shiftHue(color, 60 * Math.sin(TAU * (t * rate(l.speed, 0.25) + phase)));
+    // The hue laps the whole wheel, returning to the base colour each cycle
+    // (~9 s at half speed) — saturation and lightness stay the light's own.
+    const lap = (t * rate(l.speed, 0.1) + phase) % 1;
+    color = shiftHue(color, 360 * lap);
   } else if (l.animation === 'ripple') {
     // Rings of brightness radiate outward: the falloff envelope, modulated by
     // a sine travelling along the radius, sampled into a dense stop list.

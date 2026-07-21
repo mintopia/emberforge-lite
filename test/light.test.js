@@ -19,6 +19,7 @@ import {
   lightAnimates,
   lightAtTime,
   LIGHT_ANIMATIONS,
+  LIGHT_PRESETS,
   DEFAULT_LIGHT_COLOR,
   DEFAULT_LIGHT_RADIUS_FT,
   DEFAULT_LIGHT_FALLOFF,
@@ -257,4 +258,29 @@ test('wave carries band parameters; colour-wave stays a valid hex around the bas
   assert.match(c.color, /^#[0-9a-f]{6}$/);
   // Grey has no hue to cycle — it must hold rather than wobble.
   assert.equal(lightAtTime({ id: 'g', color: '#888888', animation: 'colour-wave' }, 2).color, '#888888');
+});
+
+// --- presets & full-wheel colour-wave (polish pass) --------------------------
+
+test('every preset is a complete emission slice that survives the gate untouched', () => {
+  assert.ok(LIGHT_PRESETS.length >= 4);
+  for (const p of LIGHT_PRESETS) {
+    const l = normalizeLight(p);
+    for (const k of ['color', 'intensity', 'radius', 'falloff', 'flicker', 'animation', 'speed']) {
+      assert.equal(l[k], p[k], `${p.id}.${k} round-trips`);
+    }
+    assert.ok(p.label && p.id, 'chip needs an id and a label');
+  }
+});
+
+test('colour-wave laps the whole hue wheel, not a wobble around the base', () => {
+  const red = { id: 'cw', color: '#ff0000', animation: 'colour-wave', speed: 0.5 };
+  let greenish = false;
+  let blueish = false;
+  for (let t = 0; t < 9; t += 0.4) {
+    const { r, g, b } = hexToRgb(lightAtTime(red, t).color);
+    if (g > r && g > b) greenish = true;
+    if (b > r && b > g) blueish = true;
+  }
+  assert.ok(greenish && blueish, 'a red light passes through green and blue in one lap');
 });

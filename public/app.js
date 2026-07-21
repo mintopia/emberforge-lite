@@ -8,7 +8,7 @@ import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
-import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS } from './light.js';
+import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
@@ -1019,7 +1019,12 @@ function renderInspector() {
 
 function inspectorBody(scene, campaign) {
   if (activeTool === 'config') {
-    const tab = configTab === 'grid' ? gridBody(normalizeGrid(scene.grid), scene) : sceneTabBody(scene, campaign);
+    const tab =
+      configTab === 'grid'
+        ? gridBody(normalizeGrid(scene.grid), scene)
+        : configTab === 'lighting'
+          ? lightingTabBody(scene)
+          : sceneTabBody(scene, campaign);
     return sceneIdentity(scene) + configTabs() + tab;
   }
   return contextSection(scene, campaign) + objectListSection(scene, campaign);
@@ -1405,13 +1410,13 @@ function measurementEndForSize(m, units, grid) {
   return { x: m.origin.x + ux * px, y: m.origin.y + uy * px };
 }
 
-// Config's two tabs. `configTab` is view-local; the click handler swaps it.
-let configTab = 'scene'; // 'scene' | 'grid'
+// Config's tabs. `configTab` is view-local; the click handler swaps it.
+let configTab = 'scene'; // 'scene' | 'grid' | 'lighting'
 function configTabs() {
   const tab = (id, label) =>
     `<button type="button" role="tab" class="insp-tab${configTab === id ? ' is-on' : ''}"
        data-config-tab="${id}" aria-selected="${configTab === id}">${label}</button>`;
-  return `<div class="insp-tabs" role="tablist" aria-label="Scene settings">${tab('scene', 'Scene')}${tab('grid', 'Grid')}</div>`;
+  return `<div class="insp-tabs" role="tablist" aria-label="Scene settings">${tab('scene', 'Scene')}${tab('grid', 'Grid')}${tab('lighting', 'Lighting')}</div>`;
 }
 inspectorEl.addEventListener('click', (e) => {
   const t = e.target.closest('[data-config-tab]');
@@ -1451,31 +1456,24 @@ function sceneTabBody(scene, campaign) {
           ? 'Drop an image on the stage to replace the background — its pixel size sets Scene Space. Grab the Camera with the Select tool to frame the Viewer.'
           : 'Drop an image on the stage or use the button; its pixel size sets this Scene’s Space.'
       }</p>
-      ${ambientLightFields(scene)}
     </div>`;
 }
 
-// The Scene tab's Ambient Light block (ADR-0009): Light Level (brightness) and
-// Colour (steel-blue = moonlight), persisted per Scene through
-// scene/set-lighting; plus the view-local full-darkness preview — the DM View
-// floors darkness so the map stays workable, and this switch shows the honest
-// Viewer levels instead (never persisted or synced).
-function ambientLightFields(scene) {
+// The Config "Lighting" tab: the Scene's Ambient Light (ADR-0009) — Light
+// Level (brightness) and Colour (steel-blue = moonlight), persisted per Scene
+// through scene/set-lighting. The full-darkness preview is a status-bar
+// toggle, not a setting: it's a view mode, like zoom.
+function lightingTabBody(scene) {
   const lighting = normalizeLighting(scene.lighting);
   return `
-    <span class="field-label ambient-head">Ambient Light</span>
-    <div class="field-group">
-      ${pxRange('ambient-level', 'Light Level', 'ambient-level', Math.round(lighting.level * 100), 0, 100, { attr: 'ambient-range', unit: '%' })}
-      ${swatchPicker('Colour', 'ambient', lighting.color)}
-      <label class="field field--row switch-field">
-        <span class="field-label">Preview darkness <span class="muted">— the Viewer’s honest levels</span></span>
-        <span class="switch">
-          <input type="checkbox"${lightPreview ? ' checked' : ''} data-light-preview />
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-        </span>
-      </label>
-    </div>
-    <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — the map here stays readable; the Viewer goes honestly dark.</p>`;
+    <div class="inspector-body">
+      <span class="field-label">Ambient Light</span>
+      <div class="field-group">
+        ${pxRange('ambient-level', 'Light Level', 'ambient-level', Math.round(lighting.level * 100), 0, 100, { attr: 'ambient-range', unit: '%' })}
+        ${swatchPicker('Colour', 'ambient', lighting.color)}
+      </div>
+      <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — the map here stays readable (use the ☾ toggle in the status bar to preview the Viewer’s honest darkness); the Viewer is always honestly dark.</p>
+    </div>`;
 }
 
 // Persist an Ambient Light patch for the edited Scene.
@@ -1508,16 +1506,9 @@ inspectorEl.addEventListener('input', (e) => {
 });
 inspectorEl.addEventListener('change', (e) => {
   const range = e.target.closest('[data-ambient-range]');
-  if (range) {
-    sendLighting({ level: Number(range.value) / 100 });
-    gridSliding = false;
-    return;
-  }
-  const preview = e.target.closest('[data-light-preview]');
-  if (preview) {
-    lightPreview = preview.checked;
-    renderStage(); // repaint the darkness at the chosen strength
-  }
+  if (!range) return;
+  sendLighting({ level: Number(range.value) / 100 });
+  gridSliding = false;
 });
 
 // The pinned Scene identity at the top of the Config inspector: name, Scene-Space
@@ -2320,7 +2311,17 @@ function lightFormatFields(l, unit) {
     .map(([v, label]) => `<option value="${v}"${l.animation === v ? ' selected' : ''}>${label}</option>`)
     .join('');
   const still = l.animation === 'none' && !l.flicker;
+  // The preset rigs: one press dials in a complete emission. A chip lights up
+  // when the current values match it exactly, so the panel reads "this is a
+  // Torch" until a knob is touched.
+  const matches = (p) =>
+    ['color', 'intensity', 'radius', 'falloff', 'flicker', 'animation', 'speed'].every((k) => l[k] === p[k]);
+  const presets = LIGHT_PRESETS.map(
+    (p) =>
+      `<button type="button" class="light-preset${matches(p) ? ' is-on' : ''}" data-light-preset="${p.id}">${p.label}</button>`,
+  ).join('');
   return `
+    <div class="light-presets" role="group" aria-label="Light presets">${presets}</div>
     <div class="field-group">
       ${swatchPicker('Colour', 'light', l.color)}
       ${pxRange('light-intensity', 'Intensity', 'intensity', Math.round(l.intensity * 100), 0, 100, { attr: 'light-range', unit: '%' })}
@@ -2382,6 +2383,18 @@ function lightSelectionBody(scene) {
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete light</button>
     </div>`;
 }
+
+// A preset chip: apply the whole rig — to the tool defaults, and live to a
+// selected Light — then rebuild the panel so every knob shows the new values.
+inspectorEl.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-light-preset]');
+  if (!chip) return;
+  const p = LIGHT_PRESETS.find((x) => x.id === chip.dataset.lightPreset);
+  if (!p) return;
+  const { color, intensity, radius, falloff, flicker, animation, speed } = p;
+  applyLightSetting({ color, intensity, radius, falloff, flicker, animation, speed });
+  renderInspector();
+});
 
 // Route a Light setting change: the tool's defaults always follow (the next
 // Light inherits the last look), and a selected Light is patched live instead
@@ -3278,6 +3291,7 @@ const statusbarEl = document.getElementById('statusbar');
 const sbPosEl = document.getElementById('sb-pos');
 const sbZoomEl = document.getElementById('zoom-pct');
 const gridToggleEl = document.getElementById('grid-toggle');
+const lightPreviewEl = document.getElementById('light-preview');
 const fogCursorEl = document.getElementById('fog-cursor');
 
 function clampZoom(z) {
@@ -3450,6 +3464,14 @@ function renderStatusbar() {
     gridToggleEl.setAttribute('aria-pressed', String(on));
     gridToggleEl.classList.toggle('is-on', on);
   }
+  // The darkness preview is a view mode, so it lives here with the other
+  // display controls. Only meaningful when the Scene has lighting to preview —
+  // it hides on a fully-lit (idle) Scene rather than sitting inert.
+  if (lightPreviewEl) {
+    lightPreviewEl.hidden = lightingIdle(editingScene()?.scene.lighting);
+    lightPreviewEl.setAttribute('aria-pressed', String(lightPreview));
+    lightPreviewEl.classList.toggle('is-on', lightPreview);
+  }
   if (!isFogTool() && fogCursorEl) fogCursorEl.hidden = true;
 }
 
@@ -3459,6 +3481,16 @@ gridToggleEl?.addEventListener('click', () => {
   if (!editingSceneId) return;
   const on = normalizeGrid(editingScene()?.scene.grid).showOnViewer;
   sendGrid({ showOnViewer: !on });
+});
+
+// The darkness preview: view-local, never persisted or synced (ADR-0009) —
+// repaint the lighting buffer at the chosen strength and reflect the state.
+lightPreviewEl?.addEventListener('click', () => {
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  lightPreview = !lightPreview;
+  paintDmLight(scene);
+  renderStatusbar();
 });
 
 // Track the cursor over the map: read out its Scene-Space position (criterion 3)

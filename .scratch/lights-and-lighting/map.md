@@ -74,3 +74,6 @@ Light). Occlusion (walls/doors) is explicitly future scope.
 - 04 resolved: animation shipped — pure `lightAtTime` evaluators (deterministic per
   (light, t), per-id phase decorrelation), DM rAF loop + Viewer 24fps href loop, both
   self-terminating when static and gated on prefers-reduced-motion. Feature complete.
+- 05 resolved (user feedback): LIGHT_PRESETS chips (Candle/Torch/Lamp/Lantern/Campfire/
+  Moonbeam), colour-wave laps the full hue wheel, darkness preview is the ☾ statusbar
+  toggle (hidden when lighting is idle), Ambient Light lives in its own Lighting tab.
