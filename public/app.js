@@ -8,7 +8,7 @@ import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
-import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, LIGHT_ANIMATIONS } from './light.js';
+import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
@@ -929,6 +929,7 @@ function renderStage() {
     applyView();
     if (scene.fog) ensureDmFog(scene, campaign);
     paintDmLight(scene);
+    ensureDmLightLoop();
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
@@ -4140,8 +4141,9 @@ let fogRepaintScheduled = false;
 // Repaint the stage's lighting canvas from the Scene's Ambient Light and
 // placed Lights. Synchronous — the buffer is pure numbers, no files to load —
 // so unlike fog there is no ensure/token dance. The canvas only exists when
-// lighting is non-idle (objectStackLayers skips it otherwise).
-function paintDmLight(scene) {
+// lighting is non-idle (objectStackLayers skips it otherwise). `t` is the
+// animation clock in seconds; null paints the static frame.
+function paintDmLight(scene, t = null) {
   const canvas = stageEl.querySelector('[data-light]');
   if (!canvas) return;
   paintIllumination(canvas, {
@@ -4151,7 +4153,32 @@ function paintDmLight(scene) {
     background: scene.background,
     style: LIGHT_DM_STYLE,
     fullStrength: lightPreview,
+    t,
   });
+}
+
+// The DM View's animation clock: one rAF loop, alive only while the edited
+// Scene has a lit, visible Light that moves (flicker or an animation) — a
+// static scene costs zero per-frame work (ADR-0009). The loop re-checks its
+// reasons to exist every frame and simply stops when they're gone;
+// renderStage restarts it after every rebuild. Reduced motion never starts
+// the clock, so lights hold their base values — the required fallback. It
+// also yields during drags: the drag handlers paint the buffer with their
+// own patched state, and this loop only knows the store's.
+const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+let lightClock = null;
+function ensureDmLightLoop() {
+  if (lightClock == null) lightClock = requestAnimationFrame(dmLightTick);
+}
+function dmLightTick() {
+  lightClock = null;
+  const scene = editingScene()?.scene;
+  if (!scene?.background || reducedMotion?.matches) return;
+  if (lightDrag || objDrag) return;
+  if (!stageEl.querySelector('[data-light]')) return;
+  if (!sceneLights(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
+  paintDmLight(scene, performance.now() / 1000);
+  lightClock = requestAnimationFrame(dmLightTick);
 }
 
 function ensureDmFog(scene, campaign) {

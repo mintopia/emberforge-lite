@@ -71,3 +71,6 @@ Light). Occlusion (walls/doors) is explicitly future scope.
   litBy switches). Markers are `<button>`s so the select dispatcher's own-gesture guard
   skips them; `[data-light-grip]` added to that guard. Marker drags re-find the canvas
   after the select render (detached-rect NaN trap).
+- 04 resolved: animation shipped — pure `lightAtTime` evaluators (deterministic per
+  (light, t), per-id phase decorrelation), DM rAF loop + Viewer 24fps href loop, both
+  self-terminating when static and gated on prefers-reduced-motion. Feature complete.

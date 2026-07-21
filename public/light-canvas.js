@@ -21,8 +21,12 @@ import {
   lightEmits,
   lightGradientStops,
   lightRadiusPixels,
+  lightAnimates,
+  lightAtTime,
   hexToRgb,
 } from './light.js';
+
+const TAU = Math.PI * 2;
 
 // Two display styles, one datum (the FOG_DM_STYLE / FOG_VIEWER_STYLE idiom):
 // the Viewer's darkness is honest (Level 0 is pitch black), the DM View's is
@@ -45,11 +49,12 @@ export function lightBufferSize(background) {
 // Paint the Scene's illumination into `canvas` (resizing it to the buffer
 // size). `onViewer` gates DM-only Lights out of the players' buffer;
 // `fullStrength` is the DM's view-local preview toggle (ignore the floor and
-// show the honest darkness). Pure function of its arguments — the animation
-// ticket re-calls it with time-evaluated lights.
+// show the honest darkness). `t` is the local animation clock in seconds —
+// null paints every light at its base values (the static frame, and the
+// reduced-motion fallback). Pure function of its arguments.
 export function paintIllumination(
   canvas,
-  { lighting, lights = [], grid, background, style = LIGHT_VIEWER_STYLE, fullStrength = false, onViewer = false },
+  { lighting, lights = [], grid, background, style = LIGHT_VIEWER_STYLE, fullStrength = false, onViewer = false, t = null },
 ) {
   const buf = lightBufferSize(background);
   if (canvas.width !== buf.w) canvas.width = buf.w;
@@ -69,27 +74,76 @@ export function paintIllumination(
   const sy = buf.h / (background?.h || 1);
   for (const o of lights) {
     if (!lightEmits(o, { onViewer })) continue;
-    const l = normalizeLight(o);
-    const radius = lightRadiusPixels(grid, l) * sx;
+    // The frame to paint: time-evaluated when a clock is running and this
+    // light moves; the base light otherwise.
+    const f = t != null && lightAnimates(o) ? lightAtTime(o, t) : normalizeLight(o);
+    const radius = lightRadiusPixels(grid, f) * sx;
     if (!(radius > 0)) continue;
-    const x = l.x * sx;
-    const y = l.y * sy;
-    const c = hexToRgb(l.color);
-    const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
-    for (const stop of lightGradientStops(l)) {
-      gradient.addColorStop(stop.at, `rgba(${c.r}, ${c.g}, ${c.b}, ${stop.alpha})`);
-    }
-    ctx.fillStyle = gradient;
-    ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    paintLight(ctx, f, f.x * sx, f.y * sy, radius);
   }
   ctx.globalCompositeOperation = 'source-over';
 }
 
+// One light's glow into the buffer (caller has set 'lighter'). A ripple frame
+// carries its own stop list; a wave frame paints into a scratch canvas first
+// so its drifting dark bands erase only this light's glow, never the scene's.
+function paintLight(ctx, f, x, y, radius) {
+  const c = hexToRgb(f.color);
+  const stops = f.stops ?? lightGradientStops(f);
+  if (!f.wave) {
+    const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+    for (const stop of stops) gradient.addColorStop(stop.at, `rgba(${c.r}, ${c.g}, ${c.b}, ${stop.alpha})`);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    return;
+  }
+  const size = Math.ceil(radius * 2);
+  if (size < 1) return;
+  const tmp = scratchCanvas(size);
+  const tctx = tmp.getContext('2d');
+  tctx.globalCompositeOperation = 'source-over';
+  tctx.clearRect(0, 0, size, size);
+  const half = size / 2;
+  const gradient = tctx.createRadialGradient(half, half, 0, half, half, radius);
+  for (const stop of stops) gradient.addColorStop(stop.at, `rgba(${c.r}, ${c.g}, ${c.b}, ${stop.alpha})`);
+  tctx.fillStyle = gradient;
+  tctx.fillRect(0, 0, size, size);
+  // The moving canopy: soft dark bands, perpendicular to the light's own
+  // angle, erased out of the glow ('destination-out') and drifting with phase.
+  const { angle, phase, wavelength, depth } = f.wave;
+  const dx = Math.cos(angle);
+  const dy = Math.sin(angle);
+  const band = tctx.createLinearGradient(half - dx * half, half - dy * half, half + dx * half, half + dy * half);
+  const cycles = Math.max(1, 1 / wavelength);
+  const steps = Math.ceil(cycles * 8);
+  for (let i = 0; i <= steps; i++) {
+    const fr = i / steps;
+    const a = depth * (0.5 + 0.5 * Math.sin(TAU * (fr * cycles + phase)));
+    band.addColorStop(fr, `rgba(0, 0, 0, ${a})`);
+  }
+  tctx.globalCompositeOperation = 'destination-out';
+  tctx.fillStyle = band;
+  tctx.fillRect(0, 0, size, size);
+  // Source rect, not the whole scratch — it's kept oversized across frames.
+  ctx.drawImage(tmp, 0, 0, size, size, x - radius, y - radius, size, size);
+}
+
+// Scratch canvas for the wave pass, kept warm across frames (a per-frame
+// allocation at 24–60fps is pure GC churn).
+let scratch = null;
+function scratchCanvas(size) {
+  if (!scratch) scratch = document.createElement('canvas');
+  if (scratch.width < size) scratch.width = size;
+  if (scratch.height < size) scratch.height = size;
+  return scratch;
+}
+
 // The Viewer's lighting layer as a data URL for its SVG <image> — the same
-// move the fog display makes. A fresh canvas per call; the Viewer re-renders
-// by rebuilding the stage, so there is no canvas to keep warm here.
+// move the fog display makes. One module-level canvas kept warm: the animation
+// loop re-encodes every frame, and a fresh canvas per call would be churn.
+let urlCanvas = null;
 export function illuminationDataURL(args) {
-  const canvas = document.createElement('canvas');
-  paintIllumination(canvas, args);
-  return canvas.toDataURL();
+  if (!urlCanvas) urlCanvas = document.createElement('canvas');
+  paintIllumination(urlCanvas, args);
+  return urlCanvas.toDataURL();
 }

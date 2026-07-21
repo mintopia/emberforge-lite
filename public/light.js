@@ -160,3 +160,139 @@ export function lightGradientStops(light) {
   stops.push({ at: 1, alpha: 0 });
   return stops;
 }
+
+// --- animation (ADR-0009) ----------------------------------------------------
+//
+// Everything below is a pure function of (light, seconds): both windows run
+// their own local clock — frames are never synced over the WebSocket — and the
+// same light at the same t evaluates identically, so the two screens drift only
+// by their clocks, never in shape. Reduced motion is handled by the callers:
+// they simply stop calling with a time, and the light holds its base values.
+
+const TAU = Math.PI * 2;
+
+// A stable per-light phase in [0, 1), hashed from its id, so a rig of torches
+// flickers and breathes out of step instead of in eerie unison. The murmur3
+// finalizer avalanches the bits — without it, ids differing in their last
+// character land a thousandth apart and the rig moves as one.
+function lightPhase(id) {
+  let h = 0;
+  const s = String(id ?? '');
+  for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 2246822507) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 3266489909) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return (h % 997) / 997;
+}
+
+// The one speed dial (0..1) scales every effect's clock: 0 runs at a quarter
+// of the base rate, 1 at double — slow embers to eager fire.
+function rate(speed, base) {
+  return base * (0.25 + 1.75 * speed);
+}
+
+// Does this Light need a clock at all? Static lights must cost zero per-frame
+// work — the render loops use this to switch themselves off.
+export function lightAnimates(light) {
+  const l = normalizeLight(light);
+  return l.flicker || l.animation !== 'none';
+}
+
+// The base alpha envelope at `frac` of the radius — the same plateau + linear
+// fade lightGradientStops describes, sampled pointwise so ripple can modulate
+// it along the radius.
+function envelope(l, frac) {
+  const plateau = 1 - l.falloff;
+  if (frac <= plateau) return l.intensity;
+  if (l.falloff <= 0) return 0;
+  return l.intensity * Math.max(0, 1 - (frac - plateau) / l.falloff);
+}
+
+// Shift a colour's hue by `deg` around the wheel, keeping saturation and
+// lightness — the colour-wave move. Minimal RGB↔HSL round trip, local so the
+// core stays dependency-free.
+function shiftHue(color, deg) {
+  const { r, g, b } = hexToRgb(color);
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const li = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return color; // achromatic — hue is meaningless, don't wobble grey
+  const s = d / (1 - Math.abs(2 * li - 1));
+  let h =
+    max === rn ? ((gn - bn) / d) % 6 : max === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4;
+  h = (((h * 60 + deg) % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * li - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = li - c / 2;
+  const [r2, g2, b2] =
+    h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  const to = (v) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return `#${to(r2)}${to(g2)}${to(b2)}`;
+}
+
+// Evaluate a Light at `seconds` on the local clock: the frame the compositor
+// paints. Returns the light's effective { intensity, radius, color } plus, for
+// ripple, a full stops override (rings sweeping outward through the falloff
+// envelope) and, for wave, the directional-band parameters the canvas glue
+// erases with. With no flicker and no animation it returns the base values —
+// callers may skip it entirely for static lights (lightAnimates).
+export function lightAtTime(light, seconds) {
+  const l = normalizeLight(light);
+  const t = Number.isFinite(seconds) ? seconds : 0;
+  const phase = lightPhase(l.id);
+  let intensity = l.intensity;
+  let radius = l.radius;
+  let color = l.color;
+  let stops = null;
+  let wave = null;
+  if (l.flicker) {
+    // Smooth pseudo-noise: three incommensurate sines, per-light phase — reads
+    // as fire, never as a strobe. Dips intensity up to ~22% and breathes the
+    // radius a touch.
+    const s = rate(l.speed, 7);
+    const n =
+      (Math.sin(TAU * (t * s * 0.1 + phase)) +
+        Math.sin(TAU * (t * s * 0.173 + phase * 2.1)) +
+        Math.sin(TAU * (t * s * 0.041 + phase * 3.7))) /
+      3; // -1..1, mostly mid
+    intensity *= 1 - 0.22 * (0.5 + n / 2);
+    radius *= 1 - 0.05 * (0.5 - n / 2);
+  }
+  if (l.animation === 'pulse') {
+    // The light breathes: a slow swell of intensity and, slightly, radius.
+    const w = 0.5 + 0.5 * Math.sin(TAU * (t * rate(l.speed, 0.4) + phase));
+    intensity *= 0.7 + 0.3 * w;
+    radius *= 0.92 + 0.08 * w;
+  } else if (l.animation === 'colour-wave') {
+    // The hue cycles ±60° around the base colour.
+    color = shiftHue(color, 60 * Math.sin(TAU * (t * rate(l.speed, 0.25) + phase)));
+  } else if (l.animation === 'ripple') {
+    // Rings of brightness radiate outward: the falloff envelope, modulated by
+    // a sine travelling along the radius, sampled into a dense stop list.
+    const rings = 3;
+    const offset = t * rate(l.speed, 0.5) + phase;
+    const depth = 0.35;
+    const samples = 24;
+    stops = [];
+    for (let i = 0; i <= samples; i++) {
+      const frac = i / samples;
+      const mod = 1 - depth / 2 + (depth / 2) * Math.sin(TAU * (frac * rings - offset));
+      stops.push({ at: frac, alpha: Math.max(0, Math.min(1, envelope({ ...l, intensity }, frac) * mod)) });
+    }
+  } else if (l.animation === 'wave') {
+    // Brightness sweeps across the lit area directionally — soft dark bands
+    // drifting through the glow, like light through moving canopy. The bands
+    // are erased by the canvas glue; the angle is the light's own (stable).
+    wave = {
+      angle: phase * TAU,
+      phase: (t * rate(l.speed, 0.35) + phase) % 1,
+      wavelength: 0.9, // as a fraction of the light's diameter
+      depth: 0.35,
+    };
+  }
+  return { ...l, intensity, radius, color, stops, wave };
+}

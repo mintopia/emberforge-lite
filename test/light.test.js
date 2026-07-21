@@ -16,6 +16,8 @@ import {
   hexToRgb,
   lightingIdle,
   partitionForLighting,
+  lightAnimates,
+  lightAtTime,
   LIGHT_ANIMATIONS,
   DEFAULT_LIGHT_COLOR,
   DEFAULT_LIGHT_RADIUS_FT,
@@ -182,4 +184,77 @@ test('a stack with no Fog marker treats everything as below fog', () => {
   ]);
   assert.deepEqual([lit.length, unlit.length, aboveFog.length], [1, 1, 0]);
   assert.deepEqual(partitionForLighting(null), { lit: [], unlit: [], aboveFog: [] });
+});
+
+// --- animation evaluators (ticket 04) ---------------------------------------
+
+test('a still light needs no clock; any movement does', () => {
+  assert.equal(lightAnimates({}), false);
+  assert.equal(lightAnimates({ flicker: true }), true);
+  assert.equal(lightAnimates({ animation: 'pulse' }), true);
+  assert.equal(lightAnimates({ animation: 'none', flicker: false }), false);
+});
+
+test('lightAtTime is deterministic and returns base values for a still light', () => {
+  const still = { id: 'a', intensity: 0.8, radius: 30, color: '#ffaa00' };
+  const f = lightAtTime(still, 12.34);
+  assert.equal(f.intensity, 0.8);
+  assert.equal(f.radius, 30);
+  assert.equal(f.color, '#ffaa00');
+  assert.equal(f.stops, null);
+  assert.equal(f.wave, null);
+  // Same light, same t → identical frame (both windows agree by construction).
+  assert.deepEqual(lightAtTime(still, 12.34), f);
+});
+
+test('flicker dips intensity within bounds and decorrelates by id', () => {
+  const base = { intensity: 1, radius: 20, flicker: true, speed: 0.5 };
+  let differ = false;
+  for (let t = 0; t < 3; t += 0.17) {
+    const a = lightAtTime({ ...base, id: 'torch-a' }, t);
+    const b = lightAtTime({ ...base, id: 'torch-b' }, t);
+    assert.ok(a.intensity > 0.7 && a.intensity <= 1, `intensity in the fire band (${a.intensity})`);
+    assert.ok(a.radius > 18 && a.radius <= 20, `radius breathes a touch (${a.radius})`);
+    if (Math.abs(a.intensity - b.intensity) > 0.01) differ = true;
+  }
+  assert.ok(differ, 'two torches never flicker in unison');
+});
+
+test('pulse breathes intensity and radius; speed scales the clock', () => {
+  const pulse = { id: 'p', intensity: 1, radius: 20, animation: 'pulse' };
+  let lo = 2;
+  let hi = -1;
+  for (let t = 0; t < 12; t += 0.1) {
+    const f = lightAtTime({ ...pulse, speed: 0.5 }, t);
+    lo = Math.min(lo, f.intensity);
+    hi = Math.max(hi, f.intensity);
+  }
+  assert.ok(lo >= 0.69 && lo <= 0.72, `swings down to ~0.7 (${lo})`);
+  assert.ok(hi >= 0.98, `swings up to ~1 (${hi})`);
+  // A faster speed moves further through its cycle in the same small step.
+  const step = (speed) =>
+    Math.abs(
+      lightAtTime({ ...pulse, speed }, 0.25).intensity - lightAtTime({ ...pulse, speed }, 0).intensity,
+    );
+  assert.ok(step(1) > step(0), 'speed 1 outruns speed 0');
+});
+
+test('ripple overrides the stops: dense, ordered, within the envelope', () => {
+  const f = lightAtTime({ id: 'r', intensity: 1, falloff: 0.5, animation: 'ripple' }, 1.5);
+  assert.ok(Array.isArray(f.stops) && f.stops.length > 10);
+  for (let i = 0; i < f.stops.length; i++) {
+    const s = f.stops[i];
+    assert.ok(s.at >= 0 && s.at <= 1 && s.alpha >= 0 && s.alpha <= 1);
+    if (i > 0) assert.ok(s.at > f.stops[i - 1].at, 'stops ascend');
+  }
+  assert.equal(f.stops[f.stops.length - 1].alpha, 0, 'the rim still fades to nothing');
+});
+
+test('wave carries band parameters; colour-wave stays a valid hex around the base', () => {
+  const w = lightAtTime({ id: 'w', animation: 'wave' }, 2);
+  assert.ok(w.wave && w.wave.phase >= 0 && w.wave.phase < 1 && w.wave.depth > 0 && w.wave.depth < 1);
+  const c = lightAtTime({ id: 'c', color: '#ff5b5b', animation: 'colour-wave' }, 2);
+  assert.match(c.color, /^#[0-9a-f]{6}$/);
+  // Grey has no hue to cycle — it must hold rather than wobble.
+  assert.equal(lightAtTime({ id: 'g', color: '#888888', animation: 'colour-wave' }, 2).color, '#888888');
 });

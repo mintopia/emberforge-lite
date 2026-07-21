@@ -30,7 +30,7 @@
       import { textSvg } from "./text.js";
       import { drawingSvg } from "./drawing.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
-      import { partitionForLighting, lightingIdle } from "./light.js";
+      import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
       import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
 
       const stageEl = document.getElementById("stage");
@@ -135,7 +135,7 @@
           const { lit, unlit, aboveFog } = partitionForLighting(p.scene.objects ?? []);
           const lightSvg = lightingIdle(p.scene.lighting)
             ? ""
-            : `<image href="${illuminationDataURL({
+            : `<image id="viewer-light" href="${illuminationDataURL({
                 lighting: p.scene.lighting,
                 lights: (p.scene.objects ?? []).filter((o) => o.type === "light"),
                 grid,
@@ -178,6 +178,52 @@
         } else {
           stageEl.innerHTML = `<div class="viewer-note viewer-empty">Waiting for the DM…</div>`;
         }
+        ensureLightLoop();
+      }
+
+      // The Viewer's animation clock: alive only while the presented Scene has
+      // a shared, lit Light that moves, and the room hasn't asked for reduced
+      // motion (then lights hold their base frame — the required fallback).
+      // ~24fps: film-cadence fire, and the data-URL re-encode stays cheap. The
+      // clock is local — frames are never synced from the DM (ADR-0009).
+      const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+      let lightTimer = null;
+      function ensureLightLoop() {
+        const p = presented(currentState);
+        const animate =
+          p?.scene.background &&
+          !lightingIdle(p.scene.lighting) &&
+          !reducedMotion?.matches &&
+          (p.scene.objects ?? []).some((o) => o.type === "light" && lightEmits(o, { onViewer: true }) && lightAnimates(o));
+        if (!animate) {
+          if (lightTimer) {
+            clearInterval(lightTimer);
+            lightTimer = null;
+          }
+          return;
+        }
+        if (lightTimer) return;
+        lightTimer = setInterval(() => {
+          const img = document.getElementById("viewer-light");
+          const pn = presented(currentState);
+          if (!img || !pn?.scene.background) {
+            clearInterval(lightTimer);
+            lightTimer = null;
+            return;
+          }
+          img.setAttribute(
+            "href",
+            illuminationDataURL({
+              lighting: pn.scene.lighting,
+              lights: (pn.scene.objects ?? []).filter((o) => o.type === "light"),
+              grid: normalizeGrid(pn.scene.grid),
+              background: pn.scene.background,
+              style: LIGHT_VIEWER_STYLE,
+              onViewer: true,
+              t: performance.now() / 1000,
+            }),
+          );
+        }, 42);
       }
 
       // Repaint just the fog <image> in place from the current mask — for live

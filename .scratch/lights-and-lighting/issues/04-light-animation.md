@@ -1,7 +1,20 @@
 # 04 — Flicker + animations on a local clock
 
 Type: task
-Status: open
+Status: resolved
+
+## Answer
+
+Pure evaluators in light.js: `lightAnimates` + `lightAtTime(light, seconds)` —
+flicker (three incommensurate sines, murmur-avalanched per-id phase so rigs
+decorrelate), pulse (breathing intensity/radius), ripple (stops override),
+wave (directional band params, erased via a warm scratch canvas in the glue),
+colour-wave (hue ±60°, achromatic holds). One speed dial ×0.25..×2.
+DM: one self-terminating rAF loop (static scene ⇒ zero per-frame work,
+yields during drags). Viewer: ~24fps interval re-encoding the SVG image href.
+Both gate on prefers-reduced-motion (static base frame). Verified live: DM
+canvas pixels animate then freeze when static; Viewer href cycles; 10
+animated lights ≈ 53fps headless/software. 327 tests green.
 Blocked by: 03
 
 Movement, last — the compositor gains a clock.
