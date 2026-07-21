@@ -21,7 +21,14 @@ import { fogMaskSize } from '../public/fog.js';
 // The shape a fresh install starts from, shared with persistence so a missing
 // or unreadable save file falls back to exactly what an in-memory Store uses.
 export function emptyLibrary() {
-  return { campaigns: [], presentedSceneId: null, rev: 0 };
+  return { campaigns: [], presentedSceneId: null, customColors: [], rev: 0 };
+}
+
+// A user-saved palette colour is a plain 6-digit hex. Kept as a small validated
+// gate so a stray client message can't wedge junk into the persisted palette.
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+function validHex(c) {
+  return typeof c === 'string' && HEX_COLOR.test(c);
 }
 
 // A Scene carries a name, its background, its Camera, its Grid and its Overlays;
@@ -466,6 +473,35 @@ export class Store {
         if (sceneId !== null && !locateScene(campaigns, sceneId)) return null;
         if (sceneId === state.presentedSceneId) return null;
         return { ...state, presentedSceneId: sceneId };
+      }
+
+      // The DM's saved custom colours — a small app-wide palette (not per Scene),
+      // persisted so the swatches survive reloads. Add appends (deduped), update
+      // replaces one in place, remove drops one.
+      case 'palette/add': {
+        if (!validHex(message.color)) return null;
+        const colors = state.customColors ?? [];
+        const color = message.color.toLowerCase();
+        if (colors.includes(color)) return null;
+        return { ...state, customColors: [...colors, color] };
+      }
+
+      case 'palette/update': {
+        const colors = state.customColors ?? [];
+        const i = message.index;
+        if (!Number.isInteger(i) || i < 0 || i >= colors.length || !validHex(message.color)) return null;
+        const color = message.color.toLowerCase();
+        if (colors[i] === color) return null;
+        const next = colors.slice();
+        next[i] = color;
+        return { ...state, customColors: next };
+      }
+
+      case 'palette/remove': {
+        const colors = state.customColors ?? [];
+        const i = message.index;
+        if (!Number.isInteger(i) || i < 0 || i >= colors.length) return null;
+        return { ...state, customColors: colors.filter((_, j) => j !== i) };
       }
 
       default:

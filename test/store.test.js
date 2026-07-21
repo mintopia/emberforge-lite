@@ -759,3 +759,50 @@ test('restarting from a saved file resumes exactly (survives a restart)', async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// --- Custom colour palette (app-wide, persisted) ---------------------------
+
+test('a fresh library starts with an empty custom-colour palette', () => {
+  assert.deepEqual(emptyLibrary().customColors, []);
+});
+
+test('palette/add appends a valid hex, deduped and lower-cased', () => {
+  const store = seededStore();
+  const state = drive(store, [
+    { type: 'palette/add', color: '#FF8800' },
+    { type: 'palette/add', color: '#ff8800' }, // dup (case-insensitive) — ignored
+    { type: 'palette/add', color: '#00aaff' },
+  ]);
+  assert.deepEqual(state.customColors, ['#ff8800', '#00aaff']);
+});
+
+test('palette/add rejects junk that is not a 6-digit hex', () => {
+  const store = seededStore();
+  for (const color of ['red', '#fff', '#12345g', 42, null]) {
+    assert.equal(store.apply({ type: 'palette/add', color }), null);
+  }
+});
+
+test('palette/update replaces one colour in place; a no-op is ignored', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'palette/add', color: '#111111' },
+    { type: 'palette/add', color: '#222222' },
+  ]);
+  const state = store.apply({ type: 'palette/update', index: 1, color: '#33AA33' });
+  assert.deepEqual(state.customColors, ['#111111', '#33aa33']);
+  assert.equal(store.apply({ type: 'palette/update', index: 1, color: '#33aa33' }), null);
+  assert.equal(store.apply({ type: 'palette/update', index: 5, color: '#444444' }), null);
+});
+
+test('palette/remove drops the colour at an index; a bad index is ignored', () => {
+  const store = seededStore();
+  drive(store, [
+    { type: 'palette/add', color: '#111111' },
+    { type: 'palette/add', color: '#222222' },
+    { type: 'palette/add', color: '#333333' },
+  ]);
+  const state = store.apply({ type: 'palette/remove', index: 0 });
+  assert.deepEqual(state.customColors, ['#222222', '#333333']);
+  assert.equal(store.apply({ type: 'palette/remove', index: 9 }), null);
+});

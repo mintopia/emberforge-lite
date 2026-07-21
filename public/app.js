@@ -80,6 +80,11 @@ const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on 
 // The view-local Ping tool settings the next dropped Ping takes: ring radius (feet,
 // read through the Grid scale) and colour. Sends nothing until a Ping is dropped.
 const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
+// A fixed row of good default ring colours. The DM's own saved colours live in
+// server state (state.customColors) and persist across reloads; `activeCustom` is
+// the index of the saved colour currently open for editing, or null.
+const PALETTE = ['#48c4f2', '#ff5b5b', '#ffb020', '#43d17a', '#b072ff', '#ff74bd', '#ffffff', '#93a1b5'];
+let activeCustom = null;
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
 // scene switch and is repainted in place as the DM paints (see the fog section).
@@ -1024,6 +1029,8 @@ inspectorEl.addEventListener('change', (e) => {
     gridSliding = false;
   } else if (sl.dataset.hsl === 'ping') {
     pingTool.color = hex;
+    // Editing a saved colour: persist the recolour to the palette (server state).
+    if (activeCustom != null) sync.send({ type: 'palette/update', index: activeCustom, color: hex });
   }
 });
 
@@ -1102,7 +1109,7 @@ function pingBody(scene) {
     <div class="inspector-body">
       <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
       ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit: 'ft' })}
-      ${hslControl('ping', 'Ring colour', pingTool.color)}
+      ${swatchPicker(pingTool.color)}
       <p class="hint grid-hint">${
         scene.background
           ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
@@ -1119,6 +1126,73 @@ inspectorEl.addEventListener('input', (e) => {
   pingTool.radius = Number(range.value);
   const readout = inspectorEl.querySelector('[data-readout="radius"]');
   if (readout) readout.textContent = `${Math.round(pingTool.radius)} ft`;
+});
+
+// The Ping colour picker: two rows of swatches (predefined + the DM's saved custom
+// colours) with an HSL composer that opens when a custom swatch is selected, so it
+// can be recoloured or deleted. The predefined row is quick-pick; a saved colour is
+// server state (persisted). This is the paradigm for non-Grid colour selectors.
+function swatchPicker(current) {
+  const custom = state.customColors ?? [];
+  const cur = String(current || '').toLowerCase();
+  const sw = (color, attr, extra = '') =>
+    `<button type="button" class="swatch${color.toLowerCase() === cur ? ' is-on' : ''}${extra}"
+       style="--sw:${color}" ${attr} title="${color}" aria-label="${color}"></button>`;
+  const predefined = PALETTE.map((c) => sw(c, `data-swatch data-color="${c}"`)).join('');
+  const customSw = custom.map((c, i) => sw(c, `data-custom data-index="${i}"`)).join('');
+  const add = `<button type="button" class="swatch swatch--add" data-swatch-add title="Save the current colour" aria-label="Save the current colour">+</button>`;
+  // Editing a saved colour: the HSL composer recolours it (persisted on release)
+  // and a Delete button drops it.
+  const editing = activeCustom != null;
+  const editor = editing
+    ? hslControl('ping', 'Edit colour', custom[activeCustom] ?? cur) +
+      `<button class="btn btn--ghost btn--sm swatch-delete" data-swatch-delete>Delete colour</button>`
+    : '';
+  return `
+    <div class="field">
+      <span class="field-label">Ring colour</span>
+      <div class="swatch-row">${predefined}</div>
+      <div class="swatch-row swatch-row--custom">${customSw}${add}</div>
+      ${editor}
+    </div>`;
+}
+
+// Swatch picker interaction: pick a predefined colour, pick/edit a saved one, save
+// the current colour to the palette, or delete a saved one. Saved colours are
+// server state, so add/remove go over the socket and re-render on the echo.
+inspectorEl.addEventListener('click', (e) => {
+  const pre = e.target.closest('[data-swatch][data-color]');
+  if (pre) {
+    pingTool.color = pre.dataset.color;
+    activeCustom = null;
+    renderInspector();
+    return;
+  }
+  const cust = e.target.closest('[data-custom]');
+  if (cust) {
+    activeCustom = Number(cust.dataset.index);
+    pingTool.color = (state.customColors ?? [])[activeCustom] ?? pingTool.color;
+    renderInspector();
+    return;
+  }
+  const add = e.target.closest('[data-swatch-add]');
+  if (add) {
+    const c = pingTool.color.toLowerCase();
+    const list = state.customColors ?? [];
+    const idx = list.indexOf(c);
+    if (idx >= 0) activeCustom = idx; // already saved — just open it
+    else {
+      activeCustom = list.length; // the index it will land at once the echo arrives
+      sync.send({ type: 'palette/add', color: c });
+    }
+    renderInspector();
+    return;
+  }
+  const del = e.target.closest('[data-swatch-delete]');
+  if (del && activeCustom != null) {
+    sync.send({ type: 'palette/remove', index: activeCustom });
+    activeCustom = null; // the echo re-renders without it
+  }
 });
 
 function gridBody(g, scene) {
