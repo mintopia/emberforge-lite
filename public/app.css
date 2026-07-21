@@ -3035,6 +3035,21 @@ body.viewer {
   color: var(--ember-bright);
   background: var(--ember-tint);
 }
+.sb-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
+/* The work light: prep-bench mode for the DM View — no Fog tint, flat white
+   light. Pure CSS: the lighting layer is a multiply buffer, so not painting
+   it at all IS uniform white. The Fog and Light tools peek through while
+   active — you never paint fog or rig lights into an invisible layer — and
+   the Viewer never sees any of this (view-local state, never synced). */
+.scene-canvas.is-work-light:not(.is-fog-edit) [data-fog],
+.scene-canvas.is-work-light:not(.is-light-edit) [data-light] {
+  display: none;
+}
 
 /* --- Swatch colour picker --------------------------------------------------- */
 

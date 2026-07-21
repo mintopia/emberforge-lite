@@ -258,6 +258,12 @@ let dmFog = { sceneId: null, mask: null }; // the loaded mask for the presented 
 // floor) — the "see it as the players will" toggle. Never persisted or synced
 // (ADR-0009); the control lands with the Ambient Light panel (ticket 03).
 let lightPreview = false;
+// View-local work light: true hides the Fog tint and the whole lighting
+// buffer on this view — the map under flat white light, the prep bench mode.
+// Never persisted or synced; the Viewer keeps its honest fog and darkness.
+// The Fog and Light tools peek through while active (CSS), so the DM never
+// paints fog or rigs lights into an invisible layer.
+let workLight = false;
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -1022,7 +1028,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${workLight ? ' is-work-light' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -3486,6 +3492,7 @@ const sbPosEl = document.getElementById('sb-pos');
 const sbZoomEl = document.getElementById('zoom-pct');
 const gridToggleEl = document.getElementById('grid-toggle');
 const lightPreviewEl = document.getElementById('light-preview');
+const workLightEl = document.getElementById('work-light');
 const fogCursorEl = document.getElementById('fog-cursor');
 
 function clampZoom(z) {
@@ -3665,6 +3672,13 @@ function renderStatusbar() {
     lightPreviewEl.hidden = lightingIdle(editingScene()?.scene.lighting);
     lightPreviewEl.setAttribute('aria-pressed', String(lightPreview));
     lightPreviewEl.classList.toggle('is-on', lightPreview);
+    // Honest darkness can't show under the work light — the buffer it would
+    // paint is hidden, so the toggle rests until the work light goes off.
+    lightPreviewEl.disabled = workLight;
+  }
+  if (workLightEl) {
+    workLightEl.setAttribute('aria-pressed', String(workLight));
+    workLightEl.classList.toggle('is-on', workLight);
   }
   if (!isFogTool() && fogCursorEl) fogCursorEl.hidden = true;
 }
@@ -3684,6 +3698,22 @@ lightPreviewEl?.addEventListener('click', () => {
   if (!scene?.background) return;
   lightPreview = !lightPreview;
   paintDmLight(scene);
+  renderStatusbar();
+});
+
+// The work light: view-local, never persisted or synced — flip the class in
+// place (the hide is pure CSS: an unpainted multiply buffer IS flat white
+// light) and, coming back off, repaint the buffer and rearm the animation
+// clock, which idled while its canvas was hidden.
+workLightEl?.addEventListener('click', () => {
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  workLight = !workLight;
+  stageEl.querySelector('.scene-canvas')?.classList.toggle('is-work-light', workLight);
+  if (!workLight) {
+    paintDmLight(scene);
+    ensureDmLightLoop();
+  }
   renderStatusbar();
 });
 
@@ -4424,6 +4454,10 @@ function dmLightTick() {
   const scene = editingScene()?.scene;
   if (!scene?.background || reducedMotion?.matches) return;
   if (lightDrag || objDrag || wallEdit) return;
+  // Under the work light the buffer is hidden (unless the Light tool is
+  // peeking through) — don't animate into a canvas nobody can see. The
+  // work-light toggle rearms the loop on its way off.
+  if (workLight && !isLightTool()) return;
   if (!stageEl.querySelector('[data-light]')) return;
   if (!sceneLights(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
   paintDmLight(scene, performance.now() / 1000);
