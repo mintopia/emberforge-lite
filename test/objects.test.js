@@ -15,6 +15,8 @@ import {
   OBJECT_TYPES,
   migrateSceneObjects,
   migrateLibrary,
+  objectListRows,
+  rowDropToStackIndex,
 } from '../public/objects.js';
 
 // --- normalizeObject ---------------------------------------------------------
@@ -182,4 +184,56 @@ test('migrateLibrary walks every scene and leaves the rest of the state alone', 
   assert.equal(next.rev, 7);
   assert.equal(next.campaigns[0].scenes[0].objects.length, 2);
   assert.equal('overlays' in next.campaigns[0].scenes[0], false);
+});
+
+// --- objectListRows / rowDropToStackIndex ------------------------------------
+
+test('objectListRows shows the stack front-first (top of the list = front)', () => {
+  const objects = [
+    { id: 'a', type: 'overlay', file: 'a.png' },
+    fogLayer(),
+    { id: 'b', type: 'measurement', shape: 'ruler', origin: { x: 0, y: 0 }, end: { x: 10, y: 0 } },
+  ];
+  const rows = objectListRows(objects);
+  assert.deepEqual(
+    rows.map((r) => r.entry.id),
+    ['b', FOG_LAYER_ID, 'a'],
+    'display order is the stack reversed',
+  );
+  assert.deepEqual(
+    rows.map((r) => r.stackIndex),
+    [2, 1, 0],
+    'each row keeps the stack index object/reorder speaks',
+  );
+});
+
+test('objectListRows tolerates a missing stack', () => {
+  assert.deepEqual(objectListRows(undefined), []);
+});
+
+test('rowDropToStackIndex maps a drop position back to a stack index', () => {
+  const objects = [
+    { id: 'a', type: 'overlay', file: 'a.png' },
+    fogLayer(),
+    { id: 'b', type: 'overlay', file: 'b.png' },
+  ];
+  // Dropped at the top of the list → front of the stack (the last slot).
+  assert.equal(rowDropToStackIndex(objects, 0), 2);
+  // Dropped at the bottom → the very back.
+  assert.equal(rowDropToStackIndex(objects, 2), 0);
+  // A drop below every row still clamps to the back of the stack.
+  assert.equal(rowDropToStackIndex(objects, 99), 0);
+});
+
+test('a cross-fog drop re-parents the Object above the Fog marker', () => {
+  // Stack [a, fog, b] displays [b, fog, a]; dragging a to the top of the list
+  // must land it at stack index 2 — above fog, so the Viewer no longer occludes it.
+  const objects = [
+    { id: 'a', type: 'overlay', file: 'a.png' },
+    fogLayer(),
+    { id: 'b', type: 'overlay', file: 'b.png' },
+  ];
+  const toIndex = rowDropToStackIndex(objects, 0);
+  assert.equal(toIndex, 2);
+  assert.ok(toIndex > fogIndex(objects), 'the target slot sits above the Fog marker');
 });

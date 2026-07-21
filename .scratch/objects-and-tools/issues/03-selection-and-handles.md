@@ -19,6 +19,13 @@ multi → the common axes (visible/shared/lock/delete).
 
 - [ ] Unified selection state; shift-click multi-select; marquee on empty-canvas drag.
 - [ ] Outline + drag/resize handles for every Object type; combined outline for a group.
+- [ ] **Rotation** (user, 2026-07-21, during 02): every Object rotates **except the Camera** —
+      the usual rotation grabber above the selection; holding a modifier (Shift) snaps to 45°
+      increments. Ruler/cone/circle rotate by swinging `end` about `origin` (no schema change);
+      squares and overlays need a persisted `rotation` field on the Object (ADR-0007 update +
+      reducer + both renderers).
+- [ ] Fold `selectedOverlayId`/`selectedMeasureId`/`cameraSelected` (from 02) into the one
+      selection state; bulk delete replaces 02's dropped "Clear all measurements".
 - [ ] Group move/delete/lock/show/share/reorder; resize gated to single selection.
 - [ ] Locked Objects: canvas clicks pass through; pickable only via list row; handles inert.
 - [ ] Selecting an Object clears the active tool (mutual exclusivity from 02).

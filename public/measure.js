@@ -76,6 +76,23 @@ function squareRect(m) {
   };
 }
 
+// The two on-shape anchor points a selection's endpoint grips sit on: the origin,
+// and the shape's visual far point. For ruler/cone/circle the raw `end` already
+// lies on the shape; the square's side rubber-bands to the larger drag axis, so
+// its far point is the rendered opposite corner, not the raw end.
+export function measurementAnchors(m) {
+  const s = normalizeMeasurement(m);
+  if (s.shape !== 'square') return { origin: s.origin, end: s.end };
+  const { x, y, side } = squareRect(s);
+  return {
+    origin: s.origin,
+    end: {
+      x: s.end.x >= s.origin.x ? x + side : x,
+      y: s.end.y >= s.origin.y ? y + side : y,
+    },
+  };
+}
+
 // The straight-line size of a Measurement in Scene-Space pixels, before scale —
 // the number each shape is "sized" by:
 //   ruler  — length origin→end

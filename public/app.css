@@ -838,6 +838,15 @@ body {
   touch-action: none; /* pointer drags shouldn't scroll/zoom the page */
 }
 
+/* The selected Camera (grabbed on the canvas or picked via its list row): a
+   brighter double edge to pair with its resize handles. */
+.camera.is-selected {
+  box-shadow:
+    0 0 0 100vmax oklch(0 0 0 / 0.45),
+    0 0 0 calc(2px / var(--zoom, 1)) var(--ember-glow),
+    0 0 18px var(--ember-glow) inset;
+}
+
 .camera .cam-label {
   position: absolute;
   bottom: 100%;
@@ -1269,7 +1278,7 @@ body {
   margin: 0;
 }
 
-/* --- Overlays --------------------------------------------------------------- */
+/* --- Tool context sections --------------------------------------------------- */
 
 .insp-sub {
   margin: 0;
@@ -1278,78 +1287,158 @@ body {
   line-height: 1.5;
 }
 
-.ov-add {
-  width: 100%;
-  justify-content: center;
-}
+/* --- Object list (the vector-tool layer stack) ------------------------------ */
 
-.ov-list {
+/* The accordion body is the stack itself: the pinned Camera row, then one row per
+   Object (and the Fog row) in z-order, top = front. Dense rows, layer-list idiom. */
+.obj-list {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  padding: 0 var(--sp-2) var(--sp-2);
 }
 
-/* One overlay row: thumbnail · name/z · z-order + delete · visibility switch. */
-.ov-item {
-  display: grid;
-  grid-template-columns: 40px 1fr auto auto;
+.obj-row {
+  display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-2);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  font-size: var(--text-sm);
   cursor: pointer;
   transition:
-    border-color var(--dur) var(--ease-out),
-    background var(--dur) var(--ease-out);
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
 }
 
-.ov-item:hover {
-  border-color: var(--border-strong);
+.obj-row:hover {
+  background: var(--surface-2);
 }
 
-.ov-item.is-selected {
+.obj-row.is-selected {
   border-color: var(--ember-dim);
   background: var(--ember-tint);
-  box-shadow: 0 0 0 1px var(--ember-glow);
 }
 
-.ov-item:focus-visible {
+.obj-row:focus-visible {
   outline: none;
   box-shadow:
     0 0 0 2px var(--bg),
     0 0 0 4px var(--ember);
 }
 
-/* A hidden overlay reads as muted in the list. */
-.ov-item.is-off .th,
-.ov-item.is-off .nm {
-  opacity: 0.5;
+.obj-row.dragging {
+  opacity: 0.4;
 }
 
-.ov-item .th {
-  width: 40px;
-  height: 26px;
+/* The row's eye is off: the Object is hidden on the map, so its identity mutes —
+   the action buttons stay full strength so it can be switched back on. */
+.obj-row.is-hidden .obj-thumb,
+.obj-row.is-hidden .obj-glyph,
+.obj-row.is-hidden .obj-name {
+  opacity: 0.45;
+}
+
+.obj-row .grip {
+  color: var(--ink-faint);
+  opacity: 0;
+  cursor: grab;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.obj-row:hover .grip {
+  opacity: 1;
+}
+
+/* The pinned Camera row sits above the stack — no grip (it can't be reordered),
+   a hairline below to read as "pinned, not part of the pile". Clicking it selects
+   the Camera, like any Object row. */
+.obj-row--camera {
+  margin: 0 var(--sp-2);
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+}
+/* The Camera can't be reordered: its grip is a ghost that only keeps the row's
+   columns aligned with the stack rows below. */
+.obj-row--camera .grip {
+  visibility: hidden;
+}
+.obj-row--camera.is-selected {
+  border-radius: var(--r-sm);
+}
+
+.obj-row--fog {
+  cursor: grab;
+}
+
+.obj-thumb {
+  flex: none;
+  width: 28px;
+  height: 18px;
   border-radius: 4px;
   background: var(--surface-3) center / cover no-repeat;
   border: 1px solid var(--border);
 }
 
-.ov-item .nm {
-  font-size: var(--text-sm);
+.obj-glyph {
+  flex: none;
+  width: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+}
+.obj-glyph svg {
+  width: 14px;
+  height: 14px;
+}
+
+.obj-name {
+  flex: 1;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.ov-item .z {
-  font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: var(--text-xs);
-  color: var(--ink-faint);
-}
-
-.ov-actions {
+.obj-actions {
   display: flex;
+  align-items: center;
   gap: 2px;
+}
+
+/* The shared signal: azure = shared to players, violet = DM-only ("yours, not
+   theirs" — DESIGN.md). A mini chip-button, clickable to flip the axis. */
+.obj-share {
+  padding: 1px 6px;
+  min-width: 44px;
+  justify-content: center;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--dm);
+  background: var(--dm-tint);
+  border-radius: var(--r-full);
+}
+.obj-share:hover {
+  color: var(--dm);
+  filter: brightness(1.15);
+}
+.obj-share.is-shared {
+  color: var(--live);
+  background: var(--live-tint);
+}
+.obj-share.is-shared:hover {
+  color: var(--live);
+}
+
+/* Row action icons and the header's add-image action share one glyph size. */
+.obj-row .btn--icon svg,
+.obj-add svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.obj-row .obj-lock.is-on {
+  color: var(--ember-bright);
 }
 
 /* Overlay images on the DM stage, positioned in % of Scene Space by the client. */
@@ -1426,6 +1515,27 @@ body {
 .overlay-frame .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
 .overlay-frame .handle.n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
 .overlay-frame .handle.s { left: 50%; bottom: 0; transform: translate(-50%, 50%); cursor: ns-resize; }
+
+/* Endpoint grips on the selected Measurement: round (a point, not an edge),
+   counter-scaled like the Camera/Overlay handles. The layer itself is
+   click-through; only the grips take the pointer. */
+.measure-handles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.measure-handles .handle {
+  position: absolute;
+  width: calc(12px / var(--zoom, 1));
+  height: calc(12px / var(--zoom, 1));
+  background: var(--ember-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: var(--r-full);
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
+}
 
 /* --- Viewer ----------------------------------------------------------------- */
 
@@ -1582,51 +1692,18 @@ body.viewer {
   pointer-events: none;
 }
 
-/* The active-Measurement list in the inspector: one row per Measurement with its
-   shape, size in feet, DM-only/shared tag, and a dismiss button. */
+/* The DM-only tag on selection panels — violet, the "yours, not theirs" signal. */
 .chip--dm {
-  color: var(--ink-muted);
-  background: var(--surface-2);
+  color: var(--dm);
+  background: var(--dm-tint);
 }
 
-.measure-list {
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-}
-
-.measure-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-1) var(--sp-2);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-}
-
-.measure-row-name {
-  font-size: var(--text-sm);
-}
-
-.measure-row-size {
-  margin-left: auto;
-  font-family: "JetBrains Mono", ui-monospace, monospace;
-  color: var(--ink-muted);
-  font-size: var(--text-sm);
-}
-
-.measure-chip {
+.sel-chip {
   flex: none;
 }
 
-.measure-clear {
+.sel-delete {
   align-self: flex-start;
-}
-
-.measure-empty {
-  color: var(--ink-faint);
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */
@@ -2069,12 +2146,6 @@ body.viewer {
   border-style: dashed;
   opacity: 0.7;
 }
-.ov-item.is-locked .th {
-  opacity: 0.7;
-}
-.ov-item [data-action="overlay-lock"].is-on {
-  color: var(--ember-bright);
-}
 
 /* The Fog brush ring: a fixed-position circle centred on the cursor, sized to the
    brush's on-screen radius. Ember for reveal, cool for hide. */
@@ -2471,27 +2542,27 @@ body.viewer {
   stroke: var(--live-bright);
 }
 
-/* --- Measurement info panel ------------------------------------------------- */
+/* --- Selection panels -------------------------------------------------------- */
 
 /* A hidden Measurement (show/hide off) fades on the DM map — still reachable while
    the Select/Measure tools are active, but clearly muted. Not sent to the Viewer. */
 .measure.is-hidden {
   opacity: 0.28;
 }
-/* The focused Measurement at the top of its info panel. */
-.measure-focus {
+/* The focused Object at the top of its selection panel. */
+.sel-focus {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
 }
-.measure-focus-name {
+.sel-focus-name {
   font-weight: 700;
   color: var(--ink);
 }
-.measure-focus-size {
+.sel-focus-size {
   color: var(--ink-muted);
   font-size: var(--text-sm);
 }
-.measure-focus .measure-chip {
+.sel-focus .sel-chip {
   margin-left: auto;
 }

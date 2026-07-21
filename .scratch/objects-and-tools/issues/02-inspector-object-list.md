@@ -14,13 +14,28 @@ image is an upload action).
 
 **Blocked by:** 01.
 
-**Status:** todo
+**Status:** done
 
-- [ ] Non-config inspector = context section + object-list accordion.
-- [ ] Object rows: eye / padlock / shared signal, in z-order, top = front.
-- [ ] Pinned Camera row (eye hides DM frame, padlock = cameraLocked, no share/drag).
-- [ ] Fog row in its stack slot: draggable only.
-- [ ] Drag-reorder rows → `object/reorder`; cross-fog drag re-parents above/below fog.
-- [ ] Context section switches on active tool vs current selection (mutually exclusive); empty in neutral.
-- [ ] Old Overlays tool retired; "add image" upload action; Select = neutral pointer.
-- [ ] `node --test` green; hotkeys and Config tabs unaffected.
+- [x] Non-config inspector = context section + object-list accordion.
+- [x] Object rows: eye / padlock / shared signal, in z-order, top = front.
+- [x] Pinned Camera row (eye hides DM frame, padlock = cameraLocked, no share/drag).
+- [x] Fog row in its stack slot: draggable only.
+- [x] Drag-reorder rows → `object/reorder`; cross-fog drag re-parents above/below fog.
+- [x] Context section switches on active tool vs current selection (mutually exclusive); empty in neutral.
+- [x] Old Overlays tool retired; "add image" upload action; Select = neutral pointer.
+- [x] `node --test` green; hotkeys and Config tabs unaffected.
+
+## Comments
+
+User amendments during implementation (2026-07-21), all landed with this ticket:
+
+- Select has **no toolbar button** — it's the implicit neutral state; clicking the active
+  tool (or pressing V) returns to it.
+- Measurements grew **endpoint resize grips** when selected (square grips sit on the
+  rendered corners via `measurementAnchors`); hide/share left their selection panel — the
+  list rows own those now.
+- The **Camera is selectable** (frame grab or list row): resize handles only when selected
+  and unlocked; selection highlights frame and pinned row together; its row is indented to
+  align with the stack rows.
+- **Rotation** (all Objects except Camera, grabber + Shift-snap 45°) was requested and
+  queued into ticket 03 — it needs a persisted `rotation` field (ADR-0007 update).

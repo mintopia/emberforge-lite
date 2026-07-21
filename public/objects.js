@@ -81,6 +81,26 @@ export function fogIndex(objects) {
   return i === -1 ? list.length : i;
 }
 
+// The inspector object list's display order: top of the list = front of the
+// stack (ADR-0007: array order is z-order, earlier paints underneath), so the
+// rows are the stack reversed. Each row keeps its stack index — the coordinate
+// object/reorder speaks — since display position and array position count from
+// opposite ends.
+export function objectListRows(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  return list.map((entry, stackIndex) => ({ entry, stackIndex })).reverse();
+}
+
+// The `toIndex` an object/reorder must carry for a row dropped at `rowIndex` —
+// its position among the list's rows (top first) once the dragged row is lifted
+// out, which is exactly what an HTML drop handler measures. The stack keeps its
+// length across a move, so display position k is stack position N-1-k; a drop
+// below every row clamps to the back of the stack.
+export function rowDropToStackIndex(objects, rowIndex) {
+  const list = Array.isArray(objects) ? objects : [];
+  return Math.max(0, list.length - 1 - rowIndex);
+}
+
 // One Scene's overlays[] → objects[] migration (ADR-0007). Existing overlays
 // become `type:'overlay', shared:true` in their old z-order — a visible overlay
 // was on the players' screen before the two axes existed, so migrating it

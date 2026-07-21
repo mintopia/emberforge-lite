@@ -19,6 +19,7 @@ import {
   measurementShapeSvg,
   measurementSvg,
   measurementRegion,
+  measurementAnchors,
 } from '../public/measure.js';
 
 // A 70 px / 5 ft square grid → 14 px per foot: the scale the shapes below read
@@ -200,4 +201,21 @@ test('measurementRegion describes each shape with a correct bounding box', () =>
   assert.equal(cone.pts.length, 3);
   // apex at origin; base corners at (100, ±50) → the 5e cone as wide as it is long.
   assert.deepEqual(cone.bbox, [0, -50, 100, 50]);
+});
+
+// --- measurementAnchors ------------------------------------------------------
+
+test('anchors sit on the raw endpoints for ruler/cone/circle', () => {
+  const m = { shape: 'ruler', origin: { x: 10, y: 20 }, end: { x: 110, y: 40 } };
+  assert.deepEqual(measurementAnchors(m), { origin: { x: 10, y: 20 }, end: { x: 110, y: 40 } });
+});
+
+test('a square’s far anchor is its rendered corner, not the raw end', () => {
+  // Dragged 100 right but only 30 down: the side rubber-bands to 100, so the
+  // rendered far corner is (100, 100) from the origin — the raw end sits inside.
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 100, y: 30 } };
+  assert.deepEqual(measurementAnchors(m).end, { x: 100, y: 100 });
+  // Dragged into the opposite quadrant: the corner follows the drag's direction.
+  const back = { shape: 'square', origin: { x: 100, y: 100 }, end: { x: 40, y: 90 } };
+  assert.deepEqual(measurementAnchors(back).end, { x: 40, y: 40 });
 });

@@ -185,7 +185,7 @@ Standardised, consistent screen to screen:
   so the selected segment can glow ember (reveal/hide, grid type) or azure
   (DM-only / **Shared**).
 - **Chips** — `.chip--live` (azure, "Viewer live"), `.chip--presented` (ember,
-  "On air"), `.chip--dm` (neutral).
+  "On air"), `.chip--dm` (violet, "DM-only" — the `--dm` signal as a chip).
 - **Switch** — on/off (overlay visibility, show-grid-on-Viewer). **Range** with a
   mono readout (brush size, zoom, falloff). **Tooltip** on `.tip[data-tip]`.
 - Every interactive element ships default / hover / focus-visible / active /
