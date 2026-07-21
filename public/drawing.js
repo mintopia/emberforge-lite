@@ -67,6 +67,9 @@ export function normalizeDrawing(d) {
     strokes,
     color: hex(o.color, DEFAULT_DRAWING_COLOR),
     thickness: Math.max(MIN_THICKNESS, num(o.thickness, 6)),
+    // Whether scene lighting darkens this Drawing. Off by default: a Drawing
+    // is an annotation, not map content, unless the DM opts it in (ADR-0009).
+    litBy: o.litBy === true,
     // Spin about the derived box's centre, like a Text (ticket 03 idiom);
     // the points stay the unrotated placement.
     rotation: normalizeRotation(o.rotation),

@@ -4,7 +4,7 @@
 // overlays[] → objects[] migration.
 //
 // A Scene's content is one ordered array of typed Objects (ADR-0007):
-//   { id, type: overlay|measurement|text|drawing, name, visible, shared, locked, …typeSpecific }
+//   { id, type: overlay|measurement|text|drawing|light, name, visible, shared, locked, …typeSpecific }
 // Array order is the z-order (earlier paints underneath). Every Object carries
 // two independent axes — `visible` (off ⇒ hidden on the DM View and the Viewer
 // alike) and `shared` (off ⇒ the Viewer never sees it) — plus `locked`, the
@@ -23,6 +23,7 @@ import { normalizeOverlay } from './overlays.js';
 import { normalizeMeasurement } from './measure.js';
 import { normalizeText } from './text.js';
 import { normalizeDrawing } from './drawing.js';
+import { normalizeLight, normalizeLighting } from './light.js';
 
 export const FOG_LAYER_ID = 'fog';
 
@@ -55,6 +56,7 @@ const GEOMETRY = {
   text(o) {
     const g = normalizeText(o);
     return {
+      litBy: g.litBy,
       text: g.text,
       x: g.x,
       y: g.y,
@@ -72,7 +74,22 @@ const GEOMETRY = {
   },
   drawing(o) {
     const g = normalizeDrawing(o);
-    return { strokes: g.strokes, color: g.color, thickness: g.thickness, rotation: g.rotation };
+    return { strokes: g.strokes, color: g.color, thickness: g.thickness, rotation: g.rotation, litBy: g.litBy };
+  },
+  light(o) {
+    const g = normalizeLight(o);
+    return {
+      x: g.x,
+      y: g.y,
+      color: g.color,
+      intensity: g.intensity,
+      radius: g.radius,
+      falloff: g.falloff,
+      lit: g.lit,
+      flicker: g.flicker,
+      animation: g.animation,
+      speed: g.speed,
+    };
   },
 };
 
@@ -156,7 +173,10 @@ export function migrateSceneObjects(scene) {
   }
   if (!objects.some(isFogLayer)) objects.push(fogLayer());
   const { overlays, ...rest } = s;
-  return { ...rest, objects };
+  // The Ambient Light rides the same lazy migration: a Scene from before
+  // lighting existed has no `lighting` field, and the gate's default (level 1,
+  // white) renders pixel-identically to no lighting at all (ADR-0009).
+  return { ...rest, objects, lighting: normalizeLighting(s.lighting) };
 }
 
 // The whole library's migration: every Scene in every Campaign, everything else

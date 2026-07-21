@@ -104,7 +104,7 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light']);
 });
 
 test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {

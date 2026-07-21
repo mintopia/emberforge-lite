@@ -18,6 +18,7 @@ import { defaultGrid, normalizeGrid } from '../public/grid.js';
 import { defaultOverlay } from '../public/overlays.js';
 import { measurementPixels } from '../public/measure.js';
 import { fogMaskSize } from '../public/fog.js';
+import { defaultLighting, normalizeLighting } from '../public/light.js';
 import {
   normalizeObject,
   isFogLayer,
@@ -76,6 +77,7 @@ function newScene(id, name) {
     camera: null,
     cameraLocked: false,
     grid: defaultGrid(),
+    lighting: defaultLighting(),
     objects: [fogLayer()],
     fog: null,
   };
@@ -352,6 +354,24 @@ export class Store {
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
+      case 'scene/set-lighting': {
+        // The DM tunes the Scene's Ambient Light — Light Level and Colour
+        // (ADR-0009). Same contract as scene/set-grid: a partial patch merges
+        // onto the current value and passes the normalizeLighting gate, an
+        // ineffective patch returns null so no needless broadcast fires.
+        // Persistent state that mirrors to the Viewer like any other live edit.
+        const patch = message.lighting;
+        if (!patch || typeof patch !== 'object') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const current = normalizeLighting(found.scene.lighting);
+        const lighting = normalizeLighting({ ...current, ...patch });
+        if (lighting.level === current.level && lighting.color === current.color) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], lighting };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
       case 'fog/touch': {
         // The DM has saved a repainted Fog mask. The pixels were written to the
         // Scene's asset folder by the server (the browser authored the PNG); this
@@ -414,6 +434,22 @@ export class Store {
               : this.#newId();
           object = normalizeObject({ ...desc, id, type: 'drawing' });
           if (object.strokes.length === 0) return null; // a strokeless Drawing is nothing
+          at = objects.length;
+        } else if (desc.type === 'light') {
+          // A Light is a point in Scene Space; everything else has a sane
+          // default in the normalizeLight gate. Born Lit and Shared unless the
+          // message opts out — the one type that reverses the compose-privately
+          // default, because a light is stagecraft aimed at the players' screen
+          // and placing one that visibly does nothing reads as broken
+          // (ADR-0009). Its stack slot never affects rendering, so it just
+          // lands on top.
+          if (![desc.x, desc.y].every(Number.isFinite)) return null;
+          object = normalizeObject({
+            ...desc,
+            id: this.#newId(),
+            type: 'light',
+            shared: desc.shared !== false,
+          });
           at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
@@ -482,6 +518,7 @@ export class Store {
             if (typeof patch[k] === 'string') merged[k] = patch[k];
           }
           if (typeof patch.bold === 'boolean') merged.bold = patch.bold;
+          if (typeof patch.litBy === 'boolean') merged.litBy = patch.litBy;
           // The empty-Text gate, like the zero-size one above: a patch may not
           // erase the words (the client deletes the Object instead).
           if (merged.text.trim() === '') return null;
@@ -494,6 +531,21 @@ export class Store {
             if (Number.isFinite(patch[k])) merged[k] = patch[k];
           }
           if (typeof patch.color === 'string') merged.color = patch.color;
+          if (typeof patch.litBy === 'boolean') merged.litBy = patch.litBy;
+        } else if (current.type === 'light') {
+          // Position and the emission knobs; Lit/Doused rides the same patch
+          // (it is a Light-specific field, not one of the common axes). Each
+          // is type-checked here, value-checked by the normalizeObject gate
+          // below (junk colour/animation fall back there).
+          for (const k of ['x', 'y', 'intensity', 'radius', 'falloff', 'speed']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          for (const k of ['lit', 'flicker']) {
+            if (typeof patch[k] === 'boolean') merged[k] = patch[k];
+          }
+          for (const k of ['color', 'animation']) {
+            if (typeof patch[k] === 'string') merged[k] = patch[k];
+          }
         }
         const object = normalizeObject(merged);
         // The strokeless gate, like the empty-Text one: a patch may not erase

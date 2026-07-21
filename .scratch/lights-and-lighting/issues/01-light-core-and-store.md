@@ -1,7 +1,15 @@
 # 01 — Light core + store: schema, messages, migration
 
 Type: task
-Status: open
+Status: resolved
+
+## Answer
+
+`public/light.js` (normalize gates, feet→px radius, `lightEmits`,
+`lightGradientStops`); `type:'light'` in the objects.js registry; `litBy` on
+Text/Drawing gates; store: `scene.lighting` on create + lazy migration in
+`migrateSceneObjects`, `scene/set-lighting`, light add/update branches.
+317 tests green; lights born Lit+Shared verified round-trip.
 
 The DOM-free foundation. No pixels, no UI.
 

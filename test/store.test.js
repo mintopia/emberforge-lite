@@ -1164,3 +1164,124 @@ test('palette/remove drops the colour at an index; a bad index is ignored', () =
   assert.deepEqual(state.customColors, ['#222222', '#333333']);
   assert.equal(store.apply({ type: 'palette/remove', index: 9 }), null);
 });
+
+// --- Lights & lighting (ADR-0009) --------------------------------------------
+
+function addLight(store, sceneId, l = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'light', x: 400, y: 300, ...l },
+  });
+}
+
+test('a fresh scene carries the fully-lit Ambient Light default', () => {
+  const store = storeWithOneScene();
+  assert.deepEqual(store.getState().campaigns[0].scenes[0].lighting, { level: 1, color: '#ffffff' });
+});
+
+test('a pre-lighting scene lazily migrates to the fully-lit default on load', () => {
+  const store = seededStore({
+    campaigns: [{ id: 'c1', name: 'A', scenes: [{ id: 's1', name: 'Old', overlays: [] }] }],
+    presentedSceneId: null,
+    rev: 0,
+  });
+  assert.deepEqual(store.getState().campaigns[0].scenes[0].lighting, { level: 1, color: '#ffffff' });
+});
+
+test('scene/set-lighting merges a patch through the gate; a no-op returns null', () => {
+  const store = storeWithOneScene();
+  const night = store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: { level: 0.25, color: '#33445F' } });
+  assert.deepEqual(night.campaigns[0].scenes[0].lighting, { level: 0.25, color: '#33445f' });
+
+  // A partial patch keeps the other knob.
+  const darker = store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: { level: 0 } });
+  assert.deepEqual(darker.campaigns[0].scenes[0].lighting, { level: 0, color: '#33445f' });
+
+  // Junk values fall back through the gate — colour reverts to white, an
+  // out-of-range level clamps; re-sending the current value changes nothing.
+  const gated = store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: { level: 9, color: 'night' } });
+  assert.deepEqual(gated.campaigns[0].scenes[0].lighting, { level: 1, color: '#ffffff' });
+  assert.equal(store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: { level: 1 } }), null);
+  assert.equal(store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: 'dark' }), null);
+  assert.equal(store.apply({ type: 'scene/set-lighting', id: 'nope', lighting: { level: 0 } }), null);
+});
+
+test('scene/set-lighting persists through duplicate', () => {
+  const store = storeWithOneScene();
+  store.apply({ type: 'scene/set-lighting', id: 'id2', lighting: { level: 0.5, color: '#202040' } });
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  assert.deepEqual(state.campaigns[0].scenes[1].lighting, { level: 0.5, color: '#202040' });
+});
+
+test('a placed Light persists as an Object, born Lit and Shared (ADR-0009)', () => {
+  const store = storeWithBackground();
+  const state = addLight(store, 'id2', { color: '#FFAA33', radius: 30 });
+  const light = objectsOf(state)[0];
+  assert.equal(light.type, 'light');
+  assert.equal(light.lit, true);
+  assert.equal(light.shared, true, 'the one type that reverses the compose-privately default');
+  assert.equal(light.visible, true);
+  assert.deepEqual([light.x, light.y], [400, 300]);
+  assert.equal(light.color, '#ffaa33');
+  assert.equal(light.radius, 30);
+  assert.equal(light.falloff, 0.5);
+  assert.equal(light.intensity, 1);
+  assert.equal(light.animation, 'none');
+  assert.equal(light.flicker, false);
+  // The message can still opt a Light out of Shared.
+  const dmOnly = objectsOf(addLight(store, 'id2', { shared: false }))[1];
+  assert.equal(dmOnly.shared, false);
+});
+
+test('a Light needs Scene Space and a real point', () => {
+  const noBackground = storeWithOneScene();
+  assert.equal(addLight(noBackground, 'id2'), null);
+  const store = storeWithBackground();
+  assert.equal(addLight(store, 'id2', { x: 'here' }), null);
+});
+
+test('object/update retunes a Light through the gate; a no-op returns null', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addLight(store, 'id2'))[0].id;
+
+  const tuned = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { x: 10, intensity: 0.6, radius: 40, falloff: 0.2, lit: false, flicker: true, animation: 'pulse', speed: 0.8, color: '#FF0000' },
+  });
+  const light = objectsOf(tuned)[0];
+  assert.deepEqual(
+    [light.x, light.y, light.intensity, light.radius, light.falloff, light.lit, light.flicker, light.animation, light.speed, light.color],
+    [10, 300, 0.6, 40, 0.2, false, true, 'pulse', 0.8, '#ff0000'],
+  );
+
+  // Junk falls back through the gate rather than landing.
+  const gated = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { animation: 'strobe', radius: 0 } });
+  assert.equal(objectsOf(gated)[0].animation, 'none');
+  assert.equal(objectsOf(gated)[0].radius, 1, 'radius clamps to the 1 ft minimum');
+  // Re-sending the same values changes nothing.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { intensity: 0.6 } }), null);
+});
+
+test('the common axes and list plumbing treat a Light like any Object', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addLight(store, 'id2'))[0].id;
+  const doused = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
+  assert.equal(objectsOf(doused)[0].visible, false);
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'Brazier' });
+  assert.equal(objectsOf(named)[0].name, 'Brazier');
+  const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });
+  assert.equal(objectsOf(removed).length, 0);
+});
+
+test('litBy opts a Text or Drawing into scene lighting; default is exempt', () => {
+  const store = storeWithBackground();
+  const tId = objectsOf(addText(store, 'id2'))[0].id;
+  assert.equal(objectsOf(store.getState())[0].litBy, false, 'signage by default');
+  const lit = store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { litBy: true } });
+  assert.equal(objectsOf(lit)[0].litBy, true);
+  // A non-boolean never lands.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { litBy: 'yes' } }), null);
+});

@@ -92,6 +92,9 @@ export function normalizeText(t) {
     outlineWidth: Math.max(0, num(o.outlineWidth, 0)),
     align: TEXT_ALIGNS.includes(o.align) ? o.align : 'left',
     bold: o.bold === true,
+    // Whether scene lighting darkens this Text. Off by default: Text is
+    // treated as signage, not map content, unless the DM opts it in (ADR-0009).
+    litBy: o.litBy === true,
     // How see-through the letters render, 0..1 (1 = opaque, the default).
     opacity: Math.max(0, Math.min(1, num(o.opacity, 1))),
     // Spin about the derived box's centre, like an overlay (ticket 03 idiom);

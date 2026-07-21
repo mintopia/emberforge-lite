@@ -59,4 +59,6 @@ Light). Occlusion (walls/doors) is explicitly future scope.
 
 ## Decisions-so-far
 
-(appended as tickets resolve)
+- 01 resolved: light core + store landed (`public/light.js`, registry, `scene/set-lighting`,
+  lazy `lighting` migration in `migrateSceneObjects` — pre-lighting saves read as level 1 white).
+  Gradient contract: `lightGradientStops` → plateau to (1−falloff)·radius, linear fade to rim.
