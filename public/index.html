@@ -75,9 +75,12 @@
         </div>
       </main>
 
-      <!-- Inspector: contextual controls for the Presented Scene. For this ticket
-           it configures the Grid; later tickets swap it per active tool. -->
-      <aside class="inspector" id="inspector" data-tool="grid"><!-- rendered from state --></aside>
+      <!-- Inspector: a pinned Scene header over a Grid / Overlays / tool-options
+           accordion. Each section folds; the whole rail collapses (below). -->
+      <aside class="inspector" id="inspector" data-tool="select"><!-- rendered from state --></aside>
+
+      <!-- Slim tab to re-open the inspector once it's folded away. -->
+      <button class="inspector-expand" id="inspector-expand" title="Show the inspector" aria-label="Show the inspector">«</button>
     </div>
 
     <!-- Themed confirm dialog for destructive actions (replaces OS confirm()).
@@ -89,6 +92,21 @@
         <div class="modal-actions">
           <button type="submit" class="btn" value="cancel">Cancel</button>
           <button type="submit" class="btn btn--danger" id="confirm-ok" value="confirm">Delete</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Themed text-entry dialog (replaces OS prompt()): naming Scenes/Campaigns.
+         OK is first in the DOM so Enter submits it; the actions row is reversed in
+         CSS so Cancel still reads on the left. -->
+    <dialog class="modal" id="prompt-modal" aria-labelledby="prompt-title">
+      <form method="dialog" class="modal-card">
+        <h2 class="modal-title" id="prompt-title"></h2>
+        <label class="modal-label" id="prompt-label" for="prompt-input"></label>
+        <input class="modal-input" id="prompt-input" type="text" autocomplete="off" />
+        <div class="modal-actions modal-actions--prompt">
+          <button type="submit" class="btn btn--primary" id="prompt-ok" value="confirm">Save</button>
+          <button type="submit" class="btn" value="cancel">Cancel</button>
         </div>
       </form>
     </dialog>

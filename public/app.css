@@ -498,11 +498,9 @@ body {
   display: inline-flex;
 }
 
-/* On hover the actions take the trailing space, so drop the "On air" chip to
-   keep the name readable in the narrow panel. */
-.scene:hover .chip--presented,
-.scene:focus-within .chip--presented {
-  display: none;
+/* Campaign row actions reveal on keyboard focus too, not just hover. */
+.campaign > summary:focus-within .row-actions {
+  opacity: 1;
 }
 
 .row-actions .btn--icon:hover {
@@ -524,7 +522,7 @@ body {
 
 .scene {
   display: grid;
-  grid-template-columns: auto 44px 1fr auto auto;
+  grid-template-columns: auto 44px 1fr auto;
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2);
@@ -740,6 +738,26 @@ body {
   box-shadow:
     0 0 0 2px var(--bg),
     0 0 0 4px var(--ember);
+}
+
+/* A hairline between tool groups (select | fog | measure | ping). */
+.tool-sep {
+  align-self: center;
+  width: 1px;
+  height: 20px;
+  margin: 0 var(--sp-1);
+  background: var(--border);
+}
+
+/* Eight tools is a lot of rail — drop the labels to icons on tighter widths, keeping
+   only the active tool's label so the current mode still reads. */
+@media (max-width: 1360px) {
+  .tool-bar .tool:not(.is-on) .tool-label {
+    display: none;
+  }
+  .tool-bar .tool {
+    padding: 0 var(--sp-2);
+  }
 }
 
 /* The Presented Scene shows whole and undistorted; the DM frames a 16:9 Camera
@@ -1896,17 +1914,6 @@ body.viewer {
   background: var(--surface-3);
   outline: 1px solid var(--ember-dim);
 }
-.scene .go-live {
-  opacity: 0;
-  color: var(--ink-faint);
-}
-.scene:hover .go-live,
-.scene:focus-within .go-live {
-  opacity: 1;
-}
-.scene .go-live:hover {
-  color: var(--ember-bright);
-}
 
 /* Inspector Scene header: identity, On-air hand-off, background picker, Camera lock. */
 .scene-head {
@@ -2015,4 +2022,179 @@ body.viewer {
 }
 .fog-cursor[hidden] {
   display: none;
+}
+
+/* --- Camera inert outside Select -------------------------------------------- */
+
+/* The Camera frame is only grabbable with the Select tool; in every other tool it
+   stays visible for framing but ignores the pointer, so fog/measure/ping gestures
+   reach the map beneath it. */
+.camera.is-inert {
+  pointer-events: none;
+  cursor: default;
+}
+
+/* --- Inspector accordion ---------------------------------------------------- */
+
+.insp-head {
+  border-bottom: 1px solid var(--border);
+}
+
+.insp-sections {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Each section is a folding <details>; a re-render restores its open state from the
+   view-local set, so the DM's folds stick. */
+.insp-section {
+  border-bottom: 1px solid var(--border);
+}
+
+.insp-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.insp-summary::-webkit-details-marker {
+  display: none;
+}
+.insp-summary:hover {
+  background: var(--surface-2);
+}
+.insp-summary:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 2px var(--bg),
+    inset 0 0 0 4px var(--ember);
+}
+
+.insp-summary .caret {
+  color: var(--ink-faint);
+  font-size: var(--text-xs);
+  transition: transform var(--dur) var(--ease-out);
+}
+.insp-section[open] > .insp-summary .caret {
+  transform: rotate(90deg);
+}
+
+.insp-title {
+  flex: 1;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+/* Count pill on a section header (e.g. how many Overlays). */
+.insp-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: var(--surface-3);
+  border-radius: var(--r-full);
+}
+
+/* The body sheds the section's own top padding — the summary already spaces it. */
+.insp-section .inspector-body {
+  padding-top: var(--sp-2);
+}
+
+/* --- Scene-header actions --------------------------------------------------- */
+
+.scene-head-actions {
+  display: flex;
+  gap: 2px;
+}
+.scene-head-actions .btn--icon {
+  color: var(--ink-faint);
+}
+.scene-head-actions .btn--icon:hover {
+  color: var(--ink);
+}
+.scene-head-actions [data-action="scene-delete"]:hover {
+  color: var(--danger);
+}
+
+/* --- Inspector collapse ----------------------------------------------------- */
+
+.inspector-expand {
+  display: none;
+}
+/* Collapsed: the inspector is out of flow and the re-open tab is absolutely
+   positioned on the right edge, so only the library + stage remain in the grid. */
+.app.inspector-collapsed {
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+}
+.app.inspector-collapsed .inspector {
+  display: none;
+}
+/* Both rails folded: the stage takes the whole width. */
+.app.library-collapsed.inspector-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app.inspector-collapsed .inspector-expand {
+  position: absolute;
+  right: 0;
+  top: calc(52px + var(--sp-3));
+  z-index: var(--z-controls);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 40px;
+  padding: 0;
+  color: var(--ink-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-right: none;
+  border-radius: var(--r-md) 0 0 var(--r-md);
+  cursor: pointer;
+}
+.app.inspector-collapsed .inspector-expand:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+
+/* --- Prompt modal ----------------------------------------------------------- */
+
+.modal-label {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.modal-label[hidden] {
+  display: none;
+}
+.modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--sp-2) var(--sp-3);
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.modal-input:focus-visible {
+  outline: none;
+  border-color: var(--ember-dim);
+  box-shadow: 0 0 0 3px var(--ember-tint);
+}
+/* OK is first in the DOM (so Enter submits it); reverse the row so Cancel still
+   reads on the left. */
+.modal-actions--prompt {
+  flex-direction: row-reverse;
 }
