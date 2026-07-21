@@ -3041,6 +3041,22 @@ body.viewer {
   pointer-events: none;
 }
 
+/* Snap size: the lattice Shift-drags land on, as a fraction of a grid cell —
+   ½ is the historic default; ¼ and ⅛ serve fiddly wall tracing. View-local,
+   like every display control here. */
+.sb-snap {
+  gap: 2px;
+}
+.sb-snap-opt {
+  min-width: 24px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+}
+.sb-snap-opt.is-on {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+}
+
 /* The work light: prep-bench mode for the DM View — no Fog tint, flat white
    light. Pure CSS: the lighting layer is a multiply buffer, so not painting
    it at all IS uniform white. The Fog and Light tools peek through while

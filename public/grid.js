@@ -113,17 +113,27 @@ export function feetToPixels(grid, feet) {
 // --- Shift-snap --------------------------------------------------------------
 
 // Snap a Scene-Space point to the Grid — what holding Shift does to a move or
-// resize under the Select tool. Square grids snap to the half-cell lattice
-// (cell corners, centres and edge midpoints — fine enough to either align to a
-// line or centre in a cell); hex grids snap to the nearest hex centre.
-export function snapPointToGrid(grid, p) {
+// resize under the Select tool. Square grids snap to a lattice of
+// `fraction` × cell pitch — the DM-selectable snap size (1, ½, ¼, ⅛ of a
+// cell; ½ is the long-standing default: corners, centres and edge midpoints).
+// Hex grids snap to the nearest hex centre whatever the fraction — centres
+// are the only lattice a staggered layout honestly offers.
+export function snapPointToGrid(grid, p, fraction = 0.5) {
   const g = normalizeGrid(grid);
   if (g.type === 'hex') return snapToHexCentre(g, p);
-  const step = g.cell / 2;
+  const step = g.cell * snapFractionOf(fraction);
   return {
     x: g.offsetX + Math.round((p.x - g.offsetX) / step) * step,
     y: g.offsetY + Math.round((p.y - g.offsetY) / step) * step,
   };
+}
+
+// The legal snap fractions, coarse to fine. Junk coerces to the ½ default so
+// a bad caller degrades to the historic behaviour, never to a zero step.
+export const SNAP_FRACTIONS = [1, 0.5, 0.25, 0.125];
+
+function snapFractionOf(fraction) {
+  return SNAP_FRACTIONS.includes(fraction) ? fraction : 0.5;
 }
 
 // The nearest hex centre, by inverting the same staggered layout hexPath
@@ -144,11 +154,11 @@ function snapToHexCentre(g, p) {
   return { x: g.offsetX + i * step, y: g.offsetY + j * g.cell + nudge };
 }
 
-// Snap a length to half-cell multiples, never collapsing below one half-cell —
-// the Shift-resize for overlays, whose aspect lock means one axis rules.
-export function snapLengthToGrid(grid, len) {
+// Snap a length to multiples of the snap lattice, never collapsing below one
+// step — the Shift-resize for overlays, whose aspect lock means one axis rules.
+export function snapLengthToGrid(grid, len, fraction = 0.5) {
   const g = normalizeGrid(grid);
-  const step = g.cell / 2;
+  const step = g.cell * snapFractionOf(fraction);
   return Math.max(step, Math.round(len / step) * step);
 }
 

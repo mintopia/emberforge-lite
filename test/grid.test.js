@@ -202,3 +202,27 @@ test('snapLengthToGrid rounds to half-cell multiples and never collapses', () =>
   assert.equal(snapLengthToGrid(g, 100), 105);
   assert.equal(snapLengthToGrid(g, 10), 35, 'clamped to one half-cell');
 });
+
+test('snapPointToGrid takes a lattice fraction of the cell — the DM snap-size choice', () => {
+  const g = { type: 'square', cell: 80, offsetX: 10, offsetY: 0 };
+  // Full cells only: 47 is nearest the offset corner at 10.
+  assert.deepEqual(snapPointToGrid(g, { x: 47, y: 47 }, 1), { x: 10, y: 80 });
+  // Quarter cells (step 20): 47 → 50, 47 → 40.
+  assert.deepEqual(snapPointToGrid(g, { x: 47, y: 47 }, 0.25), { x: 50, y: 40 });
+  // Eighth cells (step 10): 47 → 50 on both axes.
+  assert.deepEqual(snapPointToGrid(g, { x: 47, y: 47 }, 0.125), { x: 50, y: 50 });
+  // Unspecified stays the half-cell lattice — the long-standing default.
+  assert.deepEqual(snapPointToGrid(g, { x: 47, y: 47 }), { x: 50, y: 40 });
+});
+
+test('a hex grid ignores the fraction — centres are the only honest lattice', () => {
+  const g = { type: 'hex', orientation: 'pointy', cell: 70, offsetX: 0, offsetY: 0 };
+  assert.deepEqual(snapPointToGrid(g, { x: 72, y: 62 }, 0.125), snapPointToGrid(g, { x: 72, y: 62 }));
+});
+
+test('snapLengthToGrid follows the fraction, still never collapsing below one step', () => {
+  const g = { type: 'square', cell: 80 };
+  assert.equal(snapLengthToGrid(g, 47, 0.25), 40);
+  assert.equal(snapLengthToGrid(g, 3, 0.25), 20, 'clamped to one quarter-cell');
+  assert.equal(snapLengthToGrid(g, 100, 1), 80);
+});

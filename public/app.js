@@ -264,6 +264,10 @@ let lightPreview = false;
 // The Fog and Light tools peek through while active (CSS), so the DM never
 // paints fog or rigs lights into an invisible layer.
 let workLight = false;
+// View-local snap size: the lattice Shift-drags land on, as a fraction of a
+// grid cell (status-bar choice; ½ is the historic default, ¼ and ⅛ serve
+// fiddly wall tracing). Square grids only — hex snap stays centres.
+let snapFraction = 0.5;
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -3493,6 +3497,7 @@ const sbZoomEl = document.getElementById('zoom-pct');
 const gridToggleEl = document.getElementById('grid-toggle');
 const lightPreviewEl = document.getElementById('light-preview');
 const workLightEl = document.getElementById('work-light');
+const snapSizeEl = document.getElementById('snap-size');
 const fogCursorEl = document.getElementById('fog-cursor');
 
 function clampZoom(z) {
@@ -3680,6 +3685,11 @@ function renderStatusbar() {
     workLightEl.setAttribute('aria-pressed', String(workLight));
     workLightEl.classList.toggle('is-on', workLight);
   }
+  for (const b of snapSizeEl?.querySelectorAll('.sb-snap-opt') ?? []) {
+    const on = Number(b.dataset.snap) === snapFraction;
+    b.setAttribute('aria-pressed', String(on));
+    b.classList.toggle('is-on', on);
+  }
   if (!isFogTool() && fogCursorEl) fogCursorEl.hidden = true;
 }
 
@@ -3698,6 +3708,15 @@ lightPreviewEl?.addEventListener('click', () => {
   if (!scene?.background) return;
   lightPreview = !lightPreview;
   paintDmLight(scene);
+  renderStatusbar();
+});
+
+// The snap-size choice: view-local, read live by every Shift-snap (even
+// mid-drag — switching sizes during a gesture takes effect on the next move).
+snapSizeEl?.addEventListener('click', (e) => {
+  const b = e.target.closest('.sb-snap-opt');
+  if (!b) return;
+  snapFraction = Number(b.dataset.snap);
   renderStatusbar();
 });
 
@@ -4070,7 +4089,7 @@ function onObjMove(e) {
               : ref.type === 'light'
                 ? { x: ref.startL.x, y: ref.startL.y }
                 : ref.startOrigin;
-      const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
+      const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy }, snapFraction);
       dx = snapped.x - base.x;
       dy = snapped.y - base.y;
     }
@@ -4115,7 +4134,7 @@ function onObjMove(e) {
 // the handle's anchor stays put — the Shift-resize lock. Width rules and height
 // follows, since the aspect lock ties the two axes together.
 function snapOverlayScale(d, item) {
-  const dW = snapLengthToGrid(d.grid, item.rect.w) - item.startRect.w;
+  const dW = snapLengthToGrid(d.grid, item.rect.w, snapFraction) - item.startRect.w;
   const h = d.handle;
   const aspect = item.startRect.w / item.startRect.h;
   const horizontal = h.includes('e') || h.includes('w');
@@ -4763,7 +4782,7 @@ function onMeasureMoveDrag(e) {
   // An endpoint grip: that point tracks the pointer, the other stays put.
   // Shift locks the dragged point to the Grid.
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+  if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
   if (d.m.shape === 'square' && d.m.rotation) {
     p = rotateAboutDeg(p, d.centre, -d.m.rotation);
   }
@@ -5325,7 +5344,7 @@ function onLightDrag(e) {
   if (!d) return;
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
   if (d.mode === 'move') {
-    if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+    if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
     d.light = { ...d.light, x: p.x, y: p.y };
     d.patch = { x: p.x, y: p.y };
   } else {
@@ -5574,7 +5593,7 @@ function resolveWallPoint(e, rect, scene) {
   }
   const end = nearestOpenEnd(raw, sceneObjects(scene), tol);
   if (end) return { p: { x: end.x, y: end.y }, snap: end, closing: false };
-  return { p: e.shiftKey ? snapPointToGrid(normalizeGrid(scene.grid), raw) : raw, snap: null, closing: false };
+  return { p: e.shiftKey ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw, snap: null, closing: false };
 }
 
 function paintWallPreview() {
@@ -5828,7 +5847,7 @@ function onWallEditMove(e) {
   // pristine start geometry; Shift lands it on the Grid. Never an endpoint
   // fuse — snapping and merging are draw-time moves (ADR-0010).
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+  if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
   const next = moveWallVertex(d.w, d.index, p);
   if (!next) return;
   d.live = { ...d.w, ...next };
