@@ -2009,21 +2009,18 @@ function fogBody(scene) {
     </div>`;
 }
 
-// The Measure inspector: pick the shape and whether the next Measurement is
-// DM-only or shared, then draw it on the map. The shape/share choice is view-local
-// (it sends nothing) — drawing on the stage is what creates a Measurement. Azure is
-// reserved for "shared to the Viewer" (DESIGN.md), so the Visibility picker glows
-// azure ONLY on Shared; the private DM-only choice stays neutral. The tone follows
-// the active value, matching the Shared/DM-only chips on each drawn row.
+// The Measure inspector. No settings: a new Measurement is born DM-only like
+// every other Object (compose privately, then reveal — ADR-0007), and sharing
+// happens after the draw — its list row or its selection panel's header chip,
+// the same place every type does it. The panel just explains the gesture.
 function measureBody(scene) {
   const shape = shapeLabel(activeTool); // the measure tools' ids are the shape ids
   return `
     <div class="inspector-body">
-      <p class="insp-sub">The <b>${shape}</b> tool is active — drag on the map to draw it. Each is sized via the Grid scale; shared ones show live on the Viewer.</p>
-      ${segmented('Visibility', 'shared', measureTool.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
+      <p class="insp-sub">The <b>${shape}</b> tool is active — drag on the map to draw it. Each is sized via the Grid scale.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Drawn Measurements live in the object list below; pick one with the Select tool to edit it.'
+          ? 'New Measurements start DM-only — share one from its row in the list below (or its panel’s chip) to show it on the Viewer.'
           : 'Add a background first — Measurements are drawn on the map.'
       }</p>
     </div>`;
@@ -4423,16 +4420,9 @@ function onRelayedFogStroke(msg) {
 
 // --- measurements -----------------------------------------------------------
 
-// The Measure tool's one setting: the DM-only/shared choice the next draw takes
-// (view-local — deleting/hiding drawn ones happens on the object list or the
-// selection panel now).
-inspectorEl.addEventListener('click', (e) => {
-  const seg = e.target.closest('[data-measure-set]');
-  if (!seg || !inspectorEl.contains(seg)) return;
-  // Shape is the active toolbar tool now; the inspector only sets shared vs DM-only.
-  measureTool.shared = seg.dataset.value === 'shared';
-  renderInspector();
-});
+// (The Measure tool has no panel settings any more: a new Measurement is born
+// DM-only — `measureTool.shared` stays false — and is shared afterwards from
+// its row or its selection panel's header chip.)
 
 // The selection panels' edits (all change events): a Measurement's size and its
 // grid effect (highlight) — show/hide and sharing moved to the list rows. Each is
