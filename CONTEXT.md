@@ -25,9 +25,9 @@ A single prepared map belonging to a Campaign: one background image, a grid, and
 _Avoid_: map, board, level
 
 **Object**:
-A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, or a Measurement. Every Object carries the same two independent axes and a lock, whatever its type:
-- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer.
-- **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal.
+A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, a Measurement, a Light, a Wall, or a Door. Every Object carries a lock and up to two independent axes, whatever its type:
+- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer (for a Wall or Door, it also stops blocking light).
+- **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal. Walls and Doors have no Shared axis: they are invisible to players by nature and always take effect on both views.
 - **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list.
 The Fog is a layer in the same stack but is not an Object: it can't be hidden, locked, or shared, only re-ordered.
 _Avoid_: item, element, shape, entity
@@ -67,6 +67,14 @@ _Avoid_: global light, environment, shade, darkness
 **Light**:
 An Object that emits light from a point in Scene Space, with a colour, intensity, radius, and falloff. Carries the universal Object axes (Visible, Shared, Locked) plus a Light-specific **On / Off** toggle: a Light that is Off keeps its marker in the DM View but emits nothing anywhere. A DM-only Light illuminates the DM View only; a Shared Light illuminates both views. Its position in the Object stack does not affect how its light renders.
 _Avoid_: light source, lamp, glow, emitter, lit/doused (too prose-like)
+
+**Wall**:
+An Object that blocks light: a chain of straight segments in Scene Space, open or closed, that placed Lights cannot illuminate past (Ambient Light is never blocked). The wall line itself is DM chrome — players never see it, only its effect as shadow. A Wall carries Visible and Locked but no Shared axis: when visible it occludes both views, and when hidden it blocks nothing. A wall that can block or unblock is not a Wall — it's a Door.
+_Avoid_: barrier, occluder, obstacle, line-of-sight blocker
+
+**Door**:
+An Object that is a single blocking segment with an **Open / Closed** state: Closed blocks light exactly like a Wall segment; Open blocks nothing while keeping its marker in the DM View. Like a Wall, it is invisible to players and has no Shared axis. Converting a Wall segment into a Door splits that Wall; a new Door starts Closed.
+_Avoid_: gate, portal, opening, passage
 
 **Ping**:
 An ephemeral attention marker the DM drops on a point to draw players' eyes — an animated expanding ring that auto-expires after a couple of seconds. Always shared to the Viewer.
