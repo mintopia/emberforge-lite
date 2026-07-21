@@ -10,7 +10,7 @@ import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import { normalizeMeasurement, measurementFeet, measurementSvg, measurementPixels } from './measure.js';
-import { normalizePing, pingSvg, PING_TTL_MS } from './ping.js';
+import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -58,8 +58,9 @@ let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the pa
 // The active toolbar tool — it drives both how a pointer acts on the map and which
 // inspector panels show. 'config' is a settings mode (no canvas gesture) that gates
 // the scene-settings panels (Background, Grid, Camera); 'select' manipulates the
-// Camera/Overlays; the rest are the Fog / Measure / Ping map gestures.
-let activeTool = 'config';
+// Camera/Overlays; the rest are the Fog / Measure / Ping map gestures. Opening a
+// Scene lands on Select (see openForEditing).
+let activeTool = 'select';
 let selectedOverlayId = null; // the overlay being placed on the stage, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
 // Measurements are ephemeral (never persisted, never in server state): the DM's
@@ -74,9 +75,12 @@ let measureDrag = null; // in-flight draw gesture, or null when idle
 // Measurements they're fire-and-forget: the DM drops one, it rings for a couple of
 // seconds on both screens (always shared), then it auto-expires. `pings` holds the
 // live ones for the presented Scene; `pingTimers` holds each one's expiry timeout.
-let pings = []; // { id, at:{x,y} } currently ringing on pingSceneId
+let pings = []; // { id, at, radius, color } currently ringing on pingSceneId
 let pingSceneId = null; // the Scene the current pings belong to
 const pingTimers = new Map(); // ping id → expiry timeout, so we can clear on scene change
+// The view-local Ping tool settings the next dropped Ping takes: ring radius (feet,
+// read through the Grid scale) and colour. Sends nothing until a Ping is dropped.
+const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
 // scene switch and is repainted in place as the DM paints (see the fog section).
@@ -198,6 +202,7 @@ function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
   editingSceneId = sceneId;
   selectedOverlayId = null;
+  activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
   render();
 }
@@ -559,8 +564,8 @@ function inspectorBody(scene, campaign) {
   if (isFogTool()) return `<div class="insp-sections">${inspSection('tool', 'Fog brush', fogBody(scene))}</div>`;
   if (isMeasureTool())
     return `<div class="insp-sections">${inspSection('tool', 'Measurement', measureBody(scene))}</div>`;
-  // Ping (and any tool with no options): nothing to configure.
-  return `<p class="empty">Nothing to configure — click the map to drop a Ping.</p>`;
+  if (activeTool === 'ping') return `<div class="insp-sections">${inspSection('tool', 'Ping', pingBody(scene))}</div>`;
+  return `<p class="empty">Nothing to configure for this tool.</p>`;
 }
 
 // One accordion section: a folding <details> whose open/closed state is remembered
@@ -786,10 +791,11 @@ function stageBadge(scene) {
 function renderToolbar() {
   const editing = editingScene();
   toolbarEl.hidden = !editing;
-  // Go Live (far left) · the tool cluster · Config (far right).
+  // Go Live and the tool cluster sit together at the far left; Config is pinned to
+  // the far right.
   const config = TOOLS.find((t) => t.id === 'config');
   toolbarEl.innerHTML = editing
-    ? `${stageBadge(editing.scene)}<span class="toolbar-spacer"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
+    ? `${stageBadge(editing.scene)}<span class="tool-sep" aria-hidden="true"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
     : '';
 }
 
@@ -930,6 +936,112 @@ function pxRange(id, label, name, value, min, max, { attr = 'grid-range', unit =
     </div>`;
 }
 
+// --- HSL colour control -----------------------------------------------------
+
+// Hex ⇄ HSL, so the colour picker is three plain sliders (Hue/Sat/Light) rather
+// than a native <input type=color> — the DM sees exactly which axis they're moving.
+function hexToHsl(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  const int = m ? parseInt(m[1], 16) : 0;
+  const r = ((int >> 16) & 255) / 255;
+  const g = ((int >> 8) & 255) / 255;
+  const b = (int & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h = h * 60;
+    if (h < 0) h += 360;
+  }
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  return { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
+}
+
+function hslToHex(h, s, l) {
+  s /= 100;
+  l /= 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  const to = (v) =>
+    Math.round((v + m) * 255)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${to(r)}${to(g)}${to(b)}`;
+}
+
+// A colour control built from three HSL sliders + a live swatch. `consumer` tags
+// which tool reads it ('grid' persists to the Scene, 'ping' is view-local); the
+// delegated handlers rebuild the hex from the group's three channels on the fly.
+function hslControl(consumer, label, hex) {
+  const { h, s, l } = hexToHsl(hex);
+  const row = (ch, val, max) => `
+    <span class="hsl-row hsl-row--${ch}">
+      <span class="hsl-ch">${ch.toUpperCase()}</span>
+      <input type="range" min="0" max="${max}" step="1" value="${val}"
+             data-hsl="${consumer}" data-ch="${ch}" aria-label="${label} ${ch.toUpperCase()}" />
+      <span class="mono hsl-val" data-hsl-val="${ch}">${val}</span>
+    </span>`;
+  return `
+    <div class="field hsl" data-hsl-group="${consumer}" data-value="${hex}">
+      <span class="field-label">${label}<span class="hsl-swatch" data-hsl-swatch style="background:${hex}"></span></span>
+      ${row('h', h, 360)}${row('s', s, 100)}${row('l', l, 100)}
+    </div>`;
+}
+
+// Rebuild a group's hex from its three sliders, updating the swatch, readouts and
+// stored value in place. Returns the hex so the caller can commit it.
+function hslGroupHex(sliderEl) {
+  const group = sliderEl.closest('.hsl');
+  const ch = (c) => Number(group.querySelector(`[data-ch="${c}"]`).value);
+  const hex = hslToHex(ch('h'), ch('s'), ch('l'));
+  group.dataset.value = hex;
+  group.querySelector('[data-hsl-swatch]').style.background = hex;
+  const readout = group.querySelector(`[data-hsl-val="${sliderEl.dataset.ch}"]`);
+  if (readout) readout.textContent = String(Number(sliderEl.value));
+  return hex;
+}
+
+// HSL sliders stream live: rebuild the hex and route it to its consumer — the Grid
+// colour persists (held mid-drag like the other Grid ranges), the Ping colour is
+// view-local. A dedicated pair of listeners keeps this off the Grid/Fog handlers.
+inspectorEl.addEventListener('input', (e) => {
+  const sl = e.target.closest('[data-hsl]');
+  if (!sl) return;
+  const hex = hslGroupHex(sl);
+  if (sl.dataset.hsl === 'grid') {
+    gridSliding = true;
+    scheduleGrid({ color: hex });
+  } else if (sl.dataset.hsl === 'ping') {
+    pingTool.color = hex;
+  }
+});
+inspectorEl.addEventListener('change', (e) => {
+  const sl = e.target.closest('[data-hsl]');
+  if (!sl) return;
+  const hex = sl.closest('.hsl').dataset.value;
+  if (sl.dataset.hsl === 'grid') {
+    sendGrid({ color: hex });
+    gridSliding = false;
+  } else if (sl.dataset.hsl === 'ping') {
+    pingTool.color = hex;
+  }
+});
+
 // The Fog inspector: choose the reveal/hide brush and its size and edge softness.
 // These are view-local brush settings (they send nothing); painting on the stage
 // is what edits the mask. The reveal/hide choice glows ember like the grid type —
@@ -1019,6 +1131,32 @@ function selectBody(scene) {
     </div>`;
 }
 
+// The Ping inspector: the ring's radius (feet) and colour the next drop takes.
+// View-local like the other tool settings; dropping on the map is what fires it.
+function pingBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
+      ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit: 'ft' })}
+      ${hslControl('ping', 'Ring colour', pingTool.color)}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
+          : 'Add a background first — Pings are dropped on the map.'
+      }</p>
+    </div>`;
+}
+
+// Ping radius streams live to the view-local tool setting; the readout updates in
+// place (no rebuild, so the slider stays under the pointer).
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-ping-range]');
+  if (!range) return;
+  pingTool.radius = Number(range.value);
+  const readout = inspectorEl.querySelector('[data-readout="radius"]');
+  if (readout) readout.textContent = `${Math.round(pingTool.radius)} ft`;
+});
+
 function gridBody(g, scene) {
   const cell = Math.round(g.cell);
   return `
@@ -1038,11 +1176,7 @@ function gridBody(g, scene) {
       ${pxRange('grid-cell', 'Cell size', 'cell', cell, 8, 256)}
       ${pxRange('grid-ox', 'Offset X', 'offsetX', g.offsetX, 0, cell)}
       ${pxRange('grid-oy', 'Offset Y', 'offsetY', g.offsetY, 0, cell)}
-      <div class="field field--row">
-        <label class="field-label" for="grid-color">Line colour</label>
-        <input id="grid-color" class="color-swatch" type="color" value="${g.color}"
-               data-grid-color aria-label="Grid line colour" />
-      </div>
+      ${hslControl('grid', 'Line colour', g.color)}
       ${pxRange('grid-line', 'Line thickness', 'lineWidth', g.lineWidth, 1, 8)}
       ${pxRange('grid-opacity', 'Line opacity', 'opacity', Math.round(g.opacity * 100), 0, 100, { unit: '%' })}
       <div class="field">
@@ -1110,13 +1244,6 @@ inspectorEl.addEventListener('change', (e) => {
     sendGrid({ [toggle.dataset.gridToggle]: toggle.checked });
     return;
   }
-  const color = e.target.closest('[data-grid-color]');
-  if (color) {
-    // Picker committed: flush the final colour and let the panel rebuild again.
-    sendGrid({ color: color.value });
-    gridSliding = false;
-    return;
-  }
   const range = e.target.closest('[data-grid-range]');
   if (range) {
     // Drag finished: flush the final value and let the panel rebuild again.
@@ -1137,14 +1264,6 @@ function gridRangePatch(range) {
 // echoes don't rebuild it under the pointer), and coalesce the send. The stage's
 // Grid layer updates from those echoes, so the DM sees the alignment move live.
 inspectorEl.addEventListener('input', (e) => {
-  const color = e.target.closest('[data-grid-color]');
-  if (color) {
-    // Live-preview the colour as the DM drags in the picker; hold the panel so the
-    // open picker isn't torn out by the echo (cleared on change).
-    gridSliding = true;
-    scheduleGrid({ color: color.value });
-    return;
-  }
   const range = e.target.closest('[data-grid-range]');
   if (!range) return;
   gridSliding = true;
@@ -2180,7 +2299,7 @@ function dropPing(at) {
   const sceneId = editingSceneId;
   if (!sceneId) return;
   const grid = normalizeGrid(findScene(sceneId)?.scene.grid);
-  const ping = normalizePing({ id: crypto.randomUUID(), at });
+  const ping = normalizePing({ id: crypto.randomUUID(), at, radius: pingTool.radius, color: pingTool.color });
   pings.push(ping);
   pingSceneId = sceneId;
   sync.send({ type: 'ping/drop', id: sceneId, ping });
