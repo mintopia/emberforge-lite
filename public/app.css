@@ -2163,15 +2163,25 @@ body.viewer {
    staggered so the marker reads as a pulse; the stroke stays crisp at any zoom
    (non-scaling-stroke, like the Grid and Measurements). The view removes the
    element after PING_TTL_MS, so the loop only runs for the Ping's short life. */
+/* Intensity: a Ping has to grab eyes across the room, and since lighting
+   landed it must punch through a genuinely dark scene — so the whole group
+   glows in its own colour, the leading ring drags a translucent disc of it,
+   and the strokes start at full strength. */
+.ping {
+  filter: drop-shadow(0 0 6px var(--ping-color, var(--live)));
+}
+
 .ping-ring {
-  fill: none;
+  fill: var(--ping-color, var(--live));
+  fill-opacity: 0;
   stroke: var(--ping-color, var(--live));
-  stroke-width: 2.5;
+  stroke-width: 3.5;
   vector-effect: non-scaling-stroke;
   animation: ping-ring 1.9s var(--ease-out) infinite;
 }
 
 .ping-ring--late {
+  fill: none; /* the trailing ring stays an outline, so the pulse reads as one flash */
   animation-delay: 0.55s;
 }
 
@@ -2182,11 +2192,13 @@ body.viewer {
 @keyframes ping-ring {
   0% {
     r: 0;
-    opacity: 0.9;
+    opacity: 1;
+    fill-opacity: 0.3;
   }
   100% {
     r: var(--ping-r);
     opacity: 0;
+    fill-opacity: 0;
   }
 }
 
@@ -2213,7 +2225,7 @@ body.viewer {
      it (DESIGN.md: looping motion collapses to a static state). */
   .ping-ring {
     r: var(--ping-r);
-    opacity: 0.75;
+    opacity: 0.9;
   }
 
   .ping-ring--late {
