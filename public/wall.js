@@ -332,22 +332,6 @@ export function translateWall(w, dx, dy) {
   return normalizeWall({ points: s.points.map((p) => ({ x: p.x + dx, y: p.y + dy })), closed: s.closed });
 }
 
-// Spin the whole chain about a pivot — a wall's share of a group rotation.
-// Pure point math: a Wall has no rotation field to write (ADR-0010), its
-// orientation IS its points.
-export function rotateWall(w, pivot, deg) {
-  const s = normalizeWall(w);
-  const rad = (deg * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const points = s.points.map((p) => {
-    const x = p.x - pivot.x;
-    const y = p.y - pivot.y;
-    return { x: pivot.x + x * cos - y * sin, y: pivot.y + x * sin + y * cos };
-  });
-  return normalizeWall({ points, closed: s.closed });
-}
-
 // Proper segment-segment intersection (shared endpoints and collinear touches
 // count — a marquee grazing a wall should catch it).
 function orient(a, b, c) {

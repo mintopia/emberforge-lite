@@ -26,7 +26,6 @@ import {
   removeWallVertex,
   moveWallVertex,
   translateWall,
-  rotateWall,
   wallHitsRect,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
@@ -417,7 +416,7 @@ test('endpoint-to-endpoint only: mid-segment and interior-vertex contact stay se
 //
 // The Google Maps grips' pure half: insert a vertex ON its segment, delete one
 // with the shape's floor enforced by refusal (no undo exists), move one, slide
-// or spin the whole chain, and the segments-vs-rect test the marquee sweeps.
+// or slide the whole chain, and the segments-vs-rect test the marquee sweeps.
 
 test('nearestPointOnSegment projects onto the segment, clamps past the ends', () => {
   const a = { x: 0, y: 0 };
@@ -484,13 +483,6 @@ test('translateWall slides every point by the same delta', () => {
   const slid = translateWall({ points: CHAIN, closed: true }, 10, -5);
   assert.deepEqual(slid.points, [{ x: 10, y: -5 }, { x: 110, y: -5 }, { x: 110, y: 75 }]);
   assert.equal(slid.closed, true);
-});
-
-test('rotateWall spins every point about the pivot — pure point math, no rotation field', () => {
-  const spun = rotateWall({ points: [{ x: 10, y: 0 }, { x: 20, y: 0 }] }, { x: 0, y: 0 }, 90);
-  assert.deepEqual(spun.points, [{ x: 0, y: 10 }, { x: 0, y: 20 }]);
-  const back = rotateWall(spun, { x: 0, y: 0 }, -90);
-  assert.deepEqual(back.points, [{ x: 10, y: 0 }, { x: 20, y: 0 }]);
 });
 
 // --- wallHitsRect (the marquee's segment sweep) ---------------------------------

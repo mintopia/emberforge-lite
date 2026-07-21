@@ -21,8 +21,10 @@ body to move the whole wall — and walls ride along with marquee selections.
 - Vertex-drag never fuses walls (ADR-0010) — snapping/merging is draw-time
   only (ticket 03).
 - Marquee & groups: walls join marquee hit-testing (region from segments),
-  multi-select drag translates all points, group rotation rotates them (pure
-  point math). No per-object rotate/scale gizmo for walls.
+  multi-select drag translates all points. No per-object rotate/scale gizmo
+  for walls. ~~group rotation rotates them (pure point math)~~ — *dropped:
+  group rotation doesn't exist and never will (user decision, 2026-07-21);
+  walls simply don't rotate.*
 - Locked walls: no grips, unpickable on the stage, still block light.
 - Mind the stage-gesture and inspector-repaint traps: measure rects after
   render, register new chrome with the select dispatcher, and don't let echo
@@ -36,11 +38,11 @@ Done when:
       Select and Wall tools, with Shift grid-snap on drags
 - [x] Deleting down to the minimum refuses (wall intact); closed loops keep
       ≥3 points, open chains ≥2
-- [x] Marquee catches walls; group drag and group rotate move their points
-      correctly; Locked walls sit out of all of it *(rotate = the pure helper —
-      no group-rotate gesture exists in the app yet; see Answer)*
-- [x] Point-math helpers (insert-on-segment, delete-with-minimum, rotate)
-      covered by `node --test`
+- [x] Marquee catches walls; group drag moves their points correctly; Locked
+      walls sit out of all of it *(group rotate struck from the criterion —
+      see Answer)*
+- [x] Point-math helpers (insert-on-segment, delete-with-minimum) covered by
+      `node --test` *(rotate struck — walls never rotate)*
 
 ## Answer
 
@@ -48,8 +50,8 @@ The grips land, identical under Select and Wall tools. The pure core
 (`public/wall.js`) grew `nearestPointOnSegment`, `insertWallVertex` (the new
 point projects ONTO the segment, so the shape holds until dragged),
 `removeWallVertex` (null = refusal, at the 2-open/3-closed floor and on bad
-indices), `moveWallVertex`, `translateWall`, `rotateWall` (pure point spin
-about a pivot), `wallHitsRect` (proper segment-vs-rect crossing — the marquee
+indices), `moveWallVertex`, `translateWall`,
+`wallHitsRect` (proper segment-vs-rect crossing — the marquee
 region is the chain, not the bbox and not a loop's interior) and `wallPathD`
 (one path-string builder shared by render and mid-drag repaint). 25 new tests,
 388 total green.
@@ -75,11 +77,12 @@ translate; marquee via `wallHitsRect`. Mid-drag, `paintWallObject` repaints
 both paths, the grips and the illumination with the patched blocker set;
 `renderStage` and the light clock bow out on `wallEdit`.
 
-**Group rotation:** delivered as the tested pure helper only. No group-rotate
-gesture exists anywhere in the app (objects-and-tools 03 deliberately deferred
-it; rotation is single-pick, and walls refuse the per-object gizmo by design)
-— `rotateWall` sits ready for the day a group grabber lands. If that gesture
-is wanted, it's its own ticket across all Object types.
+**Group rotation: dropped for good.** The ticket originally asked walls to
+join "group rotation", but no group-rotate gesture exists anywhere in the app
+(objects-and-tools 03 deferred it) and the user ruled post-review that it
+never will exist. A `rotateWall` helper was shipped speculatively, then
+deleted the same day — walls don't rotate, full stop: their orientation is
+their points, and reshaping happens vertex by vertex.
 
 Extras worth knowing: Delete/Backspace now also deletes the pick under the
 Wall tool (the Light-tool precedent); starting a trace drops a stale pick;

@@ -50,7 +50,8 @@ function objectRegion(o) {
     return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
   }
   // A Wall is its chain's extent — an infinitely thin line has no thickness
-  // to pad, and walls never rotate individually (ADR-0010).
+  // to pad, and walls never rotate at all (user decision, ticket 04) — their
+  // orientation is their points.
   if (o.type === 'wall') {
     const r = wallBounds(o);
     return { kind: 'rect', ...r, bbox: [r.x, r.y, r.x + r.w, r.y + r.h] };

@@ -32,8 +32,9 @@ amended Object entry).
 - **Editing** (single selection, Select tool or Wall tool): drag vertex moves;
   click segment inserts a vertex; click vertex deletes it (refuses below the
   minimum — no undo exists); pointerdown+move past threshold on the body drags
-  the whole wall. Walls/Doors join marquee, multi-drag, and group rotation
-  (pure point math); no per-object rotate/scale gizmo.
+  the whole wall. Walls/Doors join marquee and multi-drag; no per-object
+  rotate/scale gizmo, and **Walls/Doors never rotate** (group rotation doesn't
+  exist and never will — user decision, 2026-07-21).
 - **Door tool**: press-drag-release draws a free-standing Door; click a
   hover-highlighted wall segment converts it to a Door **in place**, splitting
   the Wall (closed loop → one open chain; open chain → two walls). Deleting
@@ -104,14 +105,14 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
 - 04 resolved: the Google Maps grips, identical under Select and Wall tools.
   Core grew the pure editors (`insertWallVertex` projects onto the segment,
   `removeWallVertex` refuses at the floor, `moveWallVertex`, `translateWall`,
-  `rotateWall`, `wallHitsRect` segments-vs-rect, `wallPathD`). Picking rides an
+  `wallHitsRect` segments-vs-rect, `wallPathD`). Picking rides an
   invisible 14px `wall-hit` stroke twin, armed by CSS only under Select/Wall
   tools, `:not(.is-locked)`; in the Wall tool the open-end snap outranks the
   pick (a fuse must stay aimable) and mid-trace clicks stay vertices. One
   `wallEdit` gesture: movement past 4px = drag (vertex / whole chain, Shift =
   grid), a still release = tap (grip deletes, picked line inserts). Walls
   joined marquee (by segments — a loop's interior doesn't select) and group
-  move (points translate). **Group rotation = pure helper only**: no
-  group-rotate gesture exists in the app (deferred since objects-and-tools 03);
-  `rotateWall` is tested and waiting — wiring a group grabber is its own
-  future ticket across all Object types.
+  move (points translate). **Group rotation: dropped for good** (user ruling
+  after review) — it doesn't exist in the app and never will; a speculative
+  `rotateWall` helper was deleted the same day. Walls never rotate: their
+  orientation is their points.

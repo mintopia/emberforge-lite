@@ -879,8 +879,9 @@ function selectionLayer(scene) {
       : '';
   const single = picked.length === 1 ? picked[0] : null;
   // A Light never rotates (a point has no spin) — its chrome is the marker
-  // layer's ring instead, so it takes no rotation arm. A Wall has no gizmo
-  // either (ADR-0010: group rotation only, pure point math — ticket 04).
+  // layer's ring instead, so it takes no rotation arm. A Wall never rotates
+  // at all (user decision, ticket 04): its orientation is its points, and
+  // reshaping happens vertex by vertex — so no gizmo either.
   const arm =
     single && !single.locked && single.type !== 'light' && single.type !== 'wall'
       ? rotationArm(single, bg)
