@@ -31,5 +31,28 @@ Seven UI issues raised against the DM View. All client-side (`public/`).
 7. Select tool for picking/focusing canvas elements.
 
 ## Notes
-- Hotkeys: V select, R reveal, H hide, M ruler, C cone, O circle, Q square, P ping.
-- `node --test` must stay green (pure cores untouched).
+- Hotkeys: G config, V select, L overlays, R reveal, H hide, M ruler, C cone,
+  O circle, Q square, P ping.
+- `node --test` must stay green.
+
+## Follow-up round (iterated live with the user)
+Toolbar/inspector reshaped further across commits 1597a3f → f7bf442:
+- Toolbar: icon-only; SVG pointer (Select), SVG clouds (Reveal hollow / Hide filled),
+  SVG gear (Config), SVG image (Overlays). Spans full width above stage+inspector.
+  Go Live (fixed footprint, far left) · tools (left-aligned) · Config (far right).
+- Config is a **tool** now; its inspector is **tabbed** (Scene = background + Camera
+  lock; Grid). Every other tool shows a single context panel — no accordions. Select
+  has no panel, so the inspector **collapses**. Overlays got their own tool + panel.
+- Grid **show/hide** moved to the **status bar** (display controls live there).
+- Scene rename/dup/delete are SVG icons in the Config scene header (fixed the missing
+  emoji delete glyph). Redundant On-air labels dropped (toolbar carries it).
+- **Ping**: configurable radius (ft) + colour. Colour = **swatch picker** (predefined
+  row + custom row + "+"); custom colours are **server state** (`state.customColors`,
+  `palette/add|update|remove`), persisted + validated + deduped. HSL composer edits a
+  saved colour. Grid line colour uses the same **HSL sliders** (real gradient tracks).
+- Default tool on opening a Scene = Select.
+
+## Deploy note
+Client changes (public/*) are live on browser reload. The `server/store.js` palette
+handling needs a **server restart** to take effect (the running :4173 instance is
+workspace-managed and still on old code).
