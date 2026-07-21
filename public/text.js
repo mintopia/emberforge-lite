@@ -67,6 +67,13 @@ function fontById(id) {
   return TEXT_FONTS.find((f) => f.id === id) ?? TEXT_FONTS.find((f) => f.id === DEFAULT_TEXT_FONT);
 }
 
+// The CSS font-family a font id resolves to — the one resolver the SVG render
+// and the DM View's inline editor share, so an unknown id can never style the
+// editor in a different face than the map.
+export function textFontFamily(id) {
+  return fontById(id).family;
+}
+
 // Coerce any inbound Text into a valid stored shape — the single gate every
 // stored or rendered Text passes through, so a stray client message can never
 // wedge NaN geometry, an unknown face, or an unreadable size in.

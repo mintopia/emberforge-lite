@@ -23,7 +23,7 @@ import {
   squareLocalRect,
 } from './measure.js';
 import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
-import { normalizeText, textRect, textSvg, resizeText, TEXT_FONTS, TEXT_LINE_HEIGHT } from './text.js';
+import { normalizeText, textRect, textSvg, resizeText, textFontFamily, TEXT_FONTS, TEXT_LINE_HEIGHT } from './text.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -430,14 +430,16 @@ function measurementLayerSvg(grid, scene, m) {
 function objectStackLayers(scene, campaign) {
   const grid = normalizeGrid(scene.grid);
   const editing = isSelectTool();
-  const reachable = isSelectTool() || isMeasureTool() || isTextTool();
+  const reachable = isSelectTool() || isMeasureTool();
   return sceneObjects(scene)
     .map((o) => {
       if (isFogLayer(o)) {
         return scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
       }
       if (o.type === 'text') {
-        if (o.visible === false && !reachable) return '';
+        // Ghosts while a tool that can act on it is open — Select or its own
+        // tool — mirroring the Measurement rule below.
+        if (o.visible === false && !(isSelectTool() || isTextTool())) return '';
         return textLayerSvg(scene.background, o);
       }
       if (o.type === 'overlay') {
@@ -3657,10 +3659,6 @@ function paintTextSizeReadout(t) {
   if (input) input.value = String(Math.round(t.size));
 }
 
-function textFontFamily(id) {
-  return (TEXT_FONTS.find((f) => f.id === id) ?? TEXT_FONTS[0]).family;
-}
-
 // Open the inline editor for an existing Text (id set) or a fresh one (id
 // null; `t` carries the box and the tool's formatting). One editor at a time.
 function openTextEditor({ id, t }) {
@@ -3700,10 +3698,13 @@ function openTextEditor({ id, t }) {
   });
 }
 
-// Style the editor from the same fields the SVG render reads, so what the DM
-// types in is what the map will show. Font size converts Scene px → canvas CSS
-// px via the untransformed canvas width (offsetWidth) — the stage zoom rides
-// the canvas transform, which the editor inherits.
+// Style the editor from the same fields the SVG render reads — face, size,
+// weight, colour and alignment all match the map. (Line *breaks* can shift on
+// commit: the textarea wraps by real glyph metrics while the render wraps by
+// the core's estimate, the price of a wrap that is identical in every window.)
+// Font size converts Scene px → canvas CSS px via the untransformed canvas
+// width (offsetWidth) — the stage zoom rides the canvas transform, which the
+// editor inherits.
 function styleTextEditor() {
   const d = textEdit;
   const canvas = stageEl.querySelector('.scene-canvas');

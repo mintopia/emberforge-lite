@@ -53,6 +53,13 @@
   src: url("fonts/jetbrains-mono-latin-500-normal.woff2") format("woff2");
 }
 @font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("fonts/jetbrains-mono-latin-700-normal.woff2") format("woff2");
+}
+@font-face {
   font-family: "Cinzel";
   font-style: normal;
   font-weight: 600;
@@ -67,9 +74,10 @@
   src: url("fonts/cinzel-latin-700-normal.woff2") format("woff2");
 }
 /* Themed display faces for the Text tool (ticket 04), sourced as woff2 at build
-   like the bundled three. Single-weight faces: Bold on these synthesises; the
-   bundled three carry a real heavier weight. Loaded by both windows via this
-   one stylesheet, so the DM View and the Viewer lay text out identically. */
+   like the bundled three. These faces ship a single weight (no heavier cut
+   exists to bundle), so Bold on them synthesises; the bundled three carry a
+   real 700. Loaded by both windows via this one stylesheet, so the DM View and
+   the Viewer lay text out identically. */
 @font-face {
   font-family: "MedievalSharp";
   font-style: normal;

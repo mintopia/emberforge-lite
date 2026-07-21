@@ -393,7 +393,7 @@ export class Store {
         } else if (desc.type === 'text') {
           // The client commits a Text after its inline edit; a Text with no
           // words (or junk placement) is nothing. Lands on top of the stack,
-          // like the other annotations (ticket 04).
+          // like a drawn Measurement (ticket 04).
           if (typeof desc.text !== 'string' || desc.text.trim() === '') return null;
           if (![desc.x, desc.y].every(Number.isFinite)) return null;
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'text' });
