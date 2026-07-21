@@ -61,7 +61,9 @@ let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the pa
 // Scene lands on Select (see openForEditing).
 let activeTool = 'select';
 let selectedOverlayId = null; // the overlay being placed on the stage, or null
+let selectedMeasureId = null; // the Measurement picked with the Select tool, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
+let measureMove = null; // in-flight Measurement move (Select tool), or null when idle
 // Measurements are ephemeral (never persisted, never in server state): the DM's
 // working list for the presented Scene, cleared when the presented Scene changes.
 // `measureTool` is the view-local choice — shape, and DM-only vs shared — the next
@@ -333,7 +335,11 @@ function measureLayer(scene) {
 // full contents, rebuilt in place during a gesture and on every render.
 function measureItemsSvg() {
   const grid = normalizeGrid(editingScene()?.scene.grid);
-  const items = measurements.map((m) => measurementSvg(grid, m));
+  const items = measurements.map((m) => {
+    const svg = measurementSvg(grid, m);
+    // Mark the Select-tool pick so CSS can highlight it.
+    return m.id === selectedMeasureId ? svg.replace('<g class="measure', '<g class="measure is-selected') : svg;
+  });
   if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
   return items.join('');
 }
@@ -359,7 +365,7 @@ function pingItemsSvg() {
 // is open (faded, so the DM can still see and place it) and is otherwise absent,
 // exactly as the Viewer treats it. Positioned in % of Scene Space like the Camera.
 function overlayLayer(scene, campaign) {
-  const editing = activeTool === 'overlays';
+  const editing = isPickTool();
   return (scene.overlays ?? [])
     .map((raw) => {
       const o = normalizeOverlay(raw);
@@ -413,7 +419,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || ovDrag || fogDrag || measureDrag || panDrag) return;
+  if (camDrag || ovDrag || fogDrag || measureDrag || measureMove || panDrag) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -435,7 +441,7 @@ function renderStage() {
     // Replace, in the inspector) to swap the background.
     const { file, w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
-    const editingOverlays = activeTool === 'overlays';
+    const editingOverlays = isPickTool();
     const paintingFog = isFogTool();
     const drawingMeasure = isMeasureTool();
     const dropping = activeTool === 'ping';
@@ -446,7 +452,7 @@ function renderStage() {
     const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${overlayLayer(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
@@ -553,7 +559,46 @@ function inspectorBody(scene, campaign) {
   if (isFogTool()) return fogBody(scene);
   if (isMeasureTool()) return measureBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
-  return ''; // Select (and anything with no panel) → collapsed
+  if (activeTool === 'select') {
+    // Select shows a panel only for what's picked on the map; nothing picked → the
+    // rail collapses.
+    if ((scene.overlays ?? []).some((o) => o.id === selectedOverlayId)) {
+      return overlaySelectionBody(scene, campaign);
+    }
+    if (measurements.some((m) => m.id === selectedMeasureId)) return measureSelectionBody(scene);
+    return '';
+  }
+  return '';
+}
+
+// The Select-tool panel for a picked Overlay: the same row controls as the Overlays
+// list (visibility, lock, z-order, delete), reusing the existing delegated handlers.
+function overlaySelectionBody(scene, campaign) {
+  const overlays = (scene.overlays ?? []).map(normalizeOverlay);
+  const i = overlays.findIndex((o) => o.id === selectedOverlayId);
+  if (i < 0) return '';
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">Drag the frame to move it, its handles to scale. Manage every Overlay in the Overlays tool.</p>
+      <div class="ov-list">${overlayRow(overlays[i], i, overlays.length, campaign, scene)}</div>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Measurement: its size, a shared/DM-only toggle
+// (this one, not the next draw), and a delete. Measurements are ephemeral, so this
+// edits the working list directly.
+function measureSelectionBody(scene) {
+  const grid = normalizeGrid(scene.grid);
+  const m = measurements.find((x) => x.id === selectedMeasureId);
+  if (!m) return '';
+  const feet = Math.round(measurementFeet(grid, m));
+  const label = m.shape[0].toUpperCase() + m.shape.slice(1);
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">Selected <b>${label}</b> — <span class="mono">${feet} ft</span>. Drag it on the map to move it.</p>
+      ${segmented('Visibility', 'shared', m.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], m.shared ? 'shared' : 'dm', 'measure-sel')}
+      <button class="btn btn--ghost measure-clear" data-measure-del="${m.id}">Delete measurement</button>
+    </div>`;
 }
 
 // Config's two tabs. `configTab` is view-local; the click handler swaps it.
@@ -719,6 +764,9 @@ const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
 const isFogTool = () => toolGroup(activeTool) === 'fog';
 const isMeasureTool = () => toolGroup(activeTool) === 'measure';
+// Both the Overlays tool and the Select tool can pick/move Overlays on the map; the
+// Select tool additionally picks Measurements. This gates the shared overlay editing.
+const isPickTool = () => activeTool === 'overlays' || activeTool === 'select';
 
 // The tool palette (DESIGN.md §Layout): a WAI-ARIA tablist docked across the top of
 // the stage. The active tool carries aria-selected and is the only one in the tab
@@ -777,8 +825,8 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     if (tool === 'fog-reveal') fogBrush.mode = 'reveal';
     else if (tool === 'fog-hide') fogBrush.mode = 'hide';
     if (isMeasureTool()) measureTool.shape = tool;
-    // The Overlays tool owns overlay placement; leaving it drops the handles.
-    if (activeTool !== 'overlays') selectedOverlayId = null;
+    // The Overlays and Select tools own overlay placement; leaving both drops it.
+    if (!isPickTool()) selectedOverlayId = null;
     render();
   }
   if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
@@ -1592,10 +1640,13 @@ stageEl.addEventListener('pointerdown', (e) => {
   if (cameraLockedNow() || isPanGesture(e)) return; // locked frame / stage pan takes over
   const cameraEl = e.target.closest('.camera');
   if (!cameraEl || !stageEl.contains(cameraEl)) return;
+  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
+  // A Measurement under the pointer wins over panning the frame body (it sits below
+  // the Camera, so its own handler can't see the click) — yield so it can select it.
+  if (!handle && measureAtPoint(e.clientX, e.clientY)) return;
   const presented = editingScene();
   if (!presented?.scene.background) return;
 
-  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
   const canvas = stageEl.querySelector('.scene-canvas').getBoundingClientRect();
   camDrag = {
     sceneId: presented.scene.id,
@@ -1740,7 +1791,7 @@ function wantsPan(e) {
   return (
     e.button === 0 &&
     (activeTool === 'select' || activeTool === 'config' || activeTool === 'overlays') &&
-    !e.target.closest('.camera, .overlay-frame, .tool-bar, .stage-badge, [data-action], button, input, a, label')
+    !e.target.closest('.camera, .overlay-frame, [data-measure-id], .tool-bar, .stage-badge, [data-action], button, input, a, label')
   );
 }
 
@@ -1772,6 +1823,13 @@ window.addEventListener('keyup', (e) => {
 // Middle-drag or Space+drag pans the stage.
 stageEl.addEventListener('pointerdown', (e) => {
   if (!wantsPan(e) || !stageEl.querySelector('[data-canvas]')) return;
+  // Pressing empty map with the Select tool clears the current pick (click-to-
+  // deselect), so the inspector collapses back down.
+  if (activeTool === 'select' && !isPanGesture(e) && (selectedOverlayId || selectedMeasureId)) {
+    selectedOverlayId = null;
+    selectedMeasureId = null;
+    renderInspector();
+  }
   e.preventDefault();
   panDrag = { startX: e.clientX, startY: e.clientY, panX: view.panX, panY: view.panY };
   stageEl.classList.add('is-panning');
@@ -1888,7 +1946,7 @@ document.getElementById('library-expand')?.addEventListener('click', () => setLi
 let ovSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'overlays' || isPanGesture(e)) return;
+  if (!isPickTool() || isPanGesture(e)) return;
   const frameEl = e.target.closest('.overlay-frame');
   if (!frameEl || !stageEl.contains(frameEl)) return;
   const overlayId = frameEl.dataset.overlay;
@@ -1903,6 +1961,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   // overlay first selects it (which rebuilds the frame with handles), then this
   // same gesture moves it. Re-find the live frame/image after any rebuild.
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
+  selectedMeasureId = null; // picking an overlay drops any measurement selection
   if (selectedOverlayId !== overlayId) {
     selectedOverlayId = overlayId;
     renderStage();
@@ -2204,6 +2263,28 @@ inspectorEl.addEventListener('click', (e) => {
     renderInspector();
     return;
   }
+  // The Select-tool selection panel: toggle THIS Measurement's shared state.
+  const sel = e.target.closest('[data-measure-sel]');
+  if (sel && inspectorEl.contains(sel)) {
+    const m = measurements.find((x) => x.id === selectedMeasureId);
+    if (m) {
+      m.shared = sel.dataset.value === 'shared';
+      broadcastSharedMeasurements(); // the shared set changed either way
+      render();
+    }
+    return;
+  }
+  // The Select-tool selection panel: delete THIS Measurement.
+  const del = e.target.closest('[data-measure-del]');
+  if (del) {
+    const id = del.dataset.measureDel;
+    const removed = measurements.find((m) => m.id === id);
+    measurements = measurements.filter((m) => m.id !== id);
+    if (selectedMeasureId === id) selectedMeasureId = null;
+    if (removed?.shared) broadcastSharedMeasurements();
+    render();
+    return;
+  }
   const dismiss = e.target.closest('[data-measure-dismiss]');
   if (dismiss) {
     const [removed] = measurements.splice(Number(dismiss.dataset.measureDismiss), 1);
@@ -2235,6 +2316,72 @@ function broadcastSharedMeasurements() {
 function paintMeasureLayer() {
   const layer = stageEl.querySelector('[data-measure-layer]');
   if (layer) layer.innerHTML = measureItemsSvg();
+}
+
+// The Measurement (if any) directly under the pointer. Uses elementsFromPoint so a
+// Measurement beneath the Camera frame is still found (the frame paints over it).
+function measureAtPoint(clientX, clientY) {
+  const g = document
+    .elementsFromPoint(clientX, clientY)
+    .map((el) => el.closest?.('[data-measure-id]'))
+    .find(Boolean);
+  const id = g?.dataset.measureId;
+  return id ? measurements.find((m) => m.id === id) : null;
+}
+
+// Select tool: click a Measurement to select it, drag to move it. Overlays and the
+// Camera sit above Measurements, so their own handlers take a click on them; this
+// only fires for a Measurement (found via elementsFromPoint so one under the Camera
+// still selects). Moving translates its origin and end together.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (activeTool !== 'select' || isPanGesture(e)) return;
+  if (e.target.closest('.overlay-frame, .handle')) return; // overlays/handles win
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const m = measureAtPoint(e.clientX, e.clientY);
+  if (!m) return;
+
+  selectedMeasureId = m.id;
+  selectedOverlayId = null;
+  const rect = canvas.getBoundingClientRect();
+  measureMove = {
+    id: m.id,
+    scene: scene.background,
+    rect,
+    startX: e.clientX,
+    startY: e.clientY,
+    origin: { ...m.origin },
+    end: { ...m.end },
+  };
+  e.preventDefault();
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onMeasureMoveDrag);
+  window.addEventListener('pointerup', onMeasureMoveUp, { once: true });
+  renderInspector(); // show the selection panel
+  paintMeasureLayer(); // highlight the pick
+});
+
+function onMeasureMoveDrag(e) {
+  const d = measureMove;
+  if (!d) return;
+  const dx = ((e.clientX - d.startX) / d.rect.width) * d.scene.w;
+  const dy = ((e.clientY - d.startY) / d.rect.height) * d.scene.h;
+  const m = measurements.find((x) => x.id === d.id);
+  if (!m) return;
+  m.origin = { x: d.origin.x + dx, y: d.origin.y + dy };
+  m.end = { x: d.end.x + dx, y: d.end.y + dy };
+  paintMeasureLayer();
+}
+
+function onMeasureMoveUp() {
+  window.removeEventListener('pointermove', onMeasureMoveDrag);
+  const d = measureMove;
+  measureMove = null;
+  const m = d && measurements.find((x) => x.id === d.id);
+  if (m?.shared) broadcastSharedMeasurements(); // moved shape re-broadcasts to the Viewer
+  render();
 }
 
 // Draw a Measurement: press on the map to set the origin, drag to size it, release

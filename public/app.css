@@ -2378,3 +2378,25 @@ body.viewer {
   align-self: flex-start;
   color: var(--danger);
 }
+
+/* --- Measurement selection (Select tool) ------------------------------------ */
+
+/* Under the Select tool the Measurement shapes become clickable (the layer itself
+   stays click-through) so one can be picked and dragged. */
+.scene-canvas.is-select .measure {
+  pointer-events: auto;
+  cursor: move;
+}
+/* The picked Measurement: a dashed, thicker, bright outline so it reads as selected
+   over its ember/azure resting style. */
+.measure.is-selected line,
+.measure.is-selected polygon,
+.measure.is-selected circle,
+.measure.is-selected rect {
+  stroke: var(--ink);
+  stroke-width: calc(4.5 / var(--zoom, 1));
+  stroke-dasharray: calc(7 / var(--zoom, 1)) calc(5 / var(--zoom, 1));
+}
+.measure.is-selected {
+  filter: drop-shadow(0 0 6px oklch(1 0 0 / 0.55));
+}

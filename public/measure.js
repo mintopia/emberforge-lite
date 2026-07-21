@@ -147,8 +147,10 @@ export function measurementSvg(grid, m) {
   const lp = measurementLabelPoint(s);
   const font = Math.max(1, feetToPixels(grid, LABEL_FEET));
   const cls = s.shared ? 'measure measure--shared' : 'measure measure--dm';
+  // The id rides on the group so the DM View can hit-test a click to select one
+  // (the Viewer ignores it). Both views build identical geometry either way.
   return (
-    `<g class="${cls}">${measurementShapeSvg(s)}` +
+    `<g class="${cls}" data-measure-id="${s.id ?? ''}">${measurementShapeSvg(s)}` +
     `<text class="measure-label" x="${round(lp.x)}" y="${round(lp.y)}" font-size="${round(font)}" ` +
     `text-anchor="middle" dominant-baseline="central">${measurementLabel(grid, s)}</text></g>`
   );
