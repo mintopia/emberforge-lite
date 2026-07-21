@@ -26,7 +26,7 @@
       import { normalizeGrid, gridPath } from "./grid.js";
       import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
-      import { measurementSvg } from "./measure.js";
+      import { measurementSvg, measurementCellsSvg } from "./measure.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
 
       const stageEl = document.getElementById("stage");
@@ -112,10 +112,13 @@
           // order: ephemeral over fog), so a shared ruler or cone stays visible for
           // players even over hidden ground. Only the set for this Scene renders;
           // DM-only ones never reach the Viewer at all (spec, stories 42-43).
-          const measureSvg =
-            measure.sceneId === p.scene.id
-              ? measure.list.map((m) => measurementSvg(grid, m)).join("")
-              : "";
+          const forScene = measure.sceneId === p.scene.id;
+          // A public Measurement's grid effect renders under its outline (only ones
+          // the DM flagged reach the Viewer at all).
+          const measureHlSvg = forScene
+            ? measure.list.filter((m) => m.highlight).map((m) => measurementCellsSvg(grid, { w, h }, m)).join("")
+            : "";
+          const measureSvg = forScene ? measure.list.map((m) => measurementSvg(grid, m)).join("") : "";
           // Pings ring above everything (topmost ephemeral layer, DESIGN order), so
           // a marker draws the eye even over fogged ground. Only the set for this
           // Scene renders; a Ping never persists, so a Viewer that joined mid-ring
@@ -129,7 +132,7 @@
                 ${overlaySvg}
                 ${gridSvg}
                 ${fogSvg}
-                <g class="measure-layer">${measureSvg}</g>
+                <g class="measure-layer">${measureHlSvg}${measureSvg}</g>
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;

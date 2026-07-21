@@ -18,6 +18,7 @@
 import { pixelsToFeet, feetToPixels, normalizeGrid } from './grid.js';
 
 export const SHAPES = ['ruler', 'cone', 'circle', 'square'];
+const SQRT3 = Math.sqrt(3);
 
 // Label glyphs are about one 5-ft cell tall, expressed in Scene-Space pixels via
 // the Grid scale, so a Measurement's size reads at the same on-map size as the
@@ -53,6 +54,11 @@ export function normalizeMeasurement(m) {
     origin: point(o.origin),
     end: point(o.end),
     shared: o.shared === true,
+    // `visible` is the DM's show/hide (default shown); `highlight` is the grid-cell
+    // effect (default off). Both ride on the shared broadcast so a public Measurement
+    // takes its show/hide and grid effect to the Viewer.
+    visible: o.visible !== false,
+    highlight: o.highlight === true,
   };
 }
 
@@ -194,4 +200,186 @@ export function measurementSvg(grid, m) {
     `<text class="measure-label" x="${round(lp.x)}" y="${round(lp.y)}" font-size="${round(font)}" ` +
     `text-anchor="middle" dominant-baseline="central">${measurementLabel(grid, s)}</text></g>`
   );
+}
+
+// --- grid-cell highlighting --------------------------------------------------
+
+// The Grid cells a Measurement covers, as an SVG fill group (Scene Space). Square
+// grids test exact cell/shape overlap; hex grids test each hex's inscribed circle
+// against the shape (a cheap, close approximation). Shared by the DM View and the
+// Viewer so the highlighted cells match on both. Bounded by a cell cap so a tiny
+// cell under a huge shape can't stall a frame. `scene` is { w, h } in Scene Space.
+const HL_CELL_CAP = 6000;
+export function measurementCellsSvg(grid, scene, m) {
+  const g = normalizeGrid(grid);
+  const s = normalizeMeasurement(m);
+  const region = measurementRegion(s);
+  const cells = g.type === 'hex' ? hexCellsTouched(g, scene, region) : squareCellsTouched(g, scene, region);
+  if (!cells.length) return '';
+  const cls = s.shared ? 'measure-hl measure-hl--shared' : 'measure-hl';
+  return `<g class="${cls}" aria-hidden="true">${cells.join('')}</g>`;
+}
+
+function hlRound(x) {
+  return Math.round(x * 100) / 100;
+}
+
+function squareCellsTouched(g, scene, region) {
+  const c = g.cell;
+  const [minx, miny, maxx, maxy] = region.bbox;
+  const x0 = Math.max(0, minx);
+  const y0 = Math.max(0, miny);
+  const x1 = Math.min(scene.w, maxx);
+  const y1 = Math.min(scene.h, maxy);
+  if (x1 < x0 || y1 < y0) return [];
+  const i0 = Math.floor((x0 - g.offsetX) / c);
+  const i1 = Math.floor((x1 - g.offsetX) / c);
+  const j0 = Math.floor((y0 - g.offsetY) / c);
+  const j1 = Math.floor((y1 - g.offsetY) / c);
+  if ((i1 - i0 + 1) * (j1 - j0 + 1) > HL_CELL_CAP) return [];
+  const out = [];
+  for (let i = i0; i <= i1; i++) {
+    for (let j = j0; j <= j1; j++) {
+      const x = g.offsetX + i * c;
+      const y = g.offsetY + j * c;
+      if (x >= scene.w || y >= scene.h || x + c <= 0 || y + c <= 0) continue;
+      if (regionHitsRect(region, x, y, c, c)) {
+        out.push(`<rect x="${hlRound(x)}" y="${hlRound(y)}" width="${hlRound(c)}" height="${hlRound(c)}" />`);
+      }
+    }
+  }
+  return out;
+}
+
+// Hex layout mirrors hexPath: `cell` is the flat-to-flat step, the inscribed-circle
+// radius is cell/2, and hexes stagger by 1.5·R along one axis.
+function hexCellsTouched(g, scene, region) {
+  const R = g.cell / SQRT3;
+  const pointy = g.orientation !== 'flat';
+  const inradius = g.cell / 2;
+  const step = 1.5 * R;
+  const corners = [];
+  for (let k = 0; k < 6; k++) {
+    const deg = 60 * k + (pointy ? -30 : 0);
+    const rad = (deg * Math.PI) / 180;
+    corners.push([R * Math.cos(rad), R * Math.sin(rad)]);
+  }
+  const centre = pointy
+    ? (i, j) => [g.offsetX + i * g.cell + (j & 1 ? g.cell / 2 : 0), g.offsetY + j * step]
+    : (i, j) => [g.offsetX + i * step, g.offsetY + j * g.cell + (i & 1 ? g.cell / 2 : 0)];
+  const iStep = pointy ? g.cell : step;
+  const jStep = pointy ? step : g.cell;
+  const [minx, miny, maxx, maxy] = region.bbox;
+  const iMin = Math.floor((minx - R - g.offsetX) / iStep) - 1;
+  const iMax = Math.ceil((maxx + R - g.offsetX) / iStep) + 1;
+  const jMin = Math.floor((miny - R - g.offsetY) / jStep) - 1;
+  const jMax = Math.ceil((maxy + R - g.offsetY) / jStep) + 1;
+  if ((iMax - iMin + 1) * (jMax - jMin + 1) > HL_CELL_CAP) return [];
+  const out = [];
+  for (let j = jMin; j <= jMax; j++) {
+    for (let i = iMin; i <= iMax; i++) {
+      const [cx, cy] = centre(i, j);
+      if (cx < 0 || cx > scene.w || cy < 0 || cy > scene.h) continue;
+      if (!regionHitsCircle(region, cx, cy, inradius)) continue;
+      const pts = corners.map(([dx, dy]) => `${hlRound(cx + dx)},${hlRound(cy + dy)}`).join(' ');
+      out.push(`<polygon points="${pts}" />`);
+    }
+  }
+  return out;
+}
+
+// --- geometry predicates (Scene Space) --------------------------------------
+
+function clampTo(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function pointInRect(px, py, rx, ry, rw, rh) {
+  return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+}
+function circleRectHit(cx, cy, rad, rx, ry, rw, rh) {
+  const nx = clampTo(cx, rx, rx + rw);
+  const ny = clampTo(cy, ry, ry + rh);
+  return (cx - nx) ** 2 + (cy - ny) ** 2 <= rad * rad;
+}
+function segCross(ax, ay, bx, by) {
+  return ax * by - ay * bx;
+}
+function segSeg(ax, ay, bx, by, cx, cy, dx, dy) {
+  const d1 = segCross(dx - cx, dy - cy, ax - cx, ay - cy);
+  const d2 = segCross(dx - cx, dy - cy, bx - cx, by - cy);
+  const d3 = segCross(bx - ax, by - ay, cx - ax, cy - ay);
+  const d4 = segCross(bx - ax, by - ay, dx - ax, dy - ay);
+  return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+}
+function segRectHit(ax, ay, bx, by, rx, ry, rw, rh) {
+  if (pointInRect(ax, ay, rx, ry, rw, rh) || pointInRect(bx, by, rx, ry, rw, rh)) return true;
+  const e = [
+    [rx, ry, rx + rw, ry],
+    [rx + rw, ry, rx + rw, ry + rh],
+    [rx + rw, ry + rh, rx, ry + rh],
+    [rx, ry + rh, rx, ry],
+  ];
+  return e.some(([x1, y1, x2, y2]) => segSeg(ax, ay, bx, by, x1, y1, x2, y2));
+}
+function triSign(px, py, a, b) {
+  return (px - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (py - b[1]);
+}
+function pointInTri(px, py, t) {
+  const d1 = triSign(px, py, t[0], t[1]);
+  const d2 = triSign(px, py, t[1], t[2]);
+  const d3 = triSign(px, py, t[2], t[0]);
+  const neg = d1 < 0 || d2 < 0 || d3 < 0;
+  const pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+function triRectHit(t, rx, ry, rw, rh) {
+  if (t.some(([x, y]) => pointInRect(x, y, rx, ry, rw, rh))) return true;
+  const corners = [[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]];
+  if (corners.some(([x, y]) => pointInTri(x, y, t))) return true;
+  const te = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+  const re = [
+    [[rx, ry], [rx + rw, ry]],
+    [[rx + rw, ry], [rx + rw, ry + rh]],
+    [[rx + rw, ry + rh], [rx, ry + rh]],
+    [[rx, ry + rh], [rx, ry]],
+  ];
+  return te.some(([a, b]) => re.some(([c, d]) => segSeg(a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1])));
+}
+function distToSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? clampTo(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1) : 0;
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+function regionHitsRect(region, rx, ry, rw, rh) {
+  switch (region.kind) {
+    case 'circle':
+      return circleRectHit(region.cx, region.cy, region.r, rx, ry, rw, rh);
+    case 'rect':
+      return region.x < rx + rw && region.x + region.w > rx && region.y < ry + rh && region.y + region.h > ry;
+    case 'tri':
+      return triRectHit(region.pts, rx, ry, rw, rh);
+    default:
+      return segRectHit(region.ax, region.ay, region.bx, region.by, rx, ry, rw, rh);
+  }
+}
+// Does the shape come within `rad` of (cx, cy)? — the hex inscribed-circle test.
+function regionHitsCircle(region, cx, cy, rad) {
+  switch (region.kind) {
+    case 'circle':
+      return Math.hypot(region.cx - cx, region.cy - cy) <= region.r + rad;
+    case 'rect':
+      return circleRectHit(cx, cy, rad, region.x, region.y, region.w, region.h);
+    case 'tri': {
+      if (pointInTri(cx, cy, region.pts)) return true;
+      const t = region.pts;
+      const edges = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+      return edges.some(([a, b]) => distToSeg(cx, cy, a[0], a[1], b[0], b[1]) <= rad);
+    }
+    default:
+      return distToSeg(cx, cy, region.ax, region.ay, region.bx, region.by) <= rad;
+  }
 }

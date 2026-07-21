@@ -2452,3 +2452,28 @@ body.viewer {
   fill: var(--live-bright);
   stroke: var(--live-bright);
 }
+
+/* --- Measurement info panel ------------------------------------------------- */
+
+/* A hidden Measurement (show/hide off) fades on the DM map — still reachable while
+   the Select/Measure tools are active, but clearly muted. Not sent to the Viewer. */
+.measure.is-hidden {
+  opacity: 0.28;
+}
+/* The focused Measurement at the top of its info panel. */
+.measure-focus {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.measure-focus-name {
+  font-weight: 700;
+  color: var(--ink);
+}
+.measure-focus-size {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+.measure-focus .measure-chip {
+  margin-left: auto;
+}
