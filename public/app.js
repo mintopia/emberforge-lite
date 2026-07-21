@@ -1620,6 +1620,11 @@ toolbarEl.addEventListener('click', (e) => {
     // Clicking the active tool puts it away — back to the implicit Select pointer.
     const id = tab.dataset.toolTab;
     setActiveTool(id === activeTool ? 'select' : id); // arrow keys handle keyboard focus
+    // A no-op click (the lit Select tab again) skips the re-render, so focus
+    // would stay parked on the tab — where it swallows the Space pan modifier
+    // (Space clicks a focused button instead of arming the pan). Pointer
+    // clicks drop focus; keyboard activation (detail 0) keeps the tablist's.
+    if (e.detail) tab.blur();
     return;
   }
   const live = e.target.closest('[data-action="go-live"]');
@@ -3093,6 +3098,15 @@ function onPanUp() {
   panDrag = null;
   stageEl.classList.remove('is-panning');
 }
+
+// The status bar is static shell markup — no re-render ever rebuilds it, so a
+// pointer click parks focus on the pressed button for good, where it swallows
+// the Space pan modifier (Space clicks a focused button instead of arming the
+// pan) and Space even re-fires the zoom. Drop pointer focus after any
+// status-bar press; keyboard activation (detail 0) keeps focus where it is.
+statusbarEl?.addEventListener('click', (e) => {
+  if (e.detail) e.target.closest('button')?.blur();
+});
 
 document.getElementById('zoom-in')?.addEventListener('click', () => zoomBy(1.25));
 document.getElementById('zoom-out')?.addEventListener('click', () => zoomBy(1 / 1.25));
