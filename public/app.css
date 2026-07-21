@@ -1847,6 +1847,17 @@ body.viewer {
   pointer-events: none;
 }
 
+/* A Text's edit frame shows no resting bound — the letters themselves mark
+   where it sits, so the overlay hairline would read as a drawn border around
+   the words. It surfaces on hover (grab affordance) and glows when selected
+   (the shared .overlay-frame.is-selected rule). */
+.text-frame:not(.is-selected) {
+  border-color: transparent;
+}
+.text-frame:not(.is-selected):hover {
+  border-color: var(--border-strong);
+}
+
 /* The inline Text editor: a transparent textarea inside the scene canvas —
    it inherits the stage transform, so it pans/zooms with the map — styled by
    the client from the Text's own formatting, so typing looks like the render.
