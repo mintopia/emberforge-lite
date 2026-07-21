@@ -177,8 +177,9 @@ Semantic, never arbitrary: `--z-canvas 0` → `controls 10` → `panel 20` →
   Locked Objects are pickable only from their row, clicks on the
   canvas pass through them, and their handles stay inert until unlocked.
 - **The stage is a stack of layers** in Scene Space, bottom to top: map →
-  Objects-below-fog → **fog** → Objects-above-fog → grid → ephemeral pings →
-  camera frame. The Object band (Overlays, Text, Drawings, Measurements) is one
+  grid → Objects-below-fog → **fog** → Objects-above-fog → ephemeral pings →
+  camera frame. The grid sits directly on the map — content covers it, fog
+  swallows it. The Object band (Overlays, Text, Drawings, Measurements) is one
   reorderable z-stack that Fog sits inside as a movable layer; the DM drags
   things above or below Fog to control what it hides. Pings stay ephemeral above
   the lot; the camera frame is DM-only edit chrome pinned on top. Each layer is

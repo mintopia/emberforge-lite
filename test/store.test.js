@@ -570,6 +570,68 @@ test('a measurement defaults not-shared and rejects junk or zero-size geometry',
   assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'measurement' } }), null);
 });
 
+function addText(store, sceneId, t = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'text', text: 'Bree', x: 100, y: 50, w: 300, size: 48, ...t },
+  });
+}
+
+test('a committed Text persists as an Object on top of the stack (ticket 04)', () => {
+  const store = storeWithBackground();
+  const state = addText(store, 'id2', { font: 'blackletter', align: 'center' });
+  const objects = state.campaigns[0].scenes[0].objects;
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['fog', 'text'],
+    'a Text lands above Fog, like the other annotations',
+  );
+  const t = objects[1];
+  assert.equal(t.text, 'Bree');
+  assert.deepEqual([t.x, t.y, t.w, t.size], [100, 50, 300, 48]);
+  assert.equal(t.font, 'blackletter');
+  assert.equal(t.align, 'center');
+  assert.equal(t.shared, false, 'a new Text defaults not-shared (compose, then reveal)');
+  assert.equal(t.visible, true);
+  assert.ok(t.id, 'gets a server-minted id');
+});
+
+test('a Text with no words (or junk placement) is rejected on add', () => {
+  const store = storeWithBackground();
+  assert.equal(addText(store, 'id2', { text: '' }), null);
+  assert.equal(addText(store, 'id2', { text: '   ' }), null);
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'text' } }), null);
+  assert.equal(addText(store, 'id2', { x: NaN }), null);
+});
+
+test('updating a Text edits its words, box and formatting through the gate', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addText(store, 'id2'))[0].id;
+
+  const next = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { text: 'The Prancing Pony', w: 400, size: 64, font: 'fell', fill: '#aabb00', align: 'right', bold: true, outlineColor: '#112233', outlineWidth: 3 },
+  });
+  const t = objectsOf(next)[0];
+  assert.equal(t.text, 'The Prancing Pony');
+  assert.deepEqual([t.w, t.size], [400, 64]);
+  assert.deepEqual([t.font, t.fill, t.align, t.bold], ['fell', '#aabb00', 'right', true]);
+  assert.deepEqual([t.outlineColor, t.outlineWidth], ['#112233', 3]);
+
+  // A patch may not erase the words entirely — an empty Text is an invisible,
+  // unpickable Object (the client deletes it instead), like a zero-size shape.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { text: '  ' } }), null);
+  // Junk falls back through the gate; when that lands on the current value the
+  // patch is a no-op.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { size: 'big' } }), null);
+
+  const spun = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { rotation: -90 } });
+  assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
+});
+
 test('updating an overlay moves/scales it and normalizes; a no-op returns null', () => {
   const store = storeWithBackground();
   const added = addOverlay(store, 'id2');

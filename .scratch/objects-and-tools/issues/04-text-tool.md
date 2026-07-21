@@ -13,13 +13,22 @@ pure `text.js` core behind Seam A.
 
 **Blocked by:** 03.
 
-**Status:** todo
+**Status:** done
 
-- [ ] Text tool: drag-to-create box → inline edit; double-click to re-edit; commit on click-away/Esc.
-- [ ] SVG `<text>` render (idle) + HTML editor overlay (editing); scales on DM, crops on Viewer.
-- [ ] Corner = font scale (size updates live); edges = wrap width; height auto-fits.
-- [ ] Formatting panel: font / fill / outline (colour+width) / size / alignment / bold.
-- [ ] Bundled display faces added as woff2 and loaded in both windows.
-- [ ] Two-axis rendering honoured (DM-only ⇒ semi-opaque); new Text defaults not-shared.
-- [ ] `text.js` Seam-A core + tests (box scale, wrap, font-size from corner drag).
-- [ ] `node --test` green.
+- [x] Text tool: drag-to-create box → inline edit; double-click to re-edit; commit on click-away/Esc.
+- [x] SVG `<text>` render (idle) + HTML editor overlay (editing); scales on DM, crops on Viewer.
+- [x] Corner = font scale (size updates live); edges = wrap width; height auto-fits.
+- [x] Formatting panel: font / fill / outline (colour+width) / size / alignment / bold.
+- [x] Bundled display faces added as woff2 and loaded in both windows.
+- [x] Two-axis rendering honoured (DM-only ⇒ semi-opaque); new Text defaults not-shared.
+- [x] `text.js` Seam-A core + tests (box scale, wrap, font-size from corner drag).
+- [x] `node --test` green.
+
+Notes from implementation: the default letter size seeds from the Grid (≈ one
+5-ft cell) on tool activation, and a drawn box's height sets the size directly —
+a fixed px default was unreadable on large maps. Double-click is detected by
+hand in the Select pointerdown (the native dblclick never fires — the gesture
+handlers preventDefault and re-render between clicks). Themed faces sourced as
+woff2: MedievalSharp, Pirata One, IM Fell English. Also in this ticket (user
+request): the Grid now renders directly above the background, below the whole
+Object stack and fog, on both views.

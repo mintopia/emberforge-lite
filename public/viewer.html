@@ -27,6 +27,7 @@
       import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
       import { measurementSvg, measurementCellsSvg } from "./measure.js";
+      import { textSvg } from "./text.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
 
       const stageEl = document.getElementById("stage");
@@ -110,12 +111,18 @@
                 const hl = o.highlight ? measurementCellsSvg(grid, { w, h }, o) : "";
                 return `<g class="measure-layer">${hl}${measurementSvg(grid, o)}</g>`;
               }
+              if (o.type === "text") {
+                // The same wrap and layout the DM View renders (the shared
+                // core), so the players read exactly the DM's lines.
+                return textSvg(o);
+              }
               return "";
             })
             .join("");
-          // The Grid sits above the Object stack (DESIGN layer cake). It shows
-          // unless the DM has hidden it from the Viewer for this Scene (spec,
-          // story 22); the DM View keeps showing it regardless.
+          // The Grid sits directly on the map, below the whole Object stack
+          // and the fog (DESIGN layer cake) — content covers it, fog swallows
+          // it. It shows unless the DM has hidden it from the Viewer for this
+          // Scene (spec, story 22); the DM View keeps showing it regardless.
           const gridSvg = grid.showOnViewer
             ? `<path class="grid-lines" d="${gridPath(grid, w, h)}" vector-effect="non-scaling-stroke" style="--grid-color:${grid.color};--grid-line-width:${grid.lineWidth};--grid-opacity:${grid.opacity}" />`
             : "";
@@ -129,8 +136,8 @@
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
                 <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
-                ${objectsSvg}
                 ${gridSvg}
+                ${objectsSvg}
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;

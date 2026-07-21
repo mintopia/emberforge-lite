@@ -390,6 +390,14 @@ export class Store {
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'measurement' });
           if (measurementPixels(object) <= 0) return null; // a zero-size draw is nothing
           at = objects.length;
+        } else if (desc.type === 'text') {
+          // The client commits a Text after its inline edit; a Text with no
+          // words (or junk placement) is nothing. Lands on top of the stack,
+          // like the other annotations (ticket 04).
+          if (typeof desc.text !== 'string' || desc.text.trim() === '') return null;
+          if (![desc.x, desc.y].every(Number.isFinite)) return null;
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'text' });
+          at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
           if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
@@ -446,6 +454,20 @@ export class Store {
           // The same zero-size gate as object/add: a patch (say, Size set to 0)
           // must not collapse the shape into an invisible, unpickable Object.
           if (measurementPixels(merged) <= 0) return null;
+        } else if (current.type === 'text') {
+          // Words, box (wrap width; height auto-fits), font scale and the
+          // formatting fields — each type-checked here, value-checked by the
+          // normalizeObject gate below (unknown font/align fall back there).
+          for (const k of ['x', 'y', 'w', 'size', 'outlineWidth', 'rotation']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          for (const k of ['text', 'font', 'fill', 'outlineColor', 'align']) {
+            if (typeof patch[k] === 'string') merged[k] = patch[k];
+          }
+          if (typeof patch.bold === 'boolean') merged.bold = patch.bold;
+          // The empty-Text gate, like the zero-size one above: a patch may not
+          // erase the words (the client deletes the Object instead).
+          if (merged.text.trim() === '') return null;
         }
         const object = normalizeObject(merged);
         if (JSON.stringify(object) === JSON.stringify(current)) return null;

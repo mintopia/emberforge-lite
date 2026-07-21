@@ -101,7 +101,32 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text']);
+});
+
+test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {
+  const t = normalizeObject({
+    id: 't1',
+    type: 'text',
+    text: 'Bree',
+    x: 10,
+    y: 20,
+    w: 300,
+    size: 48,
+    font: 'cinzel',
+    align: 'center',
+    bold: true,
+    shared: true,
+  });
+  assert.equal(t.type, 'text');
+  assert.equal(t.text, 'Bree');
+  assert.deepEqual([t.x, t.y, t.w, t.size], [10, 20, 300, 48]);
+  assert.equal(t.font, 'cinzel');
+  assert.equal(t.align, 'center');
+  assert.equal(t.bold, true);
+  assert.equal(t.shared, true);
+  assert.equal(t.visible, true);
+  assert.equal(t.locked, false);
 });
 
 // --- the Fog layer marker ----------------------------------------------------

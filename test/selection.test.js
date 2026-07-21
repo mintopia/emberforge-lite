@@ -71,6 +71,17 @@ test('groupBounds is the union; an empty selection has none', () => {
   assert.equal(groupBounds([]), null);
 });
 
+test('a Text bounds are its wrap box with the derived (auto-fit) height', () => {
+  const t = { id: 't1', type: 'text', text: 'Bree', x: 10, y: 20, w: 300, size: 40, font: 'mono' };
+  const b = objectBounds(t);
+  assert.deepEqual([b.x, b.y, b.w], [10, 20, 300]);
+  assert.equal(b.h, 40 * 1.25, 'one line at the shared line height');
+  // Spun 90° about the box centre, width and height swap.
+  const spun = objectBounds({ ...t, rotation: 90 });
+  close(spun.w, 50);
+  close(spun.h, 300);
+});
+
 // --- marqueeHits -------------------------------------------------------------
 
 test('the marquee picks intersecting Objects, skipping Fog, locked and hidden', () => {

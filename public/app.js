@@ -23,6 +23,7 @@ import {
   squareLocalRect,
 } from './measure.js';
 import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
+import { normalizeText, textRect, textSvg, resizeText, TEXT_FONTS, TEXT_LINE_HEIGHT } from './text.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -69,6 +70,9 @@ function sceneOverlays(scene) {
 }
 function sceneMeasurements(scene) {
   return sceneObjects(scene).filter((o) => o.type === 'measurement');
+}
+function sceneTexts(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'text');
 }
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
@@ -149,6 +153,15 @@ let measureMove = null; // in-flight Measurement move/grip drag (Select tool), o
 // the next drawn Measurement takes.
 const measureTool = { shape: 'ruler', shared: false };
 let measureDrag = null; // in-flight draw gesture, or null when idle
+// The Text tool's view-local settings — the formatting (font, fill, outline,
+// size, alignment, bold) and default box width the next created Text takes.
+// normalizeText({}) seeds every field with the core's defaults; the panel and
+// each committed choice keep it current ("the next Text inherits the last
+// look"). Only the formatting slice is ever read — the positional fields are
+// per-Text.
+const textTool = normalizeText({});
+let textDrag = null; // in-flight drag-to-create box (Text tool), or null when idle
+let textEdit = null; // the live inline Text editor session, or null when idle
 // Pings are ephemeral too (never persisted, never in server state), but unlike
 // Measurements they're fire-and-forget: the DM drops one, it rings for a couple of
 // seconds on both screens (always shared), then it auto-expires. `pings` holds the
@@ -283,6 +296,7 @@ function reconcileEditing() {
 // it is a separate, explicit action.
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
+  commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
   editingSceneId = sceneId;
   clearSelection();
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
@@ -372,9 +386,10 @@ function syncPingScene() {
 }
 
 // The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
-// Space, so it lines up with the background at any display size and sits under
-// the Camera frame. When the Grid is hidden from the Viewer it still shows here
-// (spec, story 23) but reads as DM-only via a muted style.
+// Space, so it lines up with the background at any display size. It sits
+// directly on the map, under the whole Object stack and the fog — content
+// covers it, fog swallows it. When the Grid is hidden from the Viewer it still
+// shows here (spec, story 23) but reads as DM-only via a muted style.
 function gridLayer(grid, scene) {
   const g = normalizeGrid(grid);
   return `
@@ -415,11 +430,15 @@ function measurementLayerSvg(grid, scene, m) {
 function objectStackLayers(scene, campaign) {
   const grid = normalizeGrid(scene.grid);
   const editing = isSelectTool();
-  const reachable = isSelectTool() || isMeasureTool();
+  const reachable = isSelectTool() || isMeasureTool() || isTextTool();
   return sceneObjects(scene)
     .map((o) => {
       if (isFogLayer(o)) {
         return scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
+      }
+      if (o.type === 'text') {
+        if (o.visible === false && !reachable) return '';
+        return textLayerSvg(scene.background, o);
       }
       if (o.type === 'overlay') {
         if (!o.visible && !editing) return '';
@@ -435,6 +454,55 @@ function objectStackLayers(scene, campaign) {
         return measurementLayerSvg(grid, scene.background, o);
       }
       return '';
+    })
+    .join('');
+}
+
+// One Text's layer contents: the shared SVG markup tagged with the selection /
+// hidden-ghost / DM-only classes (a DM-only Text dims like an overlay — its fill
+// is the DM's own colour choice, so it never recolours like a Measurement).
+// While its inline editor is open the idle render steps aside (is-editing).
+// Shared by the full render and the in-place repaint during a drag.
+function textLayerContent(t) {
+  const extra = [
+    selection.has(t.id) ? 'is-selected' : '',
+    t.visible === false ? 'is-hidden' : '',
+    !t.shared ? 'is-dm-only' : '',
+    textEdit?.id === t.id ? 'is-editing' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return textSvg(t, extra);
+}
+
+// A Text rendered as its own Scene-Space SVG layer, so it sits at its Object's
+// slot in the stack like a Measurement (ADR-0007).
+function textLayerSvg(bg, t) {
+  return `
+    <svg class="text-layer" data-object-svg="${t.id}" viewBox="0 0 ${bg.w} ${bg.h}"
+         preserveAspectRatio="none" aria-hidden="true">${textLayerContent(t)}</svg>`;
+}
+
+// The edit surface for Texts, mirroring the overlay frames: a transparent frame
+// over each Text's derived box, grabbed to move, with corner handles that scale
+// the font and side handles that set the wrap width (single pick only). Only
+// rendered under the Select tool; a locked Text's frame is pointer-inert (CSS).
+function textEditLayer(scene) {
+  const single = singleSelected();
+  return sceneTexts(scene)
+    .map((t) => {
+      const p = rectPercents(textRect(t), scene.background);
+      const spin = t.rotation ? `;transform:rotate(${t.rotation}deg)` : '';
+      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}`;
+      const selected = selection.has(t.id);
+      const handles =
+        selected && single?.id === t.id && !t.locked
+          ? ['nw', 'ne', 'sw', 'se', 'e', 'w']
+              .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
+              .join('')
+          : '';
+      return `<div class="overlay-frame text-frame${selected ? ' is-selected' : ''}${t.visible ? '' : ' is-hidden'}${t.locked ? ' is-locked' : ''}"
+                data-text-frame="${t.id}" style="${style}">${handles}</div>`;
     })
     .join('');
 }
@@ -543,6 +611,10 @@ function selectionLayer(scene) {
 // grabber always orbits the true pivot.
 function rotationPivot(o) {
   if (o.type === 'overlay') return { x: o.x + o.w / 2, y: o.y + o.h / 2 };
+  if (o.type === 'text') {
+    const r = textRect(o); // the wrap box with its derived (auto-fit) height
+    return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+  }
   if (o.shape === 'square') {
     const { x, y, side } = squareLocalRect(o);
     return { x: x + side / 2, y: y + side / 2 };
@@ -556,9 +628,13 @@ function rotationPivot(o) {
 // and the angle it turns to. Shared by the render and the live drag updates so
 // the chrome can never sit anywhere the next render wouldn't put it.
 function rotationArmPlacement(o, bg) {
-  if (o.type === 'overlay' || o.shape === 'square') {
+  if (o.type === 'overlay' || o.type === 'text' || o.shape === 'square') {
     const rect =
-      o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
+      o.type === 'overlay'
+        ? { x: o.x, y: o.y, w: o.w, h: o.h }
+        : o.type === 'text'
+          ? textRect(o)
+          : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
     const p = rectPercents(rect, bg);
     return { style: { left: p.left, top: p.top, width: p.width, height: p.height }, deg: o.rotation ?? 0 };
   }
@@ -616,7 +692,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag) return;
+  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -642,21 +718,24 @@ function renderStage() {
     const paintingFog = isFogTool();
     const drawingMeasure = isMeasureTool();
     const dropping = activeTool === 'ping';
-    // The layer cake (DESIGN.md): background → the Object stack with the Fog
-    // canvas at its marker's slot → grid → the draw preview → pings → the Camera
-    // frame. Fog renders in every tool; only the Fog tool paints it, and then the
+    const placingText = isTextTool();
+    // The layer cake (DESIGN.md): background → grid → the Object stack with the
+    // Fog canvas at its marker's slot → the draw preview → pings → the Camera
+    // frame. The grid sits directly on the map — content covers it, fog swallows
+    // it. Fog renders in every tool; only the Fog tool paints it, and then the
     // Camera frame steps aside so the whole map is a paintable surface. The Fog
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
-          ${objectStackLayers(scene, campaign)}
           ${gridLayer(scene.grid, scene.background)}
+          ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
+          ${editingOverlays ? textEditLayer(scene) : ''}
           ${editingOverlays ? measureHandleLayer(scene) : ''}
           ${editingOverlays ? selectionLayer(scene) : ''}
         </div>
@@ -760,6 +839,7 @@ function inspectorBody(scene, campaign) {
 function contextSection(scene, campaign) {
   if (isFogTool()) return fogBody(scene);
   if (isMeasureTool()) return measureBody(scene);
+  if (isTextTool()) return textBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
@@ -767,7 +847,11 @@ function contextSection(scene, campaign) {
     const picked = selectedObjects();
     if (picked.length > 1) return multiSelectionBody(picked);
     if (picked.length === 1) {
-      return picked[0].type === 'overlay' ? overlaySelectionBody(scene, campaign) : measureSelectionBody(scene);
+      return picked[0].type === 'overlay'
+        ? overlaySelectionBody(scene, campaign)
+        : picked[0].type === 'text'
+          ? textSelectionBody()
+          : measureSelectionBody(scene);
     }
   }
   return '';
@@ -884,8 +968,12 @@ function objectRowHtml({ entry }, scene, campaign) {
   const glyph =
     o.type === 'overlay'
       ? `<span class="obj-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')"></span>`
-      : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
-  const name = o.type === 'overlay' ? 'Overlay' : shapeLabel(o.shape);
+      : o.type === 'text'
+        ? `<span class="obj-glyph" aria-hidden="true">${ICON_TYPE}</span>`
+        : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+  // A Text row is named by its words (the vector-tool idiom), clipped to fit.
+  const textName = o.type === 'text' ? (o.text.length > 18 ? `${o.text.slice(0, 18)}…` : o.text) : '';
+  const name = o.type === 'overlay' ? 'Overlay' : o.type === 'text' ? esc(textName || 'Text') : shapeLabel(o.shape);
   return `
     <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
@@ -968,7 +1056,7 @@ function multiSelectionBody(picked) {
   const types = new Set(picked.map((o) => o.type));
   const sameType = types.size === 1 ? [...types][0] : null;
   const label = sameType
-    ? `${picked.length} ${sameType === 'overlay' ? 'overlays' : 'measurements'}`
+    ? `${picked.length} ${sameType === 'overlay' ? 'overlays' : sameType === 'text' ? 'texts' : 'measurements'}`
     : `${picked.length} objects`;
   const allVisible = picked.every((o) => o.visible !== false);
   const allShared = picked.every((o) => o.shared);
@@ -1223,6 +1311,8 @@ const ICON_CLOUD_OUTLINE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const ICON_CLOUD_FILLED =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
+const ICON_TYPE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>';
 // Select has no button: it's the implicit neutral state the bar returns to when
 // the active tool is clicked again (or V is pressed) — no tab reads as selected.
 const TOOLS = [
@@ -1233,6 +1323,7 @@ const TOOLS = [
   { id: 'cone', label: 'Cone', key: 'C', icon: '◁', group: 'measure' },
   { id: 'circle', label: 'Circle', key: 'O', icon: '◯', group: 'measure' },
   { id: 'square', label: 'Square', key: 'Q', icon: '▢', group: 'measure' },
+  { id: 'text', label: 'Text', key: 'T', icon: ICON_TYPE, group: 'text' },
   { id: 'ping', label: 'Ping', key: 'P', icon: '◎', group: 'ping' },
 ];
 
@@ -1250,6 +1341,9 @@ TOOL_KEYS.set('v', 'select'); // Select has no button, but V still jumps home to
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
 const isFogTool = () => toolGroup(activeTool) === 'fog';
 const isMeasureTool = () => toolGroup(activeTool) === 'measure';
+// The Text tool: drag a box on the map to place a Text and type straight into
+// it; press an existing Text to re-open its words (ticket 04).
+const isTextTool = () => activeTool === 'text';
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -1310,12 +1404,21 @@ function renderToolbar() {
 // after the re-render, so keyboard arrow-navigation keeps focus on the toolbar.
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
+    commitTextEdit(); // switching tools commits an open inline Text edit
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
     if (tool === 'fog-reveal') fogBrush.mode = 'reveal';
     else if (tool === 'fog-hide') fogBrush.mode = 'hide';
     if (isMeasureTool()) measureTool.shape = tool;
+    if (tool === 'text') {
+      // Seed the default letter size from the Scene's grid — about one 5-ft
+      // cell, the scale the measurement labels read at — so new Text is
+      // legible on any map size. A drawn box's height overrides it per-create.
+      const grid = normalizeGrid(editingScene()?.scene.grid);
+      textTool.size = Math.max(6, Math.round(feetToPixels(grid, 5)));
+      textTool.w = textTool.size * 8;
+    }
     // Tool and selection are mutually exclusive (DESIGN.md): opening a
     // creation/brush tool drops any picked Object (and the Camera), so the
     // context section shows exactly one thing.
@@ -1511,6 +1614,11 @@ inspectorEl.addEventListener('input', (e) => {
     scheduleGrid({ color: hex });
   } else if (sl.dataset.hsl === 'ping') {
     pingTool.color = hex;
+  } else if (sl.dataset.hsl === 'text-fill' || sl.dataset.hsl === 'text-outline') {
+    // Streams live to a selected Text; the sliding guard holds the panel steady
+    // under the pointer while the echoes repaint the stage.
+    gridSliding = true;
+    scheduleTextSetting(sl.dataset.hsl === 'text-fill' ? { fill: hex } : { outlineColor: hex });
   }
 });
 inspectorEl.addEventListener('change', (e) => {
@@ -1524,6 +1632,9 @@ inspectorEl.addEventListener('change', (e) => {
     pingTool.color = hex;
     // Editing a saved colour: persist the recolour to the palette (server state).
     if (activeCustom != null) sync.send({ type: 'palette/update', index: activeCustom, color: hex });
+  } else if (sl.dataset.hsl === 'text-fill' || sl.dataset.hsl === 'text-outline') {
+    applyTextSetting(sl.dataset.hsl === 'text-fill' ? { fill: hex } : { outlineColor: hex });
+    gridSliding = false;
   }
 });
 
@@ -1566,6 +1677,134 @@ function measureBody(scene) {
       }</p>
     </div>`;
 }
+
+// The Text formatting fields (ticket 04), shared by the tool panel (the next
+// Text's look) and the selection panel (the picked Text's look): font, size
+// (Scene-Space px — follows a corner drag live), alignment, bold (the heavier
+// bundled weight; single-weight display faces synthesise), fill and outline.
+// Colour uses the HSL composer, the app's colour picker.
+function textFormatFields(t) {
+  const fontOpts = TEXT_FONTS.map(
+    (f) => `<option value="${f.id}"${f.id === t.font ? ' selected' : ''}>${f.label}</option>`,
+  ).join('');
+  return `
+    <div class="field field--row">
+      <label class="field-label" for="text-font">Font</label>
+      <select class="num text-font" id="text-font" data-text-font aria-label="Text font">${fontOpts}</select>
+    </div>
+    <div class="field field--row">
+      <label class="field-label" for="text-size">Size</label>
+      <div class="field-inline">
+        <input class="num" id="text-size" type="number" min="6" step="1" value="${Math.round(t.size)}"
+               data-text-num="size" aria-label="Font size in Scene-Space pixels" />
+        <span class="muted">px</span>
+      </div>
+    </div>
+    ${segmented('Alignment', 'align', 'ember', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']], t.align, 'text-set')}
+    <label class="field field--row switch-field">
+      <span class="field-label">Bold</span>
+      <span class="switch">
+        <input type="checkbox"${t.bold ? ' checked' : ''} data-text-bold />
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </span>
+    </label>
+    ${hslControl('text-fill', 'Fill', t.fill)}
+    ${hslControl('text-outline', 'Outline', t.outlineColor)}
+    <div class="field field--row">
+      <label class="field-label" for="text-outline-width">Outline width</label>
+      <div class="field-inline">
+        <input class="num" id="text-outline-width" type="number" min="0" step="1" value="${Math.round(t.outlineWidth)}"
+               data-text-num="outlineWidth" aria-label="Outline width in Scene-Space pixels" />
+        <span class="muted">px</span>
+      </div>
+    </div>`;
+}
+
+// The Text tool panel: the formatting the next Text takes (view-local until a
+// Text is committed), over the map gesture explainer.
+function textBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">The <b>Text</b> tool is active — drag a box on the map and type; click away (or Esc) to place it. Click an existing Text to edit its words.</p>
+      ${textFormatFields(normalizeText(textTool))}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'New Text starts DM-only — share it from its row in the list below when it’s ready.'
+          : 'Add a background first — Text is placed on the map.'
+      }</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Text: the same formatting fields, applied
+// to it live, plus delete. Show/hide, sharing, lock and z-order live on its
+// object-list row like every other Object.
+function textSelectionBody() {
+  const t = singleSelected();
+  if (t?.type !== 'text') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">Text</span>
+        ${t.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+      </div>
+      <p class="insp-sub">Double-click it on the map to edit the words. Corners scale the letters; side handles set where they wrap.</p>
+      ${textFormatFields(t)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${t.id}">Delete text</button>
+    </div>`;
+}
+
+// Route a formatting change: the tool's defaults always follow (the next Text
+// inherits the last look), a selected Text is patched live (object/update; the
+// echo repaints both windows), and an open inline editor restyles in place.
+function applyTextSetting(patch) {
+  Object.assign(textTool, patch);
+  const o = singleSelected();
+  if (o?.type === 'text') sendObject({ type: 'object/update', objectId: o.id, patch });
+  if (textEdit) {
+    textEdit.t = { ...textEdit.t, ...patch };
+    styleTextEditor();
+  }
+}
+
+// rAF-coalesce the colour sliders' stream, like the Grid's ranges.
+let textSendScheduled = false;
+let pendingTextPatch = null;
+function scheduleTextSetting(patch) {
+  pendingTextPatch = { ...pendingTextPatch, ...patch };
+  if (textSendScheduled) return;
+  textSendScheduled = true;
+  requestAnimationFrame(() => {
+    textSendScheduled = false;
+    const p = pendingTextPatch;
+    pendingTextPatch = null;
+    if (p) applyTextSetting(p);
+  });
+}
+
+// The discrete Text formatting controls: alignment segments (click), the font
+// select, the size / outline-width numbers, and the bold switch (change).
+inspectorEl.addEventListener('click', (e) => {
+  const seg = e.target.closest('[data-text-set]');
+  if (!seg || !inspectorEl.contains(seg)) return;
+  applyTextSetting({ [seg.dataset.textSet]: seg.dataset.value });
+  renderInspector(); // reflect the new segment (tool defaults have no echo)
+});
+
+inspectorEl.addEventListener('change', (e) => {
+  const font = e.target.closest('[data-text-font]');
+  if (font) {
+    applyTextSetting({ font: font.value });
+    return;
+  }
+  const num = e.target.closest('[data-text-num]');
+  if (num) {
+    const value = Number(num.value);
+    if (Number.isFinite(value)) applyTextSetting({ [num.dataset.textNum]: value });
+    return;
+  }
+  const bold = e.target.closest('[data-text-bold]');
+  if (bold) applyTextSetting({ bold: bold.checked });
+});
 
 // The Ping inspector: there's nothing to configure — a Ping is always shared and
 // always the same expanding ring (spec, story 58). The panel just explains the
@@ -2165,9 +2404,10 @@ stageEl.addEventListener('pointerdown', (e) => {
   const cameraEl = e.target.closest('.camera');
   if (!cameraEl || !stageEl.contains(cameraEl)) return;
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
-  // A Measurement under the pointer wins over panning the frame body (it sits below
-  // the Camera, so its own handler can't see the click) — yield so it can select it.
-  if (!handle && measureAtPoint(e.clientX, e.clientY)) return;
+  // A Measurement or Text under the pointer wins over panning the frame body (it
+  // sits below the Camera, so its own handler can't see the click) — yield so it
+  // can select it.
+  if (!handle && objectAtPoint(e.clientX, e.clientY)) return;
   const presented = editingScene();
   if (!presented?.scene.background) return;
 
@@ -2469,7 +2709,7 @@ document.getElementById('library-expand')?.addEventListener('click', () => setLi
 // it in a multi-selection) and drags the whole selection together; a resize
 // handle (single pick only) scales that overlay; a press on empty canvas clears
 // the pick and opens the marquee. Locked Objects never get here: a locked
-// overlay frame is pointer-inert (CSS) and measureAtPoint skips locked shapes,
+// overlay frame is pointer-inert (CSS) and objectAtPoint skips locked shapes,
 // so the press falls through to the topmost unlocked thing beneath.
 // Every gesture streams `object/update` to the server (the source of truth);
 // elements move in place during the drag (renderStage bows out while objDrag /
@@ -2484,7 +2724,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   // A press on the Camera frame belongs to its own handler — except on its body
   // over a Measurement, which the Camera yields to (it paints over the shape).
-  if (e.target.closest('.camera') && (e.target.closest('.handle') || !measureAtPoint(e.clientX, e.clientY))) {
+  if (e.target.closest('.camera') && (e.target.closest('.handle') || !objectAtPoint(e.clientX, e.clientY))) {
     return;
   }
   const canvas = stageEl.querySelector('.scene-canvas');
@@ -2497,11 +2737,14 @@ stageEl.addEventListener('pointerdown', (e) => {
     return; // only the map surface picks
   }
 
-  // What did the press land on? An overlay's edit frame wins (it's the topmost
-  // chrome); otherwise the topmost unlocked Measurement under the point.
+  // What did the press land on? An overlay's or Text's edit frame wins (it's the
+  // topmost chrome); otherwise the topmost unlocked Measurement or Text under
+  // the point.
   const frameEl = e.target.closest('.overlay-frame');
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
-  const hit = frameEl ? findObject(frameEl.dataset.overlay) : measureAtPoint(e.clientX, e.clientY);
+  const hit = frameEl
+    ? findObject(frameEl.dataset.overlay ?? frameEl.dataset.textFrame)
+    : objectAtPoint(e.clientX, e.clientY);
 
   if (!hit) {
     beginMarquee(e, scene);
@@ -2518,6 +2761,17 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   if (handle && hit.type === 'overlay' && singleSelected()?.id === hit.id) {
     beginOverlayScale(e, rect, scene, hit, handle);
+    return;
+  }
+  if (handle && hit.type === 'text' && singleSelected()?.id === hit.id) {
+    beginTextScale(e, rect, scene, hit, handle);
+    return;
+  }
+  if (hit.type === 'text' && isTextDoublePress(e, hit)) {
+    // The second quick press on a Text opens its words for editing.
+    selectOnly(hit.id);
+    render();
+    openTextEditor({ id: hit.id, t: { ...hit } });
     return;
   }
   if (!selection.has(hit.id) || cameraSelected) {
@@ -2558,6 +2812,35 @@ function beginOverlayScale(e, rect, scene, ov, handle) {
   window.addEventListener('pointerup', onObjUp, { once: true });
 }
 
+// Resize the single selected Text from a handle, through the shared text core:
+// a corner scales the font with the box (the inspector Size updates live), a
+// side handle sets the wrap width; the height auto-fits either way. A rotated
+// Text measures the drag in its own (unrotated) frame, like an overlay.
+function beginTextScale(e, rect, scene, t, handle) {
+  objDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    canvas: rect,
+    handle,
+    rotation: t.rotation ?? 0,
+    startX: e.clientX,
+    startY: e.clientY,
+    items: [
+      {
+        id: t.id,
+        type: 'text',
+        startT: { ...t },
+        t: { ...t },
+        frame: stageEl.querySelector(`.text-frame[data-text-frame="${cssId(t.id)}"]`),
+      },
+    ],
+  };
+  objDrag.items[0].frame?.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onObjMove);
+  window.addEventListener('pointerup', onObjUp, { once: true });
+}
+
 // Drag the whole selection together: every unlocked member translates by the
 // same Scene-Space delta (group move — resize stays single-object).
 function beginGroupMove(e, scene) {
@@ -2584,13 +2867,21 @@ function beginGroupMove(e, scene) {
             frame: sel('.overlay-frame', o.id),
             img: sel('.stage-overlay', o.id),
           }
-        : {
-            id: o.id,
-            type: 'measurement',
-            m: { ...o },
-            startOrigin: { ...o.origin },
-            startEnd: { ...o.end },
-          },
+        : o.type === 'text'
+          ? {
+              id: o.id,
+              type: 'text',
+              startT: { ...o },
+              t: { ...o },
+              frame: stageEl.querySelector(`.text-frame[data-text-frame="${cssId(o.id)}"]`),
+            }
+          : {
+              id: o.id,
+              type: 'measurement',
+              m: { ...o },
+              startOrigin: { ...o.origin },
+              startEnd: { ...o.end },
+            },
     ),
   };
   canvas.setPointerCapture?.(e.pointerId);
@@ -2605,20 +2896,34 @@ function onObjMove(e) {
   let dy = ((e.clientY - d.startY) / d.canvas.height) * d.scene.h;
   if (d.handle) {
     const item = d.items[0];
-    // A rotated overlay's handles sit rotated on screen; measuring the drag in
-    // the overlay's own frame keeps each handle pulling the way it points.
+    // A rotated shape's handles sit rotated on screen; measuring the drag in
+    // its own frame keeps each handle pulling the way it points.
     const local = d.rotation ? rotateAboutDeg({ x: dx, y: dy }, { x: 0, y: 0 }, -d.rotation) : { x: dx, y: dy };
-    item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
-    if (e.shiftKey) item.rect = snapOverlayScale(d, item); // Shift locks the size to the Grid
-    paintObjItem(item);
-    paintObjectChrome({ type: 'overlay', ...item.rect, rotation: d.rotation }, d.scene);
+    if (item.type === 'text') {
+      // Corner = font scale, side = wrap width (the shared text core owns the
+      // math); the inspector's Size readout follows the corner drag live.
+      item.t = { ...item.startT, ...resizeText(item.startT, d.handle, local.x, local.y) };
+      paintObjItem(item);
+      paintObjectChrome(item.t, d.scene);
+      paintTextSizeReadout(item.t);
+    } else {
+      item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
+      if (e.shiftKey) item.rect = snapOverlayScale(d, item); // Shift locks the size to the Grid
+      paintObjItem(item);
+      paintObjectChrome({ type: 'overlay', ...item.rect, rotation: d.rotation }, d.scene);
+    }
   } else {
     // Shift locks the move to the Grid: snap the lead item's reference point
     // (an overlay's corner, a measurement's origin) and give every member the
     // same adjusted delta, so the group keeps its internal offsets.
     if (e.shiftKey) {
       const ref = d.items[0];
-      const base = ref.type === 'overlay' ? { x: ref.startRect.x, y: ref.startRect.y } : ref.startOrigin;
+      const base =
+        ref.type === 'overlay'
+          ? { x: ref.startRect.x, y: ref.startRect.y }
+          : ref.type === 'text'
+            ? { x: ref.startT.x, y: ref.startT.y }
+            : ref.startOrigin;
       const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
       dx = snapped.x - base.x;
       dy = snapped.y - base.y;
@@ -2626,6 +2931,8 @@ function onObjMove(e) {
     for (const item of d.items) {
       if (item.type === 'overlay') {
         item.rect = moveOverlay(item.startRect, dx, dy);
+      } else if (item.type === 'text') {
+        item.t = { ...item.startT, x: item.startT.x + dx, y: item.startT.y + dy };
       } else {
         item.m = {
           ...item.m,
@@ -2638,7 +2945,10 @@ function onObjMove(e) {
     // A single pick's grips and rotation arm travel with the shape.
     if (d.items.length === 1) {
       const it = d.items[0];
-      paintObjectChrome(it.type === 'overlay' ? { type: 'overlay', ...it.rect, rotation: it.rotation } : it.m, d.scene);
+      paintObjectChrome(
+        it.type === 'overlay' ? { type: 'overlay', ...it.rect, rotation: it.rotation } : it.type === 'text' ? it.t : it.m,
+        d.scene,
+      );
     }
   }
   scheduleObjSend();
@@ -2672,6 +2982,9 @@ function paintObjItem(item) {
     const p = rectPercents(item.rect, objDrag.scene);
     if (item.frame) Object.assign(item.frame.style, p);
     if (item.img) Object.assign(item.img.style, p);
+  } else if (item.type === 'text') {
+    paintTextObject(item.id, item.t);
+    if (item.frame) Object.assign(item.frame.style, rectPercents(textRect(item.t), objDrag.scene));
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -2688,7 +3001,12 @@ function scheduleObjSend() {
 
 function sendObjDrag() {
   for (const item of objDrag.items) {
-    const patch = item.type === 'overlay' ? item.rect : { origin: item.m.origin, end: item.m.end };
+    const patch =
+      item.type === 'overlay'
+        ? item.rect
+        : item.type === 'text'
+          ? { x: item.t.x, y: item.t.y, w: item.t.w, size: item.t.size }
+          : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
   }
 }
@@ -2789,6 +3107,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     startEnd: o.end ? { ...o.end } : null,
     ovRect: o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : null,
     m: o.type === 'measurement' ? { ...o } : null,
+    t: o.type === 'text' ? { ...o } : null,
     patch: null,
   };
   e.preventDefault();
@@ -2826,6 +3145,12 @@ function onRotMove(e) {
       if (frame) frame.style.transform = spin;
       if (img) img.style.transform = spin;
       live = { type: 'overlay', ...d.ovRect, rotation };
+    } else if (d.type === 'text') {
+      d.t = { ...d.t, rotation };
+      const frame = stageEl.querySelector(`.text-frame[data-text-frame="${cssId(d.id)}"]`);
+      if (frame) frame.style.transform = rotation ? `rotate(${rotation}deg)` : '';
+      live = d.t;
+      paintTextObject(d.id, d.t);
     } else {
       d.m = { ...d.m, rotation };
       live = d.m;
@@ -3142,17 +3467,18 @@ function paintMeasureObject(id, m) {
   );
 }
 
-// The topmost unlocked Measurement directly under the pointer. Uses
-// elementsFromPoint so a Measurement beneath the Camera frame is still found
+// The topmost unlocked Measurement or Text directly under the pointer. Uses
+// elementsFromPoint so a shape beneath the Camera frame is still found
 // (the frame paints over it); locked ones pass the click through to the next
 // shape beneath — they're pickable only via their list row (ticket 03).
-function measureAtPoint(clientX, clientY) {
+function objectAtPoint(clientX, clientY) {
   const scene = editingScene()?.scene;
   for (const el of document.elementsFromPoint(clientX, clientY)) {
-    const id = el.closest?.('[data-measure-id]')?.dataset.measureId;
+    const tagged = el.closest?.('[data-measure-id], [data-text-id]');
+    const id = tagged?.dataset.measureId || tagged?.dataset.textId;
     if (!id) continue;
-    const m = sceneMeasurements(scene).find((x) => x.id === id);
-    if (m && !m.locked) return m;
+    const o = sceneObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
+    if (o && !o.locked) return o;
   }
   return null;
 }
@@ -3306,6 +3632,255 @@ window.addEventListener('keydown', (e) => {
     render();
   }
 });
+
+// --- text --------------------------------------------------------------------
+
+// The Text tool (ticket 04): drag a box on the map to place a Text and type
+// straight into it; press an existing Text (or double-click it under Select) to
+// re-open its words. The inline editor is a positioned <textarea> inside the
+// scene canvas — it inherits the stage transform, so it scales and pans with
+// the map — styled from the same fields the SVG render reads. Commit is
+// click-away or Esc (typing is never lost); an empty commit creates nothing,
+// and deleting every word deletes the Text. Idle Text is SVG (textLayerSvg),
+// so it scales on the DM View and crops on the Viewer like every layer.
+
+// Repaint one Text's own stack layer in place during a drag — renderStage bows
+// out while objDrag/rotDrag is set, like the other live gestures.
+function paintTextObject(id, t) {
+  const layer = stageEl.querySelector(`[data-object-svg="${cssId(id)}"]`);
+  if (layer) layer.innerHTML = textLayerContent(t);
+}
+
+// The inspector's Size field follows a corner drag live (ticket 04).
+function paintTextSizeReadout(t) {
+  const input = inspectorEl.querySelector('[data-text-num="size"]');
+  if (input) input.value = String(Math.round(t.size));
+}
+
+function textFontFamily(id) {
+  return (TEXT_FONTS.find((f) => f.id === id) ?? TEXT_FONTS[0]).family;
+}
+
+// Open the inline editor for an existing Text (id set) or a fresh one (id
+// null; `t` carries the box and the tool's formatting). One editor at a time.
+function openTextEditor({ id, t }) {
+  commitTextEdit();
+  const editing = editingScene();
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!editing?.scene.background || !canvas) return;
+  const el = document.createElement('textarea');
+  el.className = 'text-editor';
+  el.spellcheck = false;
+  el.value = t.text ?? '';
+  textEdit = {
+    id,
+    sceneId: editing.scene.id,
+    bg: editing.scene.background,
+    t: normalizeText(t),
+    el,
+    startText: t.text ?? '',
+  };
+  canvas.appendChild(el);
+  styleTextEditor();
+  // The idle SVG steps aside while its words are being edited.
+  if (id) stageEl.querySelector(`[data-object-svg="${cssId(id)}"] .text-object`)?.classList.add('is-editing');
+  el.focus();
+  el.setSelectionRange(el.value.length, el.value.length);
+  el.addEventListener('input', () => {
+    if (!textEdit) return;
+    textEdit.t = { ...textEdit.t, text: el.value };
+    autoSizeTextEditor();
+  });
+  el.addEventListener('blur', () => commitTextEdit());
+  el.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      commitTextEdit(); // Esc commits too — typing is never lost (ticket 04)
+    }
+  });
+}
+
+// Style the editor from the same fields the SVG render reads, so what the DM
+// types in is what the map will show. Font size converts Scene px → canvas CSS
+// px via the untransformed canvas width (offsetWidth) — the stage zoom rides
+// the canvas transform, which the editor inherits.
+function styleTextEditor() {
+  const d = textEdit;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!d || !canvas) return;
+  const t = d.t;
+  const p = rectPercents(textRect(t), d.bg);
+  const scale = canvas.offsetWidth / d.bg.w;
+  Object.assign(d.el.style, {
+    left: p.left,
+    top: p.top,
+    width: p.width,
+    fontSize: `${t.size * scale}px`,
+    lineHeight: String(TEXT_LINE_HEIGHT),
+    fontFamily: textFontFamily(t.font),
+    fontWeight: t.bold ? '700' : '400',
+    color: t.fill,
+    textAlign: t.align,
+    transform: t.rotation ? `rotate(${t.rotation}deg)` : '',
+  });
+  autoSizeTextEditor();
+}
+
+// The editor grows with its lines (the box height auto-fits, like the render).
+function autoSizeTextEditor() {
+  const el = textEdit?.el;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight}px`;
+}
+
+// Close the editor and commit what was typed: a new Text becomes an object/add
+// (the server mints the id), an edited one an object/update; an empty commit
+// creates nothing, and erasing every word removes the Text (the server refuses
+// an empty one). Safe to call when no editor is open.
+function commitTextEdit() {
+  const d = textEdit;
+  if (!d) return;
+  textEdit = null;
+  const text = d.el.value;
+  d.el.remove();
+  if (d.id) {
+    if (text.trim() === '') {
+      selection.delete(d.id);
+      sync.send({ type: 'object/remove', id: d.sceneId, objectId: d.id });
+    } else if (text !== d.startText) {
+      sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { text } });
+    }
+  } else if (text.trim() !== '') {
+    const t = d.t;
+    sync.send({
+      type: 'object/add',
+      id: d.sceneId,
+      object: {
+        type: 'text',
+        text,
+        x: t.x,
+        y: t.y,
+        w: t.w,
+        size: t.size,
+        font: t.font,
+        fill: t.fill,
+        outlineColor: t.outlineColor,
+        outlineWidth: t.outlineWidth,
+        align: t.align,
+        bold: t.bold,
+      },
+    });
+  }
+  render();
+}
+
+// The Text tool's map gesture: drag a wrap box and type. A press on an
+// existing unlocked Text re-opens its words instead (the single-click sibling
+// of Select's double-click); a press anywhere else while the editor is open
+// just commits it.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isTextTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return;
+  if (textEdit) {
+    if (!e.target.closest('.text-editor')) commitTextEdit();
+    return;
+  }
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places Text
+  }
+  const hit = objectAtPoint(e.clientX, e.clientY);
+  if (hit?.type === 'text') {
+    e.preventDefault();
+    openTextEditor({ id: hit.id, t: { ...hit } });
+    return;
+  }
+  e.preventDefault();
+  textDrag = {
+    scene: scene.background,
+    rect,
+    canvas,
+    startX: e.clientX,
+    startY: e.clientY,
+    origin: scenePoint(rect, scene.background, e.clientX, e.clientY),
+    box: null,
+    el: null,
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onTextDragMove);
+  window.addEventListener('pointerup', onTextDragUp, { once: true });
+});
+
+function onTextDragMove(e) {
+  const d = textDrag;
+  if (!d) return;
+  const a = d.origin;
+  const b = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  d.box = {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    w: Math.abs(b.x - a.x),
+    h: Math.abs(b.y - a.y),
+  };
+  if (!d.el) {
+    d.el = document.createElement('div');
+    d.el.className = 'marquee'; // the same rubber-band chrome as the marquee
+    d.canvas.appendChild(d.el);
+  }
+  Object.assign(d.el.style, rectPercents(d.box, d.scene));
+}
+
+function onTextDragUp(e) {
+  window.removeEventListener('pointermove', onTextDragMove);
+  const d = textDrag;
+  textDrag = null;
+  if (!d) return;
+  d.el?.remove();
+  // A real drag sets the wrap box, and its height sets the letter size (the
+  // box you draw is the size you get); a plain click places the tool's default
+  // box at the press point. Formatting comes from the tool's current settings.
+  const dragged = d.box && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 6;
+  let size = textTool.size;
+  let box;
+  if (dragged) {
+    box = { x: d.box.x, y: d.box.y, w: d.box.w };
+    if (d.box.h > 12) size = d.box.h / TEXT_LINE_HEIGHT;
+  } else {
+    box = { x: d.origin.x, y: d.origin.y, w: textTool.w };
+  }
+  openTextEditor({ id: null, t: normalizeText({ ...textTool, ...box, size, text: '' }) });
+}
+
+// Escape cancels an in-progress box drag without opening the editor.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && textDrag) {
+    window.removeEventListener('pointermove', onTextDragMove);
+    textDrag.el?.remove();
+    textDrag = null;
+    render();
+  }
+});
+
+// Double-click a Text under the Select tool to re-edit its words (ticket 04).
+// Detected by hand in the Select pointerdown (isTextDoublePress): the native
+// dblclick event never fires here, because the gesture handlers preventDefault
+// the pointerdowns and re-render the stage between the two clicks.
+let lastTextPress = { id: null, time: 0, x: 0, y: 0 };
+function isTextDoublePress(e, hit) {
+  const again =
+    lastTextPress.id === hit.id &&
+    e.timeStamp - lastTextPress.time < 450 &&
+    Math.hypot(e.clientX - lastTextPress.x, e.clientY - lastTextPress.y) < 6;
+  lastTextPress = again
+    ? { id: null, time: 0, x: 0, y: 0 }
+    : { id: hit.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
+  return again;
+}
 
 // --- pings -----------------------------------------------------------------
 

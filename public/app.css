@@ -66,6 +66,31 @@
   font-display: swap;
   src: url("fonts/cinzel-latin-700-normal.woff2") format("woff2");
 }
+/* Themed display faces for the Text tool (ticket 04), sourced as woff2 at build
+   like the bundled three. Single-weight faces: Bold on these synthesises; the
+   bundled three carry a real heavier weight. Loaded by both windows via this
+   one stylesheet, so the DM View and the Viewer lay text out identically. */
+@font-face {
+  font-family: "MedievalSharp";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/medievalsharp-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Pirata One";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/pirata-one-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "IM Fell English";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/im-fell-english-latin-400-normal.woff2") format("woff2");
+}
 
 :root {
   /* Neutrals — near-black stone, a whisper of warm tint */
@@ -1756,6 +1781,77 @@ body.viewer {
 
 .scene-canvas.is-measure-edit .camera {
   pointer-events: none;
+}
+
+/* --- Text Objects (ticket 04) ------------------------------------------------ */
+
+/* Each Text renders as its own Scene-Space SVG layer at its Object's slot in
+   the stack, like a Measurement. The layer never eats pointer events; the
+   letters themselves opt in per tool below. */
+.text-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Two-axis rendering: a hidden Text is a faded ghost while a tool that could
+   re-show it is open; a DM-only one dims like an overlay — its fill is the
+   DM's own colour choice, so it never recolours the way a Measurement does.
+   Hidden wins over DM-only, so a ghost never brightens. */
+.text-object.is-hidden {
+  opacity: 0.28;
+}
+.text-object.is-dm-only:not(.is-hidden) {
+  opacity: 0.55;
+}
+
+/* The idle SVG steps aside while its words are in the inline editor. */
+.text-object.is-editing {
+  display: none;
+}
+
+/* Under Select the letters are clickable (pick/move); under the Text tool a
+   press re-opens the words. */
+.scene-canvas.is-select .text-object {
+  pointer-events: auto;
+  cursor: move;
+}
+.scene-canvas.is-text-edit .text-object {
+  pointer-events: auto;
+  cursor: text;
+}
+
+/* The Text tool: the whole map is the placement surface, so the Camera frame
+   steps aside (like Fog and Measure) and the cursor reads as a crosshair. */
+.scene-canvas.is-text-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+.scene-canvas.is-text-edit .camera {
+  pointer-events: none;
+}
+
+/* The inline Text editor: a transparent textarea inside the scene canvas —
+   it inherits the stage transform, so it pans/zooms with the map — styled by
+   the client from the Text's own formatting, so typing looks like the render.
+   The dashed bound counter-scales like the other edit chrome. */
+.text-editor {
+  position: absolute;
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+  border: calc(1px / var(--zoom, 1)) dashed var(--ember-bright);
+  border-radius: calc(2px / var(--zoom, 1));
+  background: oklch(0.16 0.005 45 / 0.35);
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  caret-color: var(--ember-bright);
+  transform-origin: center;
 }
 
 /* The DM-only tag on selection panels — violet, the "yours, not theirs" signal. */

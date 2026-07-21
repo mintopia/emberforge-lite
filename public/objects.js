@@ -20,6 +20,7 @@
 
 import { normalizeOverlay } from './overlays.js';
 import { normalizeMeasurement } from './measure.js';
+import { normalizeText } from './text.js';
 
 export const FOG_LAYER_ID = 'fog';
 
@@ -48,6 +49,23 @@ const GEOMETRY = {
   measurement(o) {
     const g = normalizeMeasurement(o);
     return { shape: g.shape, origin: g.origin, end: g.end, highlight: g.highlight, rotation: g.rotation };
+  },
+  text(o) {
+    const g = normalizeText(o);
+    return {
+      text: g.text,
+      x: g.x,
+      y: g.y,
+      w: g.w,
+      size: g.size,
+      font: g.font,
+      fill: g.fill,
+      outlineColor: g.outlineColor,
+      outlineWidth: g.outlineWidth,
+      align: g.align,
+      bold: g.bold,
+      rotation: g.rotation,
+    };
   },
 };
 
