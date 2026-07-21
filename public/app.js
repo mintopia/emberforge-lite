@@ -1836,8 +1836,10 @@ function fogBody(scene) {
   return `
     <div class="inspector-body">
       <p class="insp-sub">The <b>${mode}</b> brush is active. Players see hidden areas as solid black; you see a translucent tint you can prep through. Pick Reveal / Hide in the toolbar.</p>
-      ${pxRange('fog-size', 'Brush size', 'size', fogBrush.size, 20, 400, { attr: 'fog-range', unit: 'px' })}
-      ${pxRange('fog-soft', 'Edge softness', 'softness', softness, 0, 100, { attr: 'fog-range', unit: '%' })}
+      <div class="field-group">
+        ${pxRange('fog-size', 'Brush size', 'size', fogBrush.size, 20, 400, { attr: 'fog-range', unit: 'px' })}
+        ${pxRange('fog-soft', 'Edge softness', 'softness', softness, 0, 100, { attr: 'fog-range', unit: '%' })}
+      </div>
       <p class="hint grid-hint">${
         scene.background
           ? 'Drag on the map to paint. Reveals on the presented Scene reach the Viewer live.'
@@ -1876,37 +1878,41 @@ function textFormatFields(t) {
     (f) => `<option value="${f.id}"${f.id === t.font ? ' selected' : ''}>${f.label}</option>`,
   ).join('');
   return `
-    <div class="field field--row">
-      <label class="field-label" for="text-font">Font</label>
-      <select class="num text-font" id="text-font" data-text-font aria-label="Text font">${fontOpts}</select>
-    </div>
-    <div class="field field--row">
-      <label class="field-label" for="text-size">Size</label>
-      <div class="field-inline">
-        <input class="num" id="text-size" type="number" min="6" step="1" value="${Math.round(t.size)}"
-               data-text-num="size" aria-label="Font size in Scene-Space pixels" />
-        <span class="muted">px</span>
+    <div class="field-group">
+      <div class="field field--row">
+        <label class="field-label" for="text-font">Font</label>
+        <select class="num text-font" id="text-font" data-text-font aria-label="Text font">${fontOpts}</select>
       </div>
-    </div>
-    ${segmented('Alignment', 'align', 'ember', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']], t.align, 'text-set')}
-    <label class="field field--row switch-field">
-      <span class="field-label">Bold</span>
-      <span class="switch">
-        <input type="checkbox"${t.bold ? ' checked' : ''} data-text-bold />
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-      </span>
-    </label>
-    ${swatchPicker('Fill', 'text-fill', t.fill)}
-    ${swatchPicker('Outline', 'text-outline', t.outlineColor)}
-    <div class="field field--row">
-      <label class="field-label" for="text-outline-width">Outline width</label>
-      <div class="field-inline">
-        <input class="num" id="text-outline-width" type="number" min="0" step="1" value="${Math.round(t.outlineWidth)}"
-               data-text-num="outlineWidth" aria-label="Outline width in Scene-Space pixels" />
-        <span class="muted">px</span>
+      <div class="field field--row">
+        <label class="field-label" for="text-size">Size</label>
+        <div class="field-inline">
+          <input class="num" id="text-size" type="number" min="6" step="1" value="${Math.round(t.size)}"
+                 data-text-num="size" aria-label="Font size in Scene-Space pixels" />
+          <span class="muted">px</span>
+        </div>
       </div>
+      ${segmented('Alignment', 'align', 'ember', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']], t.align, 'text-set')}
+      <label class="field field--row switch-field">
+        <span class="field-label">Bold</span>
+        <span class="switch">
+          <input type="checkbox"${t.bold ? ' checked' : ''} data-text-bold />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
     </div>
-    ${pxRange('text-opacity', 'Opacity', 'opacity', Math.round(t.opacity * 100), 0, 100, { attr: 'text-range', unit: '%' })}`;
+    <div class="field-group">
+      ${swatchPicker('Fill', 'text-fill', t.fill)}
+      ${swatchPicker('Outline', 'text-outline', t.outlineColor)}
+      <div class="field field--row">
+        <label class="field-label" for="text-outline-width">Outline width</label>
+        <div class="field-inline">
+          <input class="num" id="text-outline-width" type="number" min="0" step="1" value="${Math.round(t.outlineWidth)}"
+                 data-text-num="outlineWidth" aria-label="Outline width in Scene-Space pixels" />
+          <span class="muted">px</span>
+        </div>
+      </div>
+      ${pxRange('text-opacity', 'Opacity', 'opacity', Math.round(t.opacity * 100), 0, 100, { attr: 'text-range', unit: '%' })}
+    </div>`;
 }
 
 // The Text tool panel: the formatting the next Text takes (view-local until a
@@ -2020,8 +2026,10 @@ inspectorEl.addEventListener('input', (e) => {
 // picker, the app's colour paradigm) and Scene-Space thickness.
 function drawFormatFields(d) {
   return `
-    ${swatchPicker('Stroke colour', 'draw', d.color)}
-    ${pxRange('draw-thickness', 'Thickness', 'thickness', Math.round(d.thickness), 1, 100, { attr: 'draw-range', unit: 'px' })}`;
+    <div class="field-group">
+      ${swatchPicker('Stroke colour', 'draw', d.color)}
+      ${pxRange('draw-thickness', 'Thickness', 'thickness', Math.round(d.thickness), 1, 100, { attr: 'draw-range', unit: 'px' })}
+    </div>`;
 }
 
 // The Drawing tool panel: the look the next stroke takes (view-local until a
@@ -2112,8 +2120,10 @@ function pingBody(scene) {
   return `
     <div class="inspector-body">
       <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
-      ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit })}
-      ${swatchPicker('Ring colour', 'ping', pingTool.color)}
+      <div class="field-group">
+        ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit })}
+        ${swatchPicker('Ring colour', 'ping', pingTool.color)}
+      </div>
       <p class="hint grid-hint">${
         scene.background
           ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
@@ -2138,6 +2148,12 @@ inspectorEl.addEventListener('input', (e) => {
 // patch a selected Text live and keep the tool defaults current).
 const SWATCH_CONSUMERS = {
   ping: { get: () => pingTool.color, set: (hex) => (pingTool.color = hex) },
+  // The Grid's line colour is Scene state: picks persist through scene/set-grid
+  // (slider streams already route via the data-hsl="grid" handlers).
+  grid: {
+    get: () => normalizeGrid(editingScene()?.scene.grid).color,
+    set: (hex) => sendGrid({ color: hex }),
+  },
   'text-fill': {
     get: () => (singleSelected()?.type === 'text' ? singleSelected().fill : textTool.fill),
     set: (hex) => applyTextSetting({ fill: hex }),
@@ -2152,48 +2168,67 @@ const SWATCH_CONSUMERS = {
   },
 };
 
-// A swatch colour picker: two rows of swatches (predefined + the DM's saved
-// custom colours) with a + that saves the current colour. Clicking a saved
-// swatch (or +) opens a small anchored popover holding the HSL composer, so it
-// can be recoloured (persisted on release) or deleted — the sliders never sit
-// inline eating panel room. The predefined row is quick-pick; saved colours
-// are server state (one palette shared by every consumer). This is the
-// paradigm for non-Grid colour selectors.
+// A colour field: the label and one swatch showing the current colour — a
+// .field--row, so colour aligns on the same axis as the panel's other row
+// controls. Pressing the swatch opens an anchored popover holding the whole
+// picking surface: the predefined palette, the DM's saved colours with a +
+// that saves the current colour, and — once a saved swatch (or +) is picked —
+// the HSL composer to recolour it (persisted on release) or delete it. One
+// paradigm for every colour in the app, the Grid's included; nothing sits
+// inline eating panel room. Saved colours are server state (one palette
+// shared by every consumer).
 function swatchPicker(label, consumer, current) {
   const custom = state.customColors ?? [];
   const cur = String(current || '').toLowerCase();
+  const open = activeSwatch?.consumer === consumer;
   const sw = (color, attr, extra = '') =>
     `<button type="button" class="swatch${color.toLowerCase() === cur ? ' is-on' : ''}${extra}"
        style="--sw:${color}" ${attr} title="${color}" aria-label="${color}"></button>`;
   const predefined = PALETTE.map((c) => sw(c, `data-swatch data-color="${c}"`)).join('');
   const customSw = custom.map((c, i) => sw(c, `data-custom data-index="${i}"`)).join('');
   const add = `<button type="button" class="swatch swatch--add" data-swatch-add title="Save the current colour" aria-label="Save the current colour">+</button>`;
-  const editing = activeSwatch?.consumer === consumer;
-  const popover = editing
+  const composer =
+    open && activeSwatch.index != null
+      ? `${hslControl(consumer, 'Edit colour', custom[activeSwatch.index] ?? cur)}
+         <button class="btn btn--ghost btn--sm swatch-delete" data-swatch-delete>Delete colour</button>`
+      : '';
+  const popover = open
     ? `<div class="swatch-popover">
-         ${hslControl(consumer, 'Edit colour', custom[activeSwatch.index] ?? cur)}
-         <button class="btn btn--ghost btn--sm swatch-delete" data-swatch-delete>Delete colour</button>
+         <div class="swatch-row">${predefined}</div>
+         <div class="swatch-row">${customSw}${add}</div>
+         ${composer}
        </div>`
     : '';
   return `
-    <div class="field" data-swatch-picker="${consumer}">
+    <div class="field field--row swatch-field" data-swatch-picker="${consumer}">
       <span class="field-label">${label}</span>
-      <div class="swatch-row">${predefined}</div>
-      <div class="swatch-row swatch-row--custom">${customSw}${add}${popover}</div>
+      <button type="button" class="swatch swatch--current${open ? ' is-open' : ''}" data-swatch-open
+        style="--sw:${cur}" title="${cur}" aria-haspopup="true" aria-expanded="${open}"
+        aria-label="${label}: ${cur} — open the colour picker"></button>
+      ${popover}
     </div>`;
 }
 
-// Swatch picker interaction: pick a predefined colour, open a saved one in the
-// popover, save the current colour to the palette (opening it for tweaks), or
-// delete a saved one. Saved colours are server state, so add/remove go over
-// the socket and re-render on the echo; which consumer acts comes from the
-// enclosing picker.
+// Swatch picker interaction: the current-colour swatch toggles the popover;
+// inside it, pick a predefined colour (sets it and closes — pick is done),
+// open a saved one in the composer, save the current colour to the palette
+// (opening it for tweaks), or delete a saved one (drops back to browsing).
+// Saved colours are server state, so add/remove go over the socket and
+// re-render on the echo; which consumer acts comes from the enclosing picker.
+// activeSwatch = { consumer, index }: index null while browsing the popover,
+// a palette index while the composer is editing that saved colour.
 inspectorEl.addEventListener('click', (e) => {
   const picker = e.target.closest('[data-swatch-picker]');
   if (!picker) return;
   const consumer = picker.dataset.swatchPicker;
   const tool = SWATCH_CONSUMERS[consumer];
   if (!tool) return;
+  const trigger = e.target.closest('[data-swatch-open]');
+  if (trigger) {
+    activeSwatch = activeSwatch?.consumer === consumer ? null : { consumer, index: null };
+    renderInspector();
+    return;
+  }
   const pre = e.target.closest('[data-swatch][data-color]');
   if (pre) {
     tool.set(pre.dataset.color);
@@ -2225,16 +2260,18 @@ inspectorEl.addEventListener('click', (e) => {
   const del = e.target.closest('[data-swatch-delete]');
   if (del && activeSwatch) {
     sync.send({ type: 'palette/remove', index: activeSwatch.index });
-    activeSwatch = null; // the echo re-renders without it
+    activeSwatch = { consumer: activeSwatch.consumer, index: null }; // back to browsing
+    renderInspector();
   }
 });
 
-// The popover dismisses on a click anywhere outside it (a swatch pick inside
-// the picker already closed it above) and on Escape — captured so the Esc that
-// closes a popover doesn't also drop the map selection.
+// The popover dismisses on a click anywhere outside it (a predefined pick
+// inside already closed it above; the trigger toggles itself) and on Escape —
+// captured so the Esc that closes a popover doesn't also drop the map
+// selection.
 document.addEventListener('click', (e) => {
   if (!activeSwatch) return;
-  if (e.target.closest('.swatch-popover, [data-custom], [data-swatch-add]')) return;
+  if (e.target.closest('.swatch-popover, [data-swatch-open]')) return;
   activeSwatch = null;
   renderInspector();
 });
@@ -2265,12 +2302,16 @@ function gridBody(g, scene) {
             )
           : ''
       }
-      ${pxRange('grid-cell', 'Cell size', 'cell', cell, 8, 256)}
-      ${pxRange('grid-ox', 'Offset X', 'offsetX', g.offsetX, 0, cell)}
-      ${pxRange('grid-oy', 'Offset Y', 'offsetY', g.offsetY, 0, cell)}
-      ${hslControl('grid', 'Line colour', g.color)}
-      ${pxRange('grid-line', 'Line thickness', 'lineWidth', g.lineWidth, 1, 8)}
-      ${pxRange('grid-opacity', 'Line opacity', 'opacity', Math.round(g.opacity * 100), 0, 100, { unit: '%' })}
+      <div class="field-group">
+        ${pxRange('grid-cell', 'Cell size', 'cell', cell, 8, 256)}
+        ${pxRange('grid-ox', 'Offset X', 'offsetX', g.offsetX, 0, cell)}
+        ${pxRange('grid-oy', 'Offset Y', 'offsetY', g.offsetY, 0, cell)}
+      </div>
+      <div class="field-group">
+        ${swatchPicker('Line colour', 'grid', g.color)}
+        ${pxRange('grid-line', 'Line thickness', 'lineWidth', g.lineWidth, 1, 8)}
+        ${pxRange('grid-opacity', 'Line opacity', 'opacity', Math.round(g.opacity * 100), 0, 100, { unit: '%' })}
+      </div>
       <div class="field">
         <span class="field-label">Scale</span>
         <div class="field-inline">
