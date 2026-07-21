@@ -13,7 +13,7 @@ import { isFogLayer } from './objects.js';
 import { measurementRegion, normalizeRotation, regionHitsRect, rotateAboutDeg } from './measure.js';
 import { textRect } from './text.js';
 import { drawingRect } from './drawing.js';
-import { wallBounds } from './wall.js';
+import { wallBounds, wallHitsRect } from './wall.js';
 
 // Snap an angle to the nearest `step`-degree increment, wrapped into [0, 360) —
 // what Shift does to the rotation grabber.
@@ -97,17 +97,19 @@ export function groupBounds(objects) {
 // The ids a marquee rect selects, in stack order: every visible, unlocked
 // Object whose real shape intersects the rect. Fog is a layer, not an Object;
 // locked Objects are only reachable via their list row (ticket 03); hidden ones
-// are ghosts a marquee shouldn't scoop up. Walls sit out until their editing
-// gestures land (ticket 04) — a marquee mustn't scoop what a drag can't move.
+// are ghosts a marquee shouldn't scoop up. A Wall's swept region is its segment
+// chain, not its bounds (ticket 04) — sweeping the middle of a walled room must
+// not scoop up the room.
 export function marqueeHits(objects, rect) {
   return (objects ?? [])
     .filter(
       (o) =>
         !isFogLayer(o) &&
-        o.type !== 'wall' &&
         o.visible !== false &&
         o.locked !== true &&
-        regionHitsRect(objectRegion(o), rect.x, rect.y, rect.w, rect.h),
+        (o.type === 'wall'
+          ? wallHitsRect(o, rect)
+          : regionHitsRect(objectRegion(o), rect.x, rect.y, rect.w, rect.h)),
     )
     .map((o) => o.id);
 }

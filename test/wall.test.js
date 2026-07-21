@@ -21,6 +21,13 @@ import {
   openWallEnds,
   nearestOpenEnd,
   fuseDraw,
+  nearestPointOnSegment,
+  insertWallVertex,
+  removeWallVertex,
+  moveWallVertex,
+  translateWall,
+  rotateWall,
+  wallHitsRect,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from '../public/wall.js';
@@ -404,4 +411,114 @@ test('endpoint-to-endpoint only: mid-segment and interior-vertex contact stay se
   assert.equal(fuseDraw([{ x: 50, y: 0 }, { x: 50, y: -60 }], [bent]).op, 'add');
   // …and a landing on an interior vertex — neither is an open end.
   assert.equal(fuseDraw([{ x: 100, y: 0 }, { x: 180, y: -60 }], [bent]).op, 'add');
+});
+
+// --- vertex editing (ticket 04) ------------------------------------------------
+//
+// The Google Maps grips' pure half: insert a vertex ON its segment, delete one
+// with the shape's floor enforced by refusal (no undo exists), move one, slide
+// or spin the whole chain, and the segments-vs-rect test the marquee sweeps.
+
+test('nearestPointOnSegment projects onto the segment, clamps past the ends', () => {
+  const a = { x: 0, y: 0 };
+  const b = { x: 10, y: 0 };
+  assert.deepEqual(nearestPointOnSegment({ x: 4, y: 7 }, a, b), { x: 4, y: 0 });
+  assert.deepEqual(nearestPointOnSegment({ x: -3, y: 2 }, a, b), { x: 0, y: 0 }); // clamped to a
+  assert.deepEqual(nearestPointOnSegment({ x: 15, y: 2 }, a, b), { x: 10, y: 0 }); // clamped to b
+  assert.deepEqual(nearestPointOnSegment({ x: 3, y: 4 }, a, a), { x: 0, y: 0 }); // degenerate
+});
+
+test('insertWallVertex lands the new point ON the segment, in chain order', () => {
+  const w = { points: CHAIN }; // (0,0)→(100,0)→(100,80)
+  const grown = insertWallVertex(w, 0, { x: 40, y: 9 }); // a tap near, not on, the line
+  assert.deepEqual(grown.points, [
+    { x: 0, y: 0 },
+    { x: 40, y: 0 }, // projected onto the segment — the wall's shape is unchanged
+    { x: 100, y: 0 },
+    { x: 100, y: 80 },
+  ]);
+  assert.equal(grown.closed, false);
+});
+
+test('insertWallVertex on a loop’s closing segment appends between last and first', () => {
+  const grown = insertWallVertex({ points: CHAIN, closed: true }, 2, { x: 48, y: 42 });
+  assert.equal(grown.points.length, 4);
+  const added = grown.points[3];
+  // On the closing run (100,80)→(0,0), i.e. y = 0.8x.
+  assert.ok(Math.abs(added.y - 0.8 * added.x) < 0.02);
+  assert.equal(grown.closed, true);
+});
+
+test('insertWallVertex refuses a segment that does not exist', () => {
+  assert.equal(insertWallVertex({ points: CHAIN }, 2, { x: 0, y: 0 }), null); // open: only 0..1
+  assert.equal(insertWallVertex({ points: CHAIN }, -1, { x: 0, y: 0 }), null);
+});
+
+test('removeWallVertex deletes above the floor and refuses at it', () => {
+  const square = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
+  const cut = removeWallVertex({ points: square }, 1);
+  assert.deepEqual(cut.points, [{ x: 0, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]);
+  // An open pair is the floor: the wall refuses rather than die (its list row's
+  // delete is how a Wall dies — there is no undo to catch a slip).
+  assert.equal(removeWallVertex({ points: CHAIN.slice(0, 2) }, 0), null);
+  // A loop's floor is three.
+  assert.equal(removeWallVertex({ points: CHAIN, closed: true }, 1), null);
+  const loop = removeWallVertex({ points: square, closed: true }, 3);
+  assert.deepEqual(loop.points, [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }]);
+  assert.equal(loop.closed, true);
+});
+
+test('removeWallVertex refuses an index that does not exist', () => {
+  assert.equal(removeWallVertex({ points: CHAIN }, 3), null);
+  assert.equal(removeWallVertex({ points: CHAIN }, -1), null);
+});
+
+test('moveWallVertex replaces one point, rounded like every stored coordinate', () => {
+  const moved = moveWallVertex({ points: CHAIN }, 1, { x: 120.006, y: -10.333 });
+  assert.deepEqual(moved.points[1], { x: 120.01, y: -10.33 });
+  assert.deepEqual(moved.points[0], CHAIN[0]);
+  assert.equal(moveWallVertex({ points: CHAIN }, 5, { x: 0, y: 0 }), null);
+});
+
+test('translateWall slides every point by the same delta', () => {
+  const slid = translateWall({ points: CHAIN, closed: true }, 10, -5);
+  assert.deepEqual(slid.points, [{ x: 10, y: -5 }, { x: 110, y: -5 }, { x: 110, y: 75 }]);
+  assert.equal(slid.closed, true);
+});
+
+test('rotateWall spins every point about the pivot — pure point math, no rotation field', () => {
+  const spun = rotateWall({ points: [{ x: 10, y: 0 }, { x: 20, y: 0 }] }, { x: 0, y: 0 }, 90);
+  assert.deepEqual(spun.points, [{ x: 0, y: 10 }, { x: 0, y: 20 }]);
+  const back = rotateWall(spun, { x: 0, y: 0 }, -90);
+  assert.deepEqual(back.points, [{ x: 10, y: 0 }, { x: 20, y: 0 }]);
+});
+
+// --- wallHitsRect (the marquee's segment sweep) ---------------------------------
+
+test('wallHitsRect: a crossing segment hits even with both endpoints outside', () => {
+  const w = { points: [{ x: -50, y: 50 }, { x: 150, y: 50 }] };
+  assert.equal(wallHitsRect(w, { x: 0, y: 0, w: 100, h: 100 }), true);
+});
+
+test('wallHitsRect: an endpoint inside the rect hits', () => {
+  const w = { points: [{ x: 40, y: 40 }, { x: 400, y: 400 }] };
+  assert.equal(wallHitsRect(w, { x: 0, y: 0, w: 100, h: 100 }), true);
+});
+
+test('wallHitsRect: overlapping bounds without touching segments is a miss', () => {
+  // An L-shaped chain whose corner sits far from the swept rect — its bbox
+  // covers the rect, its segments never enter it.
+  const w = { points: [{ x: 0, y: 200 }, { x: 200, y: 200 }, { x: 200, y: 0 }] };
+  assert.equal(wallHitsRect(w, { x: 0, y: 0, w: 50, h: 50 }), false);
+});
+
+test('wallHitsRect: a rect inside a closed loop touches no segment — region is the chain, not the room', () => {
+  const loop = { points: [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 200 }, { x: 0, y: 200 }], closed: true };
+  assert.equal(wallHitsRect(loop, { x: 50, y: 50, w: 100, h: 100 }), false);
+  // But sweep across its edge and the loop is caught.
+  assert.equal(wallHitsRect(loop, { x: -50, y: 50, w: 100, h: 100 }), true);
+});
+
+test('wallHitsRect: a shapeless Wall hits nothing', () => {
+  assert.equal(wallHitsRect({ points: [{ x: 1, y: 1 }] }, { x: 0, y: 0, w: 100, h: 100 }), false);
 });

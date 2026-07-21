@@ -53,15 +53,23 @@ export function wallSegments(w) {
   return segments;
 }
 
-// Distance from `p` to the segment `a`–`b` — to the nearest point ON the
-// segment, not the infinite line, so a click past an endpoint measures to the
-// endpoint (unlike the drawing core's RDP ruler, which wants the line).
-export function distToSegment(p, a, b) {
+// The nearest point ON the segment `a`–`b` to `p` — the projection, clamped to
+// the ends. This is where a tapped-in vertex lands (insertWallVertex), so
+// growing a point never bends the wall until the point is dragged.
+export function nearestPointOnSegment(p, a, b) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lenSq = dx * dx + dy * dy;
   const t = lenSq > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)) : 0;
-  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+  return { x: a.x + t * dx, y: a.y + t * dy };
+}
+
+// Distance from `p` to the segment `a`–`b` — to the nearest point ON the
+// segment, not the infinite line, so a click past an endpoint measures to the
+// endpoint (unlike the drawing core's RDP ruler, which wants the line).
+export function distToSegment(p, a, b) {
+  const q = nearestPointOnSegment(p, a, b);
+  return Math.hypot(p.x - q.x, p.y - q.y);
 }
 
 // The index of the Wall's nearest segment within `tolerance` of `p`, or -1 —
@@ -277,16 +285,137 @@ export function fuseDraw(points, objects) {
   return { op: 'update', id: tailEnd.id, points: [...chain, ...startingAt(wallPoints(tailEnd), tailEnd.which).slice(1)], closed: false };
 }
 
+// --- vertex editing (ticket 04) -----------------------------------------------
+//
+// The pure half of the Google Maps grips. Every editor returns a fresh
+// normalized geometry ({ points, closed }) or null for a refusal — a refusal
+// leaves the Wall exactly as it was, because with no undo the safe answer to
+// an illegal edit is nothing. Vertex edits never fuse walls (ADR-0010:
+// snapping and merging are draw-time moves, editing stays side-effect-free).
+
+// Grow a vertex on segment `segIndex`, projected ONTO the segment so the
+// wall's shape is unchanged until the new point is dragged — the "click the
+// line to add a point" gesture. On a loop's closing segment the point lands
+// between last and first, which in a flat points array means the end.
+export function insertWallVertex(w, segIndex, p) {
+  const s = normalizeWall(w);
+  const segments = wallSegments(s);
+  if (!isPoint(p) || !Number.isInteger(segIndex) || segIndex < 0 || segIndex >= segments.length) return null;
+  const at = nearestPointOnSegment(p, segments[segIndex].a, segments[segIndex].b);
+  const points = [...s.points];
+  points.splice(segIndex + 1, 0, at);
+  return normalizeWall({ points, closed: s.closed });
+}
+
+// Drop the vertex at `index` — the "click a point to remove it" gesture. At
+// the shape's floor (2 open / 3 closed) the delete refuses: a Wall dies by its
+// list row's delete, never by one grip-tap too many.
+export function removeWallVertex(w, index) {
+  const s = normalizeWall(w);
+  if (!Number.isInteger(index) || index < 0 || index >= s.points.length) return null;
+  if (s.points.length <= (s.closed ? WALL_MIN_CLOSED : WALL_MIN_OPEN)) return null;
+  return normalizeWall({ points: s.points.toSpliced(index, 1), closed: s.closed });
+}
+
+// Move the vertex at `index` to `p` — the grip drag, resolved per pointer
+// event from the drag's pristine start geometry (absolute, not incremental).
+export function moveWallVertex(w, index, p) {
+  const s = normalizeWall(w);
+  if (!isPoint(p) || !Number.isInteger(index) || index < 0 || index >= s.points.length) return null;
+  return normalizeWall({ points: s.points.with(index, { x: p.x, y: p.y }), closed: s.closed });
+}
+
+// Slide the whole chain by one delta — the body drag, and a wall's share of a
+// group move (every point translates; there is no x/y to move instead).
+export function translateWall(w, dx, dy) {
+  const s = normalizeWall(w);
+  return normalizeWall({ points: s.points.map((p) => ({ x: p.x + dx, y: p.y + dy })), closed: s.closed });
+}
+
+// Spin the whole chain about a pivot — a wall's share of a group rotation.
+// Pure point math: a Wall has no rotation field to write (ADR-0010), its
+// orientation IS its points.
+export function rotateWall(w, pivot, deg) {
+  const s = normalizeWall(w);
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const points = s.points.map((p) => {
+    const x = p.x - pivot.x;
+    const y = p.y - pivot.y;
+    return { x: pivot.x + x * cos - y * sin, y: pivot.y + x * sin + y * cos };
+  });
+  return normalizeWall({ points, closed: s.closed });
+}
+
+// Proper segment-segment intersection (shared endpoints and collinear touches
+// count — a marquee grazing a wall should catch it).
+function orient(a, b, c) {
+  const v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  return v > 0 ? 1 : v < 0 ? -1 : 0;
+}
+
+function onSpan(a, b, c) {
+  return (
+    Math.min(a.x, b.x) <= c.x && c.x <= Math.max(a.x, b.x) && Math.min(a.y, b.y) <= c.y && c.y <= Math.max(a.y, b.y)
+  );
+}
+
+function segmentsCross(p1, p2, q1, q2) {
+  const o1 = orient(p1, p2, q1);
+  const o2 = orient(p1, p2, q2);
+  const o3 = orient(q1, q2, p1);
+  const o4 = orient(q1, q2, p2);
+  if (o1 !== o2 && o3 !== o4) return true;
+  if (o1 === 0 && onSpan(p1, p2, q1)) return true;
+  if (o2 === 0 && onSpan(p1, p2, q2)) return true;
+  if (o3 === 0 && onSpan(q1, q2, p1)) return true;
+  return o4 === 0 && onSpan(q1, q2, p2);
+}
+
+// Does any of the Wall's segments touch the rect? The marquee's hit-test: the
+// region is the chain itself, not its bounding box and not a loop's interior —
+// sweeping the middle of a walled room must not scoop up the room.
+export function wallHitsRect(w, rect) {
+  const x1 = rect.x + rect.w;
+  const y1 = rect.y + rect.h;
+  const inside = (p) => p.x >= rect.x && p.x <= x1 && p.y >= rect.y && p.y <= y1;
+  const corners = [
+    { x: rect.x, y: rect.y },
+    { x: x1, y: rect.y },
+    { x: x1, y: y1 },
+    { x: rect.x, y: y1 },
+  ];
+  return wallSegments(w).some(
+    (s) =>
+      inside(s.a) ||
+      inside(s.b) ||
+      corners.some((c, i) => segmentsCross(s.a, s.b, c, corners[(i + 1) % 4])),
+  );
+}
+
 // The Wall as an SVG group in Scene Space — one straight-line path along the
 // chain, closed with Z for a loop. DM View only (players never see wall lines,
 // ADR-0010), so the whole presentation — the dedicated wall hue (never
 // azure/DM violet), the zoom-stable stroke, the show-wall-lines toggle
 // (ticket 07) — lives in CSS, the Measurement idiom; this markup stays bare.
-// Pure string building, no DOM.
+// Pure string building, no DOM. The invisible fat twin drawn first (the
+// `wall-hit` path) is the pick surface: an infinitely thin line needs a
+// grabbable stroke, and CSS arms it only under the tools that pick walls
+// (ticket 04) — everywhere else the layer stays pointer-inert chrome.
 export function wallSvg(w, extraClass = '') {
   const s = normalizeWall(w);
   if (!s.points.length) return '';
-  const d = `M ${s.points.map((p) => `${p.x} ${p.y}`).join(' L ')}${s.closed ? ' Z' : ''}`;
+  const d = wallPathD(s);
   const cls = `wall-object${extraClass ? ` ${extraClass}` : ''}`;
-  return `<g class="${cls}" data-wall-id="${s.id ?? ''}"><path d="${d}" /></g>`;
+  return `<g class="${cls}" data-wall-id="${s.id ?? ''}"><path class="wall-hit" d="${d}" /><path d="${d}" /></g>`;
+}
+
+// The chain as an SVG path string — shared by wallSvg and the DM View's
+// in-place drag repaint, so a mid-drag wall can never trace a different line
+// than the next render would.
+export function wallPathD(w) {
+  const s = normalizeWall(w);
+  if (!s.points.length) return '';
+  return `M ${s.points.map((p) => `${p.x} ${p.y}`).join(' L ')}${s.closed ? ' Z' : ''}`;
 }

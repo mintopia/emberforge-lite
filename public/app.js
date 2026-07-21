@@ -35,7 +35,21 @@ import {
   resizeDrawing,
   DEFAULT_DRAWING_COLOR,
 } from './drawing.js';
-import { wallSvg, blockingSegments, nearestOpenEnd, fuseDraw, WALL_MIN_OPEN, WALL_MIN_CLOSED } from './wall.js';
+import {
+  wallSvg,
+  blockingSegments,
+  nearestOpenEnd,
+  fuseDraw,
+  normalizeWall,
+  wallPathD,
+  wallHitSegment,
+  insertWallVertex,
+  removeWallVertex,
+  moveWallVertex,
+  translateWall,
+  WALL_MIN_OPEN,
+  WALL_MIN_CLOSED,
+} from './wall.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -227,6 +241,7 @@ const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 // birth defaults (ADR-0009).
 const lightTool = normalizeLight({});
 let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null when idle
+let wallEdit = null; // in-flight Wall vertex/body gesture (ticket 04), or null when idle
 // A fixed row of good default colours for every swatch picker. The DM's own
 // saved colours live in server state (state.customColors) and persist across
 // reloads — one shared palette, whichever tool saves into it. `activeSwatch`
@@ -723,8 +738,9 @@ function lightMarkerLayer(scene) {
 // so the Viewer renders none of this, and the dedicated wall colour lives in
 // CSS, deliberately outside the azure/DM-violet signal palette). Hidden
 // removes the line outright, no ghost: a hidden Wall blocks nothing, and its
-// list row is the way back to it. The layer never eats pointer events; the
-// Wall tool's gestures arrive with ticket 03.
+// list row is the way back to it. The layer itself never eats pointer events;
+// each chain's invisible fat hit stroke does, armed by CSS only under the
+// Select and Wall tools (ticket 04) — that stroke is how a wall line is picked.
 function wallLineLayer(scene) {
   const bg = scene.background;
   const walls = sceneWalls(scene)
@@ -775,6 +791,27 @@ function wallPreviewContent(bg) {
     ? `<span class="wall-snap-ring" style="left:${(h.snap.x / bg.w) * 100}%;top:${(h.snap.y / bg.h) * 100}%"></span>`
     : '';
   return `<svg class="wall-layer wall-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${path}</svg>${dots}${ring}`;
+}
+
+// Vertex grips for the single picked Wall (ticket 04) — the Google Maps
+// polygon idiom, identical under the Select and Wall tools: drag a grip to
+// move its corner, tap it to delete it, tap the line between to grow one
+// there, drag the line to slide the whole chain. Locked shows no grips (its
+// line is unpickable too), and a hidden Wall has no line to edit. The layer
+// renders topmost so a grip is never buried under an overlay's edit frame.
+function wallGripLayer(scene) {
+  const o = singleSelected();
+  if (o?.type !== 'wall' || o.locked || o.visible === false) return '';
+  const bg = scene.background;
+  const grips = normalizeWall(o)
+    .points.map(
+      (p, i) =>
+        `<span class="handle wall-vertex" data-wall-vertex="${i}"
+           style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"
+           title="Drag to move this corner — click to remove it"></span>`,
+    )
+    .join('');
+  return grips ? `<div class="wall-grips" data-wall-grips>${grips}</div>` : '';
 }
 
 // The edit surface for Overlays: a transparent frame over each overlay that the
@@ -946,7 +983,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag || lightDrag) return;
+  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag || lightDrag || wallEdit) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -1000,6 +1037,7 @@ function renderStage() {
           ${editingOverlays ? drawingEditLayer(scene) : ''}
           ${editingOverlays ? measureHandleLayer(scene) : ''}
           ${editingOverlays ? selectionLayer(scene) : ''}
+          ${editingOverlays || tracingWall ? wallGripLayer(scene) : ''}
         </div>
       </div>`;
     applyView();
@@ -1120,7 +1158,11 @@ function contextSection(scene, campaign) {
     return singleSelected()?.type === 'light' ? lightSelectionBody(scene) : lightBody(scene);
   }
   if (activeTool === 'ping') return pingBody(scene);
-  if (isWallTool()) return wallBody(scene);
+  if (isWallTool()) {
+    // The Wall tool picks its own kind (ticket 04), so a picked Wall's panel
+    // wins over the tool's teaching text — the Light-tool rule, in-tool.
+    return singleSelected()?.type === 'wall' ? wallSelectionBody() : wallBody(scene);
+  }
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
     // same-type pick, the common axes for a mixed one) — ticket 03.
@@ -1170,10 +1212,10 @@ function sharedChip(o) {
       title="${o.shared ? 'Shared — players see it. Click to make it DM-only.' : 'DM-only — players never see it. Click to share it.'}">${o.shared ? 'Shared' : 'DM-only'}</button>`;
 }
 
-// The Select-tool panel for a picked Wall — the one selection header with no
-// Shared chip, because a Wall has no Shared axis to flip (ADR-0010): its line
-// is DM chrome, its occlusion hits both views. Drawing and vertex editing
-// arrive with the Wall tool (tickets 03-04); for now the panel names it and
+// The panel for a picked Wall (Select or Wall tool) — the one selection header
+// with no Shared chip, because a Wall has no Shared axis to flip (ADR-0010):
+// its line is DM chrome, its occlusion hits both views. It edits on the map
+// like a Google Maps polygon (ticket 04), so the panel teaches the grips and
 // offers delete, with show/hide and lock on its list row like every Object.
 function wallSelectionBody() {
   const o = singleSelected();
@@ -1184,6 +1226,7 @@ function wallSelectionBody() {
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
       </div>
       <p class="insp-sub">Its line is DM chrome — players never see it. Show/hide and lock live on its row in the list below.</p>
+      <p class="hint grid-hint">Drag a corner to move it; click a corner to remove it. Click the line to add a corner there; drag the line to move the whole wall. Hold <b>Shift</b> while dragging to snap to the Grid.</p>
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
     </div>`;
 }
@@ -1197,7 +1240,7 @@ function wallBody(scene) {
       <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Finishing on another wall&rsquo;s open end fuses the two into one.'
+          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line to edit it.'
           : 'Add a background first — walls are traced on the map.'
       }</p>
     </div>`;
@@ -3715,7 +3758,7 @@ let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
-  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-wall-vertex], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
     return; // those surfaces run their own gestures
   }
   // A press on the Camera frame belongs to its own handler — except on its body
@@ -3772,6 +3815,20 @@ stageEl.addEventListener('pointerdown', (e) => {
     selectOnly(hit.id);
     render();
     openTextEditor({ id: hit.id, t: { ...hit } });
+    return;
+  }
+  // A Wall alone edits like a Google Maps polygon (ticket 04): the press picks
+  // it, a real drag slides the whole chain, and a tap on the line of an
+  // already-picked wall grows a vertex there. In a multi-selection it rides
+  // the group move below like everything else.
+  if (hit.type === 'wall' && (!selection.has(hit.id) || selection.size === 1)) {
+    const wasPicked = !cameraSelected && singleSelected()?.id === hit.id;
+    if (!wasPicked) {
+      selectOnly(hit.id);
+      renderStage();
+      renderInspector();
+    }
+    beginWallBodyDrag(e, hit, { canInsert: wasPicked });
     return;
   }
   if (!selection.has(hit.id) || cameraSelected) {
@@ -3873,10 +3930,7 @@ function beginDrawingScale(e, rect, scene, dObj, handle) {
 // Drag the whole selection together: every unlocked member translates by the
 // same Scene-Space delta (group move — resize stays single-object).
 function beginGroupMove(e, scene) {
-  // Walls sit out until their vertex/body drags land (ticket 04) — a
-  // row-picked Wall riding a group move would need a points translate this
-  // gesture doesn't speak yet.
-  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall');
+  const movable = selectedObjects().filter((o) => !o.locked);
   if (!movable.length) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);
@@ -3922,13 +3976,22 @@ function beginGroupMove(e, scene) {
                   startL: { ...o },
                   l: { ...o },
                 }
-              : {
-                  id: o.id,
-                  type: 'measurement',
-                  m: { ...o },
-                  startOrigin: { ...o.origin },
-                  startEnd: { ...o.end },
-                },
+              : o.type === 'wall'
+                ? {
+                    // A Wall has no x/y — its share of the move is every point
+                    // translated (pure point math, ticket 04).
+                    id: o.id,
+                    type: 'wall',
+                    startW: { ...o },
+                    w: { ...o },
+                  }
+                : {
+                    id: o.id,
+                    type: 'measurement',
+                    m: { ...o },
+                    startOrigin: { ...o.origin },
+                    startEnd: { ...o.end },
+                  },
     ),
   };
   canvas.setPointerCapture?.(e.pointerId);
@@ -3979,7 +4042,11 @@ function onObjMove(e) {
             ? { x: ref.startT.x, y: ref.startT.y }
             : ref.type === 'drawing'
               ? (({ x, y }) => ({ x, y }))(drawingRect(ref.startD))
-              : ref.startOrigin;
+              : ref.type === 'light'
+                ? { x: ref.startL.x, y: ref.startL.y }
+                : ref.type === 'wall'
+                  ? (normalizeWall(ref.startW).points[0] ?? { x: 0, y: 0 })
+                  : ref.startOrigin;
       const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
       dx = snapped.x - base.x;
       dy = snapped.y - base.y;
@@ -3993,6 +4060,8 @@ function onObjMove(e) {
         item.d = { ...item.startD, ...translateDrawing(item.startD, dx, dy) };
       } else if (item.type === 'light') {
         item.l = { ...item.startL, x: item.startL.x + dx, y: item.startL.y + dy };
+      } else if (item.type === 'wall') {
+        item.w = { ...item.startW, ...translateWall(item.startW, dx, dy) };
       } else {
         item.m = {
           ...item.m,
@@ -4003,8 +4072,9 @@ function onObjMove(e) {
       paintObjItem(item);
     }
     // A single pick's grips and rotation arm travel with the shape. (A Light
-    // has neither — its marker chrome repaints in paintObjItem.)
-    if (d.items.length === 1 && d.items[0].type !== 'light') {
+    // has neither — its marker chrome repaints in paintObjItem — and a Wall's
+    // vertex grips ride along inside paintWallObject.)
+    if (d.items.length === 1 && d.items[0].type !== 'light' && d.items[0].type !== 'wall') {
       const it = d.items[0];
       paintObjectChrome(
         it.type === 'overlay'
@@ -4071,6 +4141,8 @@ function paintObjItem(item) {
         dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
       );
     }
+  } else if (item.type === 'wall') {
+    paintWallObject(item.id, item.w);
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -4096,7 +4168,9 @@ function sendObjDrag() {
             ? { strokes: item.d.strokes, thickness: item.d.thickness }
             : item.type === 'light'
               ? { x: item.l.x, y: item.l.y }
-              : { origin: item.m.origin, end: item.m.end };
+              : item.type === 'wall'
+                ? { points: item.w.points }
+                : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
   }
 }
@@ -4283,7 +4357,7 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool()) && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
@@ -4363,7 +4437,7 @@ function dmLightTick() {
   lightClock = null;
   const scene = editingScene()?.scene;
   if (!scene?.background || reducedMotion?.matches) return;
-  if (lightDrag || objDrag) return;
+  if (lightDrag || objDrag || wallEdit) return;
   if (!stageEl.querySelector('[data-light]')) return;
   if (!sceneLights(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
   paintDmLight(scene, performance.now() / 1000);
@@ -4608,15 +4682,18 @@ function paintMeasureObject(id, m) {
   );
 }
 
-// The topmost unlocked Measurement, Text or Drawing directly under the pointer. Uses
-// elementsFromPoint so a shape beneath the Camera frame is still found
-// (the frame paints over it); locked ones pass the click through to the next
-// shape beneath — they're pickable only via their list row (ticket 03).
+// The topmost unlocked Measurement, Text, Drawing or Wall directly under the
+// pointer. Uses elementsFromPoint so a shape beneath the Camera frame is still
+// found (the frame paints over it); locked ones pass the click through to the
+// next shape beneath — they're pickable only via their list row (ticket 03).
+// A Wall is its fat invisible hit stroke (ticket 04), armed by CSS only under
+// the tools that pick walls, so everywhere else the line stays inert chrome.
 function objectAtPoint(clientX, clientY) {
   const scene = editingScene()?.scene;
   for (const el of document.elementsFromPoint(clientX, clientY)) {
-    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id]');
-    const id = tagged?.dataset.measureId || tagged?.dataset.textId || tagged?.dataset.drawingId;
+    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id], [data-wall-id]');
+    const id =
+      tagged?.dataset.measureId || tagged?.dataset.textId || tagged?.dataset.drawingId || tagged?.dataset.wallId;
     if (!id) continue;
     const o = sceneObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
     if (o && !o.locked) return o;
@@ -5502,6 +5579,7 @@ stageEl.addEventListener('pointermove', (e) => {
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isWallTool() || isPanGesture(e) || e.button !== 0) return;
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a vertex
+  if (e.target.closest('[data-wall-vertex]')) return; // a grip press is the vertex gesture's (ticket 04)
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const scene = editingScene()?.scene;
@@ -5512,8 +5590,34 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   e.preventDefault();
   const hit = resolveWallPoint(e, rect, scene);
+  // Not mid-trace and not aiming at an open end (the fuse target always
+  // outranks a pick — it's how a fuse is begun): a press on an existing wall's
+  // line picks it for editing instead of opening a trace on top of it — the
+  // Wall tool picks its own kind, the Light-tool rule (ticket 04). Mid-trace,
+  // every click stays a vertex.
+  if (!wallDraw && !hit.snap) {
+    const lineEl = e.target.closest('[data-wall-id]');
+    const wall = lineEl && sceneWalls(scene).find((o) => o.id === lineEl.dataset.wallId);
+    if (wall && !wall.locked) {
+      wallHover = null;
+      const wasPicked = singleSelected()?.id === wall.id;
+      if (!wasPicked) {
+        selectOnly(wall.id);
+        renderStage();
+        renderInspector();
+      }
+      beginWallBodyDrag(e, wall, { canInsert: wasPicked });
+      return;
+    }
+  }
   wallHover = hit;
   if (!wallDraw) {
+    if (selection.size) {
+      // Tracing on the open map drops a stale pick — the grips go with it.
+      clearSelection();
+      renderStage();
+      renderInspector();
+    }
     wallDraw = { sceneId: scene.id, points: [hit.p] };
   } else if (hit.closing) {
     finishWallDraw(true);
@@ -5604,4 +5708,185 @@ function finishWallDraw(closed) {
     }
   }
   render();
+}
+
+// --- wall vertex editing (ticket 04) -----------------------------------------
+
+// The Google Maps grips, identical under the Select and Wall tools. One
+// gesture state serves both halves: a press on a vertex grip or on the picked
+// wall's line arms it, and what it means is decided by movement — past the
+// tap threshold it's a drag (move the vertex / slide the whole chain, Shift
+// snapping to the Grid), released still it's a tap (delete the vertex / grow
+// one on the line). Deleting below the shape's floor refuses in the pure core
+// — no undo exists, so the wall stays intact and its list row's delete stays
+// the only way a Wall dies. Vertex edits never fuse walls (ADR-0010).
+// (`wallEdit`, the gesture state, lives with the other drag states up top.)
+
+const WALL_TAP_PX = 4; // screen px a press may wander and still mean a tap
+// Segment-pick reach in screen px. Must cover the hit stroke's half-width
+// (14px wide in CSS, so 7) with margin — a press that landed ON the stroke
+// must always resolve to a segment, or a tap-to-insert would silently no-op.
+const WALL_PICK_PX = 10;
+
+// Arm the body gesture on `wall`: drag past the threshold slides every point;
+// a tap grows a vertex on the pressed segment — but only when the wall was
+// already the pick (`canInsert`), so the selecting click itself never edits.
+// Called after a possible renderStage, so the canvas is re-found live and, per
+// the Light-drag rule, never pointer-captured (the window listeners track).
+function beginWallBodyDrag(e, wall, { canInsert }) {
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  wallEdit = {
+    kind: 'body',
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect,
+    id: wall.id,
+    w: { ...wall },
+    at,
+    segIndex: canInsert ? wallHitSegment(wall, at, (WALL_PICK_PX * scene.background.w) / rect.width) : -1,
+    startX: e.clientX,
+    startY: e.clientY,
+    moved: false,
+    live: null,
+    patch: null,
+  };
+  window.addEventListener('pointermove', onWallEditMove);
+  window.addEventListener('pointerup', onWallEditUp, { once: true });
+}
+
+// A press on a vertex grip arms the other half: drag moves the corner, a tap
+// deletes it. Grips only exist on the single unlocked pick, so the guards are
+// belt-and-braces against a stale layer.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!(isSelectTool() || isWallTool()) || isPanGesture(e) || e.button !== 0) return;
+  const grip = e.target.closest('[data-wall-vertex]');
+  if (!grip) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  const o = singleSelected();
+  if (!canvas || !scene?.background || o?.type !== 'wall' || o.locked) return;
+  e.preventDefault();
+  wallEdit = {
+    kind: 'vertex',
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect: canvas.getBoundingClientRect(),
+    id: o.id,
+    w: { ...o },
+    index: Number(grip.dataset.wallVertex),
+    startX: e.clientX,
+    startY: e.clientY,
+    moved: false,
+    live: null,
+    patch: null,
+  };
+  window.addEventListener('pointermove', onWallEditMove);
+  window.addEventListener('pointerup', onWallEditUp, { once: true });
+});
+
+function onWallEditMove(e) {
+  const d = wallEdit;
+  if (!d) return;
+  // Inside the tap threshold nothing happens yet — the press may still mean
+  // delete/insert. Once past it, the gesture is a drag for good.
+  if (!d.moved && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) <= WALL_TAP_PX) return;
+  d.moved = true;
+  let next = null;
+  if (d.kind === 'vertex') {
+    // The dragged corner follows the pointer absolutely, resolved from the
+    // pristine start geometry; Shift lands it on the Grid. Never an endpoint
+    // fuse — snapping and merging are draw-time moves (ADR-0010).
+    let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+    if (e.shiftKey) p = snapPointToGrid(d.grid, p);
+    next = moveWallVertex(d.w, d.index, p);
+  } else {
+    let dx = ((e.clientX - d.startX) / d.rect.width) * d.scene.w;
+    let dy = ((e.clientY - d.startY) / d.rect.height) * d.scene.h;
+    if (e.shiftKey) {
+      // Shift locks the slide to the Grid: snap the first point's landing and
+      // give every point the same adjusted delta (the group-move rule).
+      const base = normalizeWall(d.w).points[0] ?? { x: 0, y: 0 };
+      const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
+      dx = snapped.x - base.x;
+      dy = snapped.y - base.y;
+    }
+    next = translateWall(d.w, dx, dy);
+  }
+  if (!next) return;
+  d.live = { ...d.w, ...next };
+  d.patch = { points: next.points };
+  paintWallObject(d.id, d.live);
+  scheduleWallEditSend();
+}
+
+function onWallEditUp() {
+  window.removeEventListener('pointermove', onWallEditMove);
+  const d = wallEdit;
+  wallEdit = null;
+  if (!d) return;
+  if (d.moved) {
+    if (d.patch) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: d.patch });
+    render();
+    return;
+  }
+  // A tap: on a grip it deletes the corner (the pure core refuses at the
+  // shape's floor — the tap then simply does nothing); on the picked wall's
+  // line it grows a corner there, projected onto the segment so the shape
+  // holds until the new grip is dragged.
+  const next =
+    d.kind === 'vertex'
+      ? removeWallVertex(d.w, d.index)
+      : d.segIndex >= 0
+        ? insertWallVertex(d.w, d.segIndex, d.at)
+        : null;
+  if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
+  render();
+}
+
+let wallEditSendScheduled = false; // rAF-coalesced send, at most one per frame
+function scheduleWallEditSend() {
+  if (wallEditSendScheduled) return;
+  wallEditSendScheduled = true;
+  requestAnimationFrame(() => {
+    wallEditSendScheduled = false;
+    if (wallEdit?.patch) {
+      sync.send({ type: 'object/update', id: wallEdit.sceneId, objectId: wallEdit.id, patch: wallEdit.patch });
+    }
+  });
+}
+
+// Repaint one Wall in place mid-drag — its two SVG paths (line and hit
+// stroke), its vertex grips, and the light its chain blocks, with the patched
+// geometry substituted into the blocker set (the paintLightChrome idiom).
+// renderStage bows out while wallEdit / objDrag is set, so nothing here is
+// rebuilt under the pointer.
+function paintWallObject(id, w) {
+  const g = stageEl.querySelector(`[data-wall-layer] [data-wall-id="${cssId(id)}"]`);
+  const s = normalizeWall(w);
+  const d = wallPathD(s);
+  if (g && d) {
+    for (const path of g.querySelectorAll('path')) path.setAttribute('d', d);
+  }
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const bg = scene.background;
+  for (const grip of stageEl.querySelectorAll('[data-wall-grips] [data-wall-vertex]')) {
+    const p = s.points[Number(grip.dataset.wallVertex)];
+    if (!p) continue;
+    grip.style.left = `${(p.x / bg.w) * 100}%`;
+    grip.style.top = `${(p.y / bg.h) * 100}%`;
+  }
+  const canvas = stageEl.querySelector('[data-light]');
+  if (canvas) {
+    paintIllumination(canvas, {
+      ...dmIlluminationArgs(scene, sceneLights(scene)),
+      blockers: blockingSegments(sceneObjects(scene).map((o) => (o.id === id ? { ...o, ...w } : o))),
+    });
+  }
 }

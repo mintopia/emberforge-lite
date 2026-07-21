@@ -2167,8 +2167,9 @@ body.viewer {
 /* --- Walls (light-blocking structure, ADR-0010) ----------------------------- */
 
 /* The Wall layer is DM chrome above the Object stack, like the Light markers —
-   the Viewer never renders it. One Scene-Space SVG; it never eats pointer
-   events (the Wall tool's gestures arrive on the scene canvas, ticket 03). */
+   the Viewer never renders it. One Scene-Space SVG; the layer itself never
+   eats pointer events — only each chain's invisible hit stroke does, armed
+   below under the tools that pick walls (ticket 04). */
 .wall-layer {
   position: absolute;
   inset: 0;
@@ -2195,6 +2196,26 @@ body.viewer {
 .wall-object.is-selected path {
   stroke: var(--wall-bright);
   filter: drop-shadow(0 0 calc(4px / var(--zoom, 1)) var(--wall));
+}
+
+/* The invisible fat twin under each wall line (ticket 04): an infinitely thin
+   line needs a grabbable stroke. Transparent whatever state the wall is in
+   (declared after the is-selected brightening so it always wins), and armed
+   only under the tools that pick walls — everywhere else walls stay inert
+   chrome. A locked wall is row-pick only, like a locked overlay's frame. */
+.wall-object path.wall-hit {
+  stroke: transparent;
+  stroke-width: calc(14 / var(--zoom, 1));
+  filter: none;
+}
+
+.scene-canvas.is-select .wall-object:not(.is-locked) path.wall-hit,
+.scene-canvas.is-wall-edit .wall-object:not(.is-locked) path.wall-hit {
+  pointer-events: stroke;
+}
+
+.scene-canvas.is-select .wall-object:not(.is-locked) path.wall-hit {
+  cursor: move;
 }
 
 /* Tracing a Wall (ticket 03): the whole map is the trace surface, so the
@@ -2257,6 +2278,30 @@ body.viewer {
   border-radius: 50%;
   border: calc(2px / var(--zoom, 1)) solid var(--wall-bright);
   box-shadow: 0 0 calc(10px / var(--zoom, 1)) var(--wall);
+}
+
+/* Vertex grips on the single picked Wall (ticket 04): the Google Maps polygon
+   idiom — drag a corner to move it, tap it to delete it, tap the line between
+   to grow one there. Square like every resize handle (round is reserved for
+   the rotation grabber), in the wall hue: the grip belongs to a Wall, not the
+   ember/selection language. The layer is click-through; grips take the pointer. */
+.wall-grips {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.wall-grips .wall-vertex {
+  position: absolute;
+  width: calc(11px / var(--zoom, 1));
+  height: calc(11px / var(--zoom, 1));
+  background: var(--wall-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: calc(2px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */

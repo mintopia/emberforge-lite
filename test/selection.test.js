@@ -112,3 +112,28 @@ test('the marquee tests a rotated overlay by its spun corners', () => {
   assert.deepEqual(marqueeHits([o], { x: 10, y: 20, w: 15, h: 15 }), []);
   assert.deepEqual(marqueeHits([o], { x: 40, y: 0, w: 10, h: 10 }), ['o1']);
 });
+
+test('walls join the marquee by their segments — the chain, not the room (ticket 04)', () => {
+  const loop = {
+    id: 'w1',
+    type: 'wall',
+    points: [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 200 }, { x: 0, y: 200 }],
+    closed: true,
+  };
+  // Sweep across an edge: caught.
+  assert.deepEqual(marqueeHits([loop], { x: -50, y: 50, w: 100, h: 100 }), ['w1']);
+  // Sweep the walled room's interior: the region is the segments, not the bbox.
+  assert.deepEqual(marqueeHits([loop], { x: 50, y: 50, w: 100, h: 100 }), []);
+});
+
+test('locked and hidden walls sit out of the marquee like every Object', () => {
+  const wall = (extra) => ({
+    id: 'w1',
+    type: 'wall',
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }],
+    ...extra,
+  });
+  assert.deepEqual(marqueeHits([wall({})], { x: 40, y: -10, w: 20, h: 20 }), ['w1']);
+  assert.deepEqual(marqueeHits([wall({ locked: true })], { x: 40, y: -10, w: 20, h: 20 }), []);
+  assert.deepEqual(marqueeHits([wall({ visible: false })], { x: 40, y: -10, w: 20, h: 20 }), []);
+});
