@@ -10,9 +10,10 @@ and occlusion (walls/doors) is explicitly out of scope for now. We accepted an
 Object whose z-order is inert rather than reintroduce a parallel collection,
 which ADR-0007 exists to prevent.
 
-`lit` (Lit/Doused) is a Light-specific toggle deliberately distinct from
-`visible`: a Doused Light keeps its DM-View marker (the "torch in a sconce" the
-DM re-lights mid-session) while emitting nothing anywhere; Hidden removes
+`lit` (the On/Off toggle; the field keeps its name) is Light-specific and
+deliberately distinct from `visible`: a Light that is Off keeps its DM-View
+marker (the "torch in a sconce" the DM re-lights mid-session) while emitting
+nothing anywhere; Hidden removes
 marker and glow from both views, as Visible means for every Object. `shared`
 keeps its universal meaning: a DM-only Light illuminates the DM View only.
 Unlike other new Objects (ADR-0007 defaults `shared:false`), a new Light is

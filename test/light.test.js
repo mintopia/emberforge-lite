@@ -1,6 +1,6 @@
 // Seam A — the pure Light core: the normalise gates for a placed Light's
 // emission and the Scene's Ambient Light, the feet→pixels radius via the Grid
-// scale, the emits-right-now rule (Doused / Hidden / DM-only, ADR-0009), and
+// scale, the emits-right-now rule (Off / Hidden / DM-only, ADR-0009), and
 // the gradient stops both windows paint a light with.
 
 import { test } from 'node:test';
@@ -105,7 +105,7 @@ test('radius reads through the Grid scale like a Measurement', () => {
 
 // --- lightEmits --------------------------------------------------------------
 
-test('Doused or Hidden emits nothing anywhere; DM-only never reaches the Viewer', () => {
+test('Off or Hidden emits nothing anywhere; DM-only never reaches the Viewer', () => {
   const on = { visible: true, shared: true, lit: true };
   assert.equal(lightEmits(on), true);
   assert.equal(lightEmits(on, { onViewer: true }), true);

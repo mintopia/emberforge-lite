@@ -9,9 +9,9 @@
 // the Grid scale — a torch is "20 ft" in the table's language, and re-scaling
 // the Grid re-scales every light with the map. `falloff` is a softness: the
 // fraction of the radius over which the glow fades to nothing (0 = hard-edged
-// disc, 1 = fading from the centre). `lit` is the Light-specific Lit/Doused
-// toggle, deliberately distinct from the common `visible` axis: a Doused Light
-// keeps its DM-View marker but emits nothing anywhere (ADR-0009).
+// disc, 1 = fading from the centre). `lit` is the Light-specific On/Off
+// toggle, deliberately distinct from the common `visible` axis: a Light that
+// is off keeps its DM-View marker but emits nothing anywhere (ADR-0009).
 //
 // The Ambient Light is per Scene: { level, color } — the light every point
 // receives before placed Lights are counted. Illumination is additive per
@@ -100,7 +100,7 @@ export function lightRadiusPixels(grid, light) {
   return feetToPixels(grid, normalizeLight(light).radius);
 }
 
-// Does this Light contribute illumination right now? Doused or Hidden emits
+// Does this Light contribute illumination right now? Off or Hidden emits
 // nothing anywhere; a DM-only Light illuminates the DM View but never the
 // Viewer (ADR-0009). Takes the whole Object (common axes + geometry).
 export function lightEmits(object, { onViewer = false } = {}) {

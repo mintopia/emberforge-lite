@@ -65,8 +65,8 @@ The scene-wide light every point of a Scene receives before any placed Light is 
 _Avoid_: global light, environment, shade, darkness
 
 **Light**:
-An Object that emits light from a point in Scene Space, with a colour, intensity, radius, and falloff. Carries the universal Object axes (Visible, Shared, Locked) plus a Light-specific **Lit / Doused** toggle: a Doused Light keeps its marker in the DM View but emits nothing anywhere. A DM-only Light illuminates the DM View only; a Shared Light illuminates both views. Its position in the Object stack does not affect how its light renders.
-_Avoid_: light source, lamp, glow, emitter
+An Object that emits light from a point in Scene Space, with a colour, intensity, radius, and falloff. Carries the universal Object axes (Visible, Shared, Locked) plus a Light-specific **On / Off** toggle: a Light that is Off keeps its marker in the DM View but emits nothing anywhere. A DM-only Light illuminates the DM View only; a Shared Light illuminates both views. Its position in the Object stack does not affect how its light renders.
+_Avoid_: light source, lamp, glow, emitter, lit/doused (too prose-like)
 
 **Ping**:
 An ephemeral attention marker the DM drops on a point to draw players' eyes — an animated expanding ring that auto-expires after a couple of seconds. Always shared to the Viewer.

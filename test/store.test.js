@@ -1268,8 +1268,8 @@ test('object/update retunes a Light through the gate; a no-op returns null', () 
 test('the common axes and list plumbing treat a Light like any Object', () => {
   const store = storeWithBackground();
   const id = objectsOf(addLight(store, 'id2'))[0].id;
-  const doused = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
-  assert.equal(objectsOf(doused)[0].visible, false);
+  const hidden = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
+  assert.equal(objectsOf(hidden)[0].visible, false);
   const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'Brazier' });
   assert.equal(objectsOf(named)[0].name, 'Brazier');
   const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });

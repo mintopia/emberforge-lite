@@ -667,9 +667,9 @@ function pingItemsSvg() {
 }
 
 // Every Light's marker, in every tool — the DM's only fix on where the rig
-// sits, since a light's glow is invisible at full ambient and a doused one
-// paints nothing at all (ADR-0009: markers are DM chrome, never on the
-// Viewer). States echo the row/handle signal language: doused dims and hollows
+// sits, since a light's glow is invisible at full ambient and a switched-off
+// one paints nothing at all (ADR-0009: markers are DM chrome, never on the
+// Viewer). States echo the row/handle signal language: off dims and hollows
 // the flame, DM-only wears the violet signal, hidden ghosts only while Select
 // (or the Light tool) could act on it. The selected Light also wears its
 // radius ring, with a grip on the ring's east point to resize (Select only,
@@ -684,7 +684,7 @@ function lightMarkerLayer(scene) {
       const selected = selection.has(o.id);
       const cls = [
         selected ? ' is-selected' : '',
-        o.lit === false ? ' is-doused' : '',
+        o.lit === false ? ' is-unlit' : '',
         !o.shared ? ' is-dm-only' : '',
         o.visible === false ? ' is-hidden' : '',
         o.locked ? ' is-locked' : '',
@@ -2350,7 +2350,7 @@ function lightBody(scene) {
   const unit = normalizeGrid(scene.grid).unit;
   return `
     <div class="inspector-body">
-      <p class="insp-sub">The <b>Light</b> tool is active — click the map to place a Light there. New Lights are lit and shared; douse or retune one by selecting it.</p>
+      <p class="insp-sub">The <b>Light</b> tool is active — click the map to place a Light there. New Lights are on and shared; switch one off or retune it by selecting it.</p>
       ${lightFormatFields(normalizeLight(lightTool), unit)}
       <p class="hint grid-hint">${
         scene.background
@@ -2362,8 +2362,8 @@ function lightBody(scene) {
     </div>`;
 }
 
-// The Select-tool panel for a picked Light: Lit/Doused on top (the mid-session
-// toggle — ADR-0009’s torch-in-a-sconce), then the same emission fields,
+// The Select-tool panel for a picked Light: the On/Off switch on top (the
+// mid-session toggle — ADR-0009’s torch-in-a-sconce), then the same emission fields,
 // applied live, plus delete. Show/hide, sharing, lock and z-order live on its
 // object-list row like every other Object.
 function lightSelectionBody(scene) {
@@ -2374,11 +2374,11 @@ function lightSelectionBody(scene) {
     <div class="inspector-body">
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
-        ${o.lit === false ? '<span class="chip sel-chip">Doused</span>' : ''}
+        ${o.lit === false ? '<span class="chip sel-chip">Off</span>' : ''}
         ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
       </div>
       <p class="insp-sub">Drag its marker on the map to move it; drag the ring to set its radius.</p>
-      ${objectSwitch('lit', o.id, o.lit !== false, 'Lit', '— douse it without losing its place')}
+      ${objectSwitch('lit', o.id, o.lit !== false, 'On', '— off keeps its marker in place')}
       ${lightFormatFields(o, unit)}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete light</button>
     </div>`;
@@ -2460,7 +2460,7 @@ inspectorEl.addEventListener('change', (e) => {
     renderInspector();
     return;
   }
-  // The Lit/Doused switch on a picked Light, and the "Affected by lighting"
+  // The On/Off switch on a picked Light, and the "Affected by lighting"
   // opt-in on a picked Text/Drawing (ADR-0009's litBy).
   const lit = e.target.closest('[data-object-lit]');
   if (lit) {
