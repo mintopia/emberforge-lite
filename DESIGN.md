@@ -167,9 +167,13 @@ Semantic, never arbitrary: `--z-canvas 0` → `controls 10` → `panel 20` →
   only; a group wears one combined dashed outline and moves together);
   shift-click adds/removes a pick and an empty-canvas drag is the marquee (pan
   is Space/middle-drag under Select). A single pick grows a **rotation arm** —
-  a circular grabber linked by a stem to the Object's centre of rotation,
-  turning with the shape (resize handles stay square; round is reserved for
-  the grabber) — every Object rotates except the Camera; Shift snaps to 45°.
+  a circular grabber linked by a stem to the Object's centre of rotation
+  (a ruler pivots about its midpoint, a cone about its apex), turning with the
+  shape (resize handles stay square; round is reserved for the grabber) —
+  every Object rotates except the Camera. All edit chrome travels live with
+  the shape mid-drag. **Shift** is the precision modifier: on the arm it snaps
+  to 45°; while moving or resizing it locks to the Grid (square grids snap to
+  the half-cell lattice, hex grids to hex centres).
   Locked Objects are pickable only from their row, clicks on the
   canvas pass through them, and their handles stay inert until unlocked.
 - **The stage is a stack of layers** in Scene Space, bottom to top: map →

@@ -110,6 +110,48 @@ export function feetToPixels(grid, feet) {
   return feet * pixelsPerFoot(grid);
 }
 
+// --- Shift-snap --------------------------------------------------------------
+
+// Snap a Scene-Space point to the Grid — what holding Shift does to a move or
+// resize under the Select tool. Square grids snap to the half-cell lattice
+// (cell corners, centres and edge midpoints — fine enough to either align to a
+// line or centre in a cell); hex grids snap to the nearest hex centre.
+export function snapPointToGrid(grid, p) {
+  const g = normalizeGrid(grid);
+  if (g.type === 'hex') return snapToHexCentre(g, p);
+  const step = g.cell / 2;
+  return {
+    x: g.offsetX + Math.round((p.x - g.offsetX) / step) * step,
+    y: g.offsetY + Math.round((p.y - g.offsetY) / step) * step,
+  };
+}
+
+// The nearest hex centre, by inverting the same staggered layout hexPath
+// draws: round to the staggered axis first, then to the full axis with that
+// line's interlock nudge applied.
+function snapToHexCentre(g, p) {
+  const R = g.cell / SQRT3;
+  const step = 1.5 * R;
+  if (g.orientation !== 'flat') {
+    const j = Math.round((p.y - g.offsetY) / step);
+    const nudge = j & 1 ? g.cell / 2 : 0;
+    const i = Math.round((p.x - g.offsetX - nudge) / g.cell);
+    return { x: g.offsetX + i * g.cell + nudge, y: g.offsetY + j * step };
+  }
+  const i = Math.round((p.x - g.offsetX) / step);
+  const nudge = i & 1 ? g.cell / 2 : 0;
+  const j = Math.round((p.y - g.offsetY - nudge) / g.cell);
+  return { x: g.offsetX + i * step, y: g.offsetY + j * g.cell + nudge };
+}
+
+// Snap a length to half-cell multiples, never collapsing below one half-cell —
+// the Shift-resize for overlays, whose aspect lock means one axis rules.
+export function snapLengthToGrid(grid, len) {
+  const g = normalizeGrid(grid);
+  const step = g.cell / 2;
+  return Math.max(step, Math.round(len / step) * step);
+}
+
 // --- geometry (SVG path over Scene Space) ------------------------------------
 
 // Build one SVG path `d` string drawing the whole Grid across a Scene of (w, h)

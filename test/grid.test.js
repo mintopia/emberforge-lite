@@ -18,6 +18,8 @@ import {
   pixelsToFeet,
   feetToPixels,
   gridPath,
+  snapPointToGrid,
+  snapLengthToGrid,
 } from '../public/grid.js';
 
 // --- Defaults & normalization -----------------------------------------------
@@ -174,4 +176,29 @@ test('normalizeGrid defaults the scale unit to ft and validates it', () => {
   assert.equal(normalizeGrid({}).unit, 'ft', 'absent → ft');
   assert.equal(normalizeGrid({ unit: 'mi' }).unit, 'mi', 'a supported unit is kept');
   assert.equal(normalizeGrid({ unit: 'furlong' }).unit, 'ft', 'an unsupported unit falls back to ft');
+});
+
+// --- Shift-snap (ticket 03 follow-up) ----------------------------------------
+
+test('snapPointToGrid snaps to the half-cell lattice on square grids, offset-aware', () => {
+  const g = { type: 'square', cell: 70, offsetX: 10, offsetY: 0 };
+  // Half-cell step of 35 from the offset: 47 → 45 (10 + 35), 30 → 35.
+  assert.deepEqual(snapPointToGrid(g, { x: 47, y: 30 }), { x: 45, y: 35 });
+  // Cell corners and centres are both on the lattice.
+  assert.deepEqual(snapPointToGrid(g, { x: 81, y: 71 }), { x: 80, y: 70 });
+});
+
+test('snapPointToGrid lands on hex centres on hex grids', () => {
+  const g = { type: 'hex', orientation: 'pointy', cell: 70, offsetX: 0, offsetY: 0 };
+  const step = 1.5 * (70 / Math.sqrt(3)); // the staggered row spacing
+  const p = snapPointToGrid(g, { x: 72, y: 62 });
+  // Row j=1 is nudged half a cell; the nearest centre to (72, 62) is (105, step).
+  assert.equal(p.x, 105);
+  assert.ok(Math.abs(p.y - step) < 1e-9);
+});
+
+test('snapLengthToGrid rounds to half-cell multiples and never collapses', () => {
+  const g = { type: 'square', cell: 70 };
+  assert.equal(snapLengthToGrid(g, 100), 105);
+  assert.equal(snapLengthToGrid(g, 10), 35, 'clamped to one half-cell');
 });

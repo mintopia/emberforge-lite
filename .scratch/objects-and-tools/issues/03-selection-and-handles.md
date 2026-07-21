@@ -36,6 +36,11 @@ multi → the common axes (visible/shared/lock/delete).
 resize — group rotation (spinning members about a group centre) is deliberately
 out of scope. The rotation grabber is an *arm*: a circular knob on a stem linked
 to the Object's centre of rotation, turning with the shape (user feedback during
-this ticket); resize handles stay square. Extras in the same spirit: Delete/
-Backspace bulk-deletes the selection, Escape deselects, shift-click also works
-on list rows, and the marquee skips hidden Objects.
+this ticket); resize handles stay square. Per further user feedback: the edit
+chrome (grips + arm) travels live with the shape during move/resize/rotate
+drags; a **ruler pivots about its midpoint** (both endpoints swing — cone keeps
+its apex, a circle's origin is already its centre); and **Shift while moving or
+resizing locks to the Grid** (square grids: the half-cell lattice; hex grids:
+hex centres) — Shift on the rotation arm still snaps to 45°. Extras in the same
+spirit: Delete/Backspace bulk-deletes the selection, Escape deselects,
+shift-click also works on list rows, and the marquee skips hidden Objects.

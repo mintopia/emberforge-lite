@@ -5,10 +5,10 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath, feetToPixels, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
-import { objectBounds, groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
+import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import {
@@ -536,26 +536,71 @@ function selectionLayer(scene) {
   return `<div class="selection-layer">${outline}${arm}</div>`;
 }
 
-// The rotation arm: a circular grabber linked by a stem to the Object's centre
-// of rotation, living in the Object's own rotated frame so it turns with the
-// shape. Overlays and squares carry the arm on their unrotated rect with the
-// same rotate-about-centre transform the renderer paints; end-swung shapes
-// (ruler/cone/circle) pin it at the origin — their centre of rotation — turned
-// to the origin→end angle.
-function rotationArm(o, bg) {
-  const grip = `<span class="handle handle--rotate" data-rotate-grip
-      title="Drag to rotate — hold Shift to snap to 45°"></span>`;
-  const stem = '<span class="rotate-stem"></span>';
+// The pivot an Object rotates about: overlays and squares spin about their
+// rect's centre, a ruler about its midpoint (both endpoints swing), a cone
+// about its apex (that's how a cone aims), a circle about its centre (which
+// IS its origin). Shared by the rotation gesture and the arm placement so the
+// grabber always orbits the true pivot.
+function rotationPivot(o) {
+  if (o.type === 'overlay') return { x: o.x + o.w / 2, y: o.y + o.h / 2 };
+  if (o.shape === 'square') {
+    const { x, y, side } = squareLocalRect(o);
+    return { x: x + side / 2, y: y + side / 2 };
+  }
+  if (o.shape === 'ruler') return { x: (o.origin.x + o.end.x) / 2, y: (o.origin.y + o.end.y) / 2 };
+  return { x: o.origin.x, y: o.origin.y }; // cone apex / circle centre
+}
+
+// Where the rotation arm sits for `o`: its container (the Object's unrotated
+// local rect, or a zero-size frame pinned at the pivot for the swung shapes)
+// and the angle it turns to. Shared by the render and the live drag updates so
+// the chrome can never sit anywhere the next render wouldn't put it.
+function rotationArmPlacement(o, bg) {
   if (o.type === 'overlay' || o.shape === 'square') {
     const rect =
       o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
     const p = rectPercents(rect, bg);
-    return `<div class="rotate-arm" data-rotate-arm
-        style="left:${p.left};top:${p.top};width:${p.width};height:${p.height};transform:rotate(${o.rotation}deg)">${stem}${grip}</div>`;
+    return { style: { left: p.left, top: p.top, width: p.width, height: p.height }, deg: o.rotation ?? 0 };
   }
+  const at = rotationPivot(o);
   const deg = (Math.atan2(o.end.y - o.origin.y, o.end.x - o.origin.x) * 180) / Math.PI;
-  return `<div class="rotate-arm rotate-arm--point" data-rotate-arm
-      style="left:${(o.origin.x / bg.w) * 100}%;top:${(o.origin.y / bg.h) * 100}%;transform:rotate(${deg}deg)">${stem}${grip}</div>`;
+  return {
+    style: { left: `${(at.x / bg.w) * 100}%`, top: `${(at.y / bg.h) * 100}%`, width: '0', height: '0' },
+    deg,
+  };
+}
+
+// The rotation arm: a circular grabber linked by a stem to the Object's pivot,
+// living in the Object's own rotated frame so it turns with the shape.
+function rotationArm(o, bg) {
+  const a = rotationArmPlacement(o, bg);
+  const style = Object.entries(a.style)
+    .map(([k, v]) => `${k}:${v}`)
+    .join(';');
+  return `<div class="rotate-arm" data-rotate-arm style="${style};transform:rotate(${a.deg}deg)">
+      <span class="rotate-stem"></span>
+      <span class="handle handle--rotate" data-rotate-grip title="Drag to rotate — hold Shift to snap to 45°"></span></div>`;
+}
+
+// Move the single pick's edit chrome — the endpoint grips and the rotation arm
+// — in place to match live geometry `o` mid-drag, so the handles travel with
+// the shape instead of freezing until release.
+function paintObjectChrome(o, bg) {
+  if (o.type === 'measurement') {
+    const anchors = measurementAnchors(o);
+    for (const g of stageEl.querySelectorAll('[data-measure-handle]')) {
+      const p = anchors[g.dataset.measureHandle];
+      if (!p) continue;
+      g.style.left = `${(p.x / bg.w) * 100}%`;
+      g.style.top = `${(p.y / bg.h) * 100}%`;
+    }
+  }
+  const arm = stageEl.querySelector('[data-rotate-arm]');
+  if (arm) {
+    const a = rotationArmPlacement(o, bg);
+    Object.assign(arm.style, a.style);
+    arm.style.transform = `rotate(${a.deg}deg)`;
+  }
 }
 
 function renderPresentStatus() {
@@ -2491,6 +2536,7 @@ function beginOverlayScale(e, rect, scene, ov, handle) {
   objDrag = {
     sceneId: scene.id,
     scene: scene.background,
+    grid: normalizeGrid(scene.grid), // for the Shift snap-to-grid
     canvas: rect,
     handle,
     rotation: ov.rotation ?? 0,
@@ -2522,6 +2568,7 @@ function beginGroupMove(e, scene) {
   objDrag = {
     sceneId: scene.id,
     scene: scene.background,
+    grid: normalizeGrid(scene.grid), // for the Shift snap-to-grid
     canvas: canvas.getBoundingClientRect(),
     handle: null,
     startX: e.clientX,
@@ -2531,6 +2578,7 @@ function beginGroupMove(e, scene) {
         ? {
             id: o.id,
             type: 'overlay',
+            rotation: o.rotation ?? 0,
             startRect: { x: o.x, y: o.y, w: o.w, h: o.h },
             rect: { x: o.x, y: o.y, w: o.w, h: o.h },
             frame: sel('.overlay-frame', o.id),
@@ -2553,16 +2601,28 @@ function beginGroupMove(e, scene) {
 function onObjMove(e) {
   const d = objDrag;
   if (!d) return;
-  const dx = ((e.clientX - d.startX) / d.canvas.width) * d.scene.w;
-  const dy = ((e.clientY - d.startY) / d.canvas.height) * d.scene.h;
+  let dx = ((e.clientX - d.startX) / d.canvas.width) * d.scene.w;
+  let dy = ((e.clientY - d.startY) / d.canvas.height) * d.scene.h;
   if (d.handle) {
     const item = d.items[0];
     // A rotated overlay's handles sit rotated on screen; measuring the drag in
     // the overlay's own frame keeps each handle pulling the way it points.
     const local = d.rotation ? rotateAboutDeg({ x: dx, y: dy }, { x: 0, y: 0 }, -d.rotation) : { x: dx, y: dy };
     item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
+    if (e.shiftKey) item.rect = snapOverlayScale(d, item); // Shift locks the size to the Grid
     paintObjItem(item);
+    paintObjectChrome({ type: 'overlay', ...item.rect, rotation: d.rotation }, d.scene);
   } else {
+    // Shift locks the move to the Grid: snap the lead item's reference point
+    // (an overlay's corner, a measurement's origin) and give every member the
+    // same adjusted delta, so the group keeps its internal offsets.
+    if (e.shiftKey) {
+      const ref = d.items[0];
+      const base = ref.type === 'overlay' ? { x: ref.startRect.x, y: ref.startRect.y } : ref.startOrigin;
+      const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
+      dx = snapped.x - base.x;
+      dy = snapped.y - base.y;
+    }
     for (const item of d.items) {
       if (item.type === 'overlay') {
         item.rect = moveOverlay(item.startRect, dx, dy);
@@ -2575,8 +2635,26 @@ function onObjMove(e) {
       }
       paintObjItem(item);
     }
+    // A single pick's grips and rotation arm travel with the shape.
+    if (d.items.length === 1) {
+      const it = d.items[0];
+      paintObjectChrome(it.type === 'overlay' ? { type: 'overlay', ...it.rect, rotation: it.rotation } : it.m, d.scene);
+    }
   }
   scheduleObjSend();
+}
+
+// Re-run the scale so the overlay's width lands on a half-cell multiple while
+// the handle's anchor stays put — the Shift-resize lock. Width rules and height
+// follows, since the aspect lock ties the two axes together.
+function snapOverlayScale(d, item) {
+  const dW = snapLengthToGrid(d.grid, item.rect.w) - item.startRect.w;
+  const h = d.handle;
+  const aspect = item.startRect.w / item.startRect.h;
+  const horizontal = h.includes('e') || h.includes('w');
+  const lx = h.includes('e') ? dW : h.includes('w') ? -dW : 0;
+  const ly = horizontal ? 0 : h.includes('s') ? dW / aspect : -dW / aspect;
+  return scaleOverlay(item.startRect, h, lx, ly);
 }
 
 function onObjUp() {
@@ -2679,10 +2757,11 @@ function onMarqueeUp(e) {
 
 // --- rotation ----------------------------------------------------------------
 
-// The grabber above a single selection spins the Object (every type but the
-// Camera — ticket 03). Overlays and squares write their persisted `rotation`
-// (about the centre); ruler/cone/circle swing `end` about `origin`, so their
-// angle lives where it always did. Shift snaps to 45° increments.
+// The grabber on a single selection spins the Object about its pivot (every
+// type but the Camera — ticket 03). Overlays and squares write their persisted
+// `rotation`; the swung shapes (ruler/cone/circle) rotate their origin/end
+// points about the pivot instead — a ruler spins about its midpoint, a cone
+// about its apex, a circle about its centre. Shift snaps to 45° increments.
 let rotSendScheduled = false;
 
 stageEl.addEventListener('pointerdown', (e) => {
@@ -2694,9 +2773,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   const o = singleSelected();
   if (!canvas || !scene?.background || !o || o.locked) return;
   const rect = canvas.getBoundingClientRect();
-  const swingEnd = o.type === 'measurement' && o.shape !== 'square';
-  const b = objectBounds(o);
-  const pivot = swingEnd ? { ...o.origin } : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  const pivot = rotationPivot(o);
   const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
   rotDrag = {
     sceneId: scene.id,
@@ -2704,12 +2781,13 @@ stageEl.addEventListener('pointerdown', (e) => {
     rect,
     id: o.id,
     type: o.type,
-    swingEnd,
+    swing: o.type === 'measurement' && o.shape !== 'square',
     pivot,
     startAngle: (Math.atan2(at.y - pivot.y, at.x - pivot.x) * 180) / Math.PI,
     startRotation: o.rotation ?? 0,
     startOrigin: o.origin ? { ...o.origin } : null,
     startEnd: o.end ? { ...o.end } : null,
+    ovRect: o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : null,
     m: o.type === 'measurement' ? { ...o } : null,
     patch: null,
   };
@@ -2724,37 +2802,37 @@ function onRotMove(e) {
   if (!d) return;
   const at = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
   const delta = (Math.atan2(at.y - d.pivot.y, at.x - d.pivot.x) * 180) / Math.PI - d.startAngle;
-  let armAngle;
-  if (d.swingEnd) {
-    const vx = d.startEnd.x - d.startOrigin.x;
-    const vy = d.startEnd.y - d.startOrigin.y;
-    let angle = (Math.atan2(vy, vx) * 180) / Math.PI + delta;
-    if (e.shiftKey) angle = snapAngleDeg(angle);
-    const len = Math.hypot(vx, vy);
-    const rad = (angle * Math.PI) / 180;
-    const end = { x: d.startOrigin.x + len * Math.cos(rad), y: d.startOrigin.y + len * Math.sin(rad) };
-    d.m = { ...d.m, end };
-    d.patch = { end };
-    armAngle = angle;
+  let live;
+  if (d.swing) {
+    // Swing both points about the pivot (a pivot at the origin leaves the
+    // origin in place — the cone/circle case; a midpoint pivot swings both —
+    // the ruler). Shift snaps the shape's direction to 45° increments.
+    const base = (Math.atan2(d.startEnd.y - d.startOrigin.y, d.startEnd.x - d.startOrigin.x) * 180) / Math.PI;
+    const target = e.shiftKey ? snapAngleDeg(base + delta) : base + delta;
+    const spin = target - base;
+    const origin = rotateAboutDeg(d.startOrigin, d.pivot, spin);
+    const end = rotateAboutDeg(d.startEnd, d.pivot, spin);
+    d.m = { ...d.m, origin, end };
+    d.patch = { origin, end };
+    live = d.m;
     paintMeasureObject(d.id, d.m);
   } else {
     const rotation = e.shiftKey ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
     d.patch = { rotation };
-    armAngle = rotation;
     if (d.type === 'overlay') {
       const spin = rotation ? `rotate(${rotation}deg)` : '';
       const frame = stageEl.querySelector(`.overlay-frame[data-overlay="${cssId(d.id)}"]`);
       const img = stageEl.querySelector(`.stage-overlay[data-overlay="${cssId(d.id)}"]`);
       if (frame) frame.style.transform = spin;
       if (img) img.style.transform = spin;
+      live = { type: 'overlay', ...d.ovRect, rotation };
     } else {
       d.m = { ...d.m, rotation };
+      live = d.m;
       paintMeasureObject(d.id, d.m);
     }
   }
-  // The arm turns with the shape, so the grabber orbits the centre live.
-  const arm = stageEl.querySelector('[data-rotate-arm]');
-  if (arm) arm.style.transform = `rotate(${armAngle}deg)`;
+  paintObjectChrome(live, d.scene); // grips and arm travel with the shape
   scheduleRotSend();
 }
 
@@ -3102,11 +3180,11 @@ stageEl.addEventListener('pointerdown', (e) => {
     sceneId: scene.id,
     m: { ...m },
     scene: scene.background,
+    grid: normalizeGrid(scene.grid), // for the Shift snap-to-grid
     rect: canvas.getBoundingClientRect(),
     origin: { ...m.origin },
     end: { ...m.end },
     point: grip.dataset.measureHandle, // 'origin' | 'end'
-    grip,
     centre: { x: (anchors.origin.x + anchors.end.x) / 2, y: (anchors.origin.y + anchors.end.y) / 2 },
   };
   e.preventDefault();
@@ -3119,16 +3197,15 @@ function onMeasureMoveDrag(e) {
   const d = measureMove;
   if (!d) return;
   // An endpoint grip: that point tracks the pointer, the other stays put.
+  // Shift locks the dragged point to the Grid.
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (d.grip) {
-    d.grip.style.left = `${(p.x / d.scene.w) * 100}%`;
-    d.grip.style.top = `${(p.y / d.scene.h) * 100}%`;
-  }
+  if (e.shiftKey) p = snapPointToGrid(d.grid, p);
   if (d.m.shape === 'square' && d.m.rotation) {
     p = rotateAboutDeg(p, d.centre, -d.m.rotation);
   }
   d.m = { ...d.m, [d.point]: p };
   paintMeasureObject(d.id, d.m);
+  paintObjectChrome(d.m, d.scene); // both grips and the arm follow the shape
   scheduleMeasureSend();
 }
 

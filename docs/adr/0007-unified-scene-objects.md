@@ -29,9 +29,11 @@ Measurements carry a persisted `rotation` in degrees, wrapped to [0, 360) and
 rendered by both views as a spin about the shape's centre — `x/y/w/h` (and the
 square's `origin`/`end`) stay the unrotated placement. Ruler, cone and circle
 Measurements do **not** carry the field meaningfully: their orientation already
-lives in the `origin`→`end` vector, so the rotation grabber swings `end` about
-`origin` instead of writing a second, redundant angle. The Camera never rotates
-(the Viewer is an axis-aligned crop).
+lives in the `origin`→`end` vector, so the rotation gesture swings those points
+about the shape's natural pivot instead of writing a second, redundant angle —
+a ruler about its midpoint (both endpoints move), a cone about its apex, a
+circle about its centre (its origin). The Camera never rotates (the Viewer is
+an axis-aligned crop).
 Every Object gains two independent axes — `visible` (off ⇒ hidden on both DM and
 Viewer) and `shared` (off ⇒ Viewer never sees it; the DM sees it semi-opaque,
 except a Measurement, which recolours to the DM signal instead). Existing
