@@ -56,11 +56,11 @@ let inspectorCollapsed = false; // the inspector rail folded away for more stage
 const inspectorClosed = new Set(); // inspector accordion sections the DM folded (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
-// The active canvas tool — how a pointer acts on the map. These are the docked
-// toolbar's tools now; Grid and Overlays are no longer tools (they're always-open
-// inspector sections). 'select' | 'fog-reveal' | 'fog-hide' | 'ruler' | 'cone' |
-// 'circle' | 'square' | 'ping'.
-let activeTool = 'select';
+// The active toolbar tool — it drives both how a pointer acts on the map and which
+// inspector panels show. 'config' is a settings mode (no canvas gesture) that gates
+// the scene-settings panels (Background, Grid, Camera); 'select' manipulates the
+// Camera/Overlays; the rest are the Fog / Measure / Ping map gestures.
+let activeTool = 'config';
 let selectedOverlayId = null; // the overlay being placed on the stage, or null
 let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
 // Measurements are ephemeral (never persisted, never in server state): the DM's
@@ -520,13 +520,28 @@ function renderScene(scene, campaign) {
 // Grid (spec, stories 17-23). While the DM drags a range we hold off rebuilding
 // the panel (gridSliding) so the control under the pointer isn't torn out; every
 // other edit rebuilds on the server's echo like the rest of the UI.
+// The inspector is gated by the active tool. 'Config' shows the scene-settings
+// panels (Background, Grid, Camera); 'Select' shows the Overlays list + selection;
+// the Fog / Measure tools show their options; Ping has nothing to configure.
+const INSPECTOR_TITLE = {
+  config: 'Scene',
+  select: 'Overlays',
+  'fog-reveal': 'Fog brush',
+  'fog-hide': 'Fog brush',
+  ruler: 'Measurement',
+  cone: 'Measurement',
+  circle: 'Measurement',
+  square: 'Measurement',
+  ping: 'Ping',
+};
+
 function renderInspector() {
   if (gridSliding) return;
   inspectorEl.dataset.tool = activeTool;
-  // A slim head bar with the rail's collapse control, present in both states.
+  // A slim head bar naming the current panel set, with the rail's collapse control.
   const head = `
     <div class="panel-head insp-head">
-      <h2>Inspector</h2>
+      <h2>${INSPECTOR_TITLE[activeTool] ?? 'Inspector'}</h2>
       <button class="btn btn--ghost btn--icon" data-action="inspector-collapse"
               title="Collapse the inspector" aria-label="Collapse the inspector">»</button>
     </div>`;
@@ -535,21 +550,35 @@ function renderInspector() {
     inspectorEl.innerHTML = `${head}<p class="empty">Pick a Scene in the library to edit it.</p>`;
     return;
   }
-  const { scene, campaign } = editing;
-  // The inspector is a pinned Scene header over an accordion: Grid and Overlays are
-  // always-open sections (they left the toolbar — ticket criterion 1), and a
-  // contextual section carries the active canvas tool's options (fog brush, measure
-  // visibility, …). Each section folds independently; the whole rail collapses.
-  inspectorEl.innerHTML =
-    head +
-    sceneHeader(scene, campaign) +
-    `<div class="insp-sections">${
-      inspSection('grid', 'Grid', gridBody(normalizeGrid(scene.grid), scene)) +
+  inspectorEl.innerHTML = head + inspectorBody(editing.scene, editing.campaign);
+}
+
+// The inspector's contents for the active tool.
+function inspectorBody(scene, campaign) {
+  // Config: scene identity + actions, over the scene-settings accordion.
+  if (activeTool === 'config') {
+    return (
+      sceneIdentity(scene) +
+      `<div class="insp-sections">${
+        inspSection('background', 'Background', backgroundBody(scene, campaign)) +
+        inspSection('grid', 'Grid', gridBody(normalizeGrid(scene.grid), scene)) +
+        inspSection('camera', 'Camera', cameraBody(scene))
+      }</div>`
+    );
+  }
+  // Select: the Overlays list (the things you place/pick) and the live selection.
+  if (activeTool === 'select') {
+    return `<div class="insp-sections">${
       inspSection('overlays', 'Overlays', overlaysBody(scene, campaign), {
         badge: overlayCountBadge(scene),
-      }) +
-      contextualSection(scene)
+      }) + inspSection('selection', 'Selection', selectBody(scene))
     }</div>`;
+  }
+  if (isFogTool()) return `<div class="insp-sections">${inspSection('tool', 'Fog brush', fogBody(scene))}</div>`;
+  if (isMeasureTool())
+    return `<div class="insp-sections">${inspSection('tool', 'Measurement', measureBody(scene))}</div>`;
+  // Ping (and any tool with no options): nothing to configure.
+  return `<p class="empty">Nothing to configure — click the map to drop a Ping.</p>`;
 }
 
 // One accordion section: a folding <details> whose open/closed state is remembered
@@ -574,16 +603,6 @@ function overlayCountBadge(scene) {
   return n ? `<span class="insp-badge">${n}</span>` : '';
 }
 
-// The contextual section under Grid/Overlays: it carries the options for whichever
-// canvas tool is active. Select surfaces the current selection, the Fog tools a
-// brush, the Measure tools the visibility choice + list, Ping a note.
-function contextualSection(scene) {
-  if (isFogTool()) return inspSection('tool', 'Fog brush', fogBody(scene));
-  if (isMeasureTool()) return inspSection('tool', 'Measurement', measureBody(scene));
-  if (activeTool === 'ping') return inspSection('tool', 'Ping', pingBody(scene));
-  return inspSection('tool', 'Selection', selectBody(scene));
-}
-
 // Ensure an inspector accordion section is open and scrolled into view — used when a
 // canvas selection should pull its section forward (ticket criterion 7).
 function focusInspectorSection(id) {
@@ -596,15 +615,12 @@ function focusInspectorSection(id) {
   });
 }
 
-// The persistent Scene header for the inspector: name, Scene-Space dimensions, the
-// On-air state with a Put-on-air hand-off, the background thumbnail + Set/Replace,
-// and the Camera lock toggle.
-function sceneHeader(scene, campaign) {
+// The pinned Scene identity at the top of the Config inspector: name, Scene-Space
+// dimensions, and the rename / duplicate / delete actions (put-on-air lives on the
+// toolbar). The Background / Grid / Camera settings sit in the accordion below.
+function sceneIdentity(scene) {
   const bg = scene.background;
   const dims = bg ? `${bg.w} × ${bg.h} px` : 'No background';
-  const thumb = bg
-    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
-    : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
   return `
     <div class="scene-head">
       <div class="scene-head-top">
@@ -612,18 +628,41 @@ function sceneHeader(scene, campaign) {
           <span class="scene-head-name">${esc(scene.name)}</span>
           <span class="scene-head-dim mono" title="Scene Space">${dims}</span>
         </div>
+        <div class="scene-head-actions" role="group" aria-label="Scene actions">
+          <button class="btn btn--ghost btn--icon" data-action="scene-rename" data-id="${scene.id}" title="Rename scene" aria-label="Rename scene">${ICON_EDIT}</button>
+          <button class="btn btn--ghost btn--icon" data-action="scene-duplicate" data-id="${scene.id}" title="Duplicate scene" aria-label="Duplicate scene">${ICON_COPY}</button>
+          <button class="btn btn--ghost btn--icon" data-action="scene-delete" data-id="${scene.id}" title="Delete scene" aria-label="Delete scene">${ICON_TRASH}</button>
+        </div>
       </div>
-      <div class="scene-head-actions" role="group" aria-label="Scene actions">
-        <button class="btn btn--ghost btn--icon" data-action="scene-rename" data-id="${scene.id}" title="Rename scene" aria-label="Rename scene">✎</button>
-        <button class="btn btn--ghost btn--icon" data-action="scene-duplicate" data-id="${scene.id}" title="Duplicate scene" aria-label="Duplicate scene">⧉</button>
-        <button class="btn btn--ghost btn--icon" data-action="scene-delete" data-id="${scene.id}" title="Delete scene" aria-label="Delete scene">🗑</button>
-      </div>
+    </div>`;
+}
+
+// The Background settings panel: the thumbnail and the Set/Replace picker.
+function backgroundBody(scene, campaign) {
+  const bg = scene.background;
+  const thumb = bg
+    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
+    : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
+  return `
+    <div class="inspector-body">
       <div class="scene-head-bg">
         ${thumb}
         <button class="btn btn--ghost btn--sm scene-head-bgbtn" data-action="${bg ? 'replace-bg' : 'pick-bg'}">
           ${bg ? 'Replace background' : 'Set background'}
         </button>
       </div>
+      <p class="hint grid-hint">${
+        bg
+          ? 'Drop an image on the stage to replace it — its pixel size sets Scene Space.'
+          : 'Drop an image on the stage or use the button; its pixel size sets this Scene’s Space.'
+      }</p>
+    </div>`;
+}
+
+// The Camera settings panel: the lock toggle that pins the frame from drag/resize.
+function cameraBody(scene) {
+  return `
+    <div class="inspector-body">
       <label class="scene-head-lock">
         <span class="switch">
           <input type="checkbox"${cameraLockedNow() ? ' checked' : ''} data-camera-lock />
@@ -631,13 +670,17 @@ function sceneHeader(scene, campaign) {
         </span>
         <span class="scene-head-lock-label">Lock Camera <span class="muted">— can't be dragged or resized</span></span>
       </label>
+      <p class="hint grid-hint">The Camera frames what the Viewer sees. Grab it with the Select tool to pan or zoom; lock it to pin the framing.</p>
     </div>`;
 }
 
-// Scene-header actions: present the edited Scene, open the background picker, or
-// toggle the Camera lock. These live alongside the tool panels in the inspector.
+// Scene-settings actions in the Config inspector: rename/duplicate/delete the Scene,
+// or open the background picker. Matched by their specific action names (not by
+// ancestor) since the background button now sits in an accordion section body.
 inspectorEl.addEventListener('click', async (e) => {
-  const actionEl = e.target.closest('.scene-head [data-action]');
+  const actionEl = e.target.closest(
+    '[data-action="scene-rename"], [data-action="scene-duplicate"], [data-action="scene-delete"], [data-action="pick-bg"], [data-action="replace-bg"]',
+  );
   if (!actionEl) return;
   const { action, id } = actionEl.dataset;
   switch (action) {
@@ -689,6 +732,8 @@ inspectorEl.addEventListener('change', (e) => {
 // cloud reads as revealing/clearing, a filled cloud as hiding/covering); the rest
 // are monochrome unicode. All inherit currentColor, so they tint with the tool
 // state like the text glyphs do.
+const ICON_GEAR =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const ICON_POINTER =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>';
 const ICON_CLOUD_OUTLINE =
@@ -696,6 +741,7 @@ const ICON_CLOUD_OUTLINE =
 const ICON_CLOUD_FILLED =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const TOOLS = [
+  { id: 'config', label: 'Config', key: 'G', icon: ICON_GEAR, group: 'config' },
   { id: 'select', label: 'Select', key: 'V', icon: ICON_POINTER, group: 'select' },
   { id: 'fog-reveal', label: 'Reveal', key: 'R', icon: ICON_CLOUD_OUTLINE, group: 'fog' },
   { id: 'fog-hide', label: 'Hide', key: 'H', icon: ICON_CLOUD_FILLED, group: 'fog' },
@@ -705,6 +751,15 @@ const TOOLS = [
   { id: 'square', label: 'Square', key: 'Q', icon: '▢', group: 'measure' },
   { id: 'ping', label: 'Ping', key: 'P', icon: '◎', group: 'ping' },
 ];
+
+// Scene-action button glyphs (rename / duplicate / delete), as SVGs so they render
+// reliably in the app's non-emoji font stack and match the toolbar's icon style.
+const ICON_EDIT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const ICON_COPY =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const ICON_TRASH =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
@@ -953,18 +1008,6 @@ function measureBody(scene) {
 // always the same expanding ring (spec, story 58). The panel just explains the
 // gesture; dropping one on the stage is the whole interaction. Like Measure it
 // sends nothing from here.
-function pingBody(scene) {
-  return `
-    <div class="inspector-body">
-      <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
-      <p class="hint grid-hint">${
-        scene.background
-          ? 'Click the map to drop a Ping — an expanding ring lands here and on the Viewer at the same spot.'
-          : 'Add a background first — Pings are dropped on the map.'
-      }</p>
-    </div>`;
-}
-
 // The Select tool's contextual panel: what's picked on the map right now. Selecting
 // an Overlay names it (and its section is one fold below); with nothing picked it
 // explains the gesture.
@@ -1560,7 +1603,7 @@ function wantsPan(e) {
   if (isPanGesture(e)) return true;
   return (
     e.button === 0 &&
-    activeTool === 'select' &&
+    (activeTool === 'select' || activeTool === 'config') &&
     !e.target.closest('.camera, .overlay-frame, .tool-bar, .stage-badge, [data-action], button, input, a, label')
   );
 }

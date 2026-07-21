@@ -2110,6 +2110,11 @@ body.viewer {
   display: flex;
   gap: 2px;
 }
+.scene-head-actions .btn--icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
 .scene-head-actions .btn--icon {
   color: var(--ink-faint);
 }
