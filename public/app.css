@@ -381,6 +381,11 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(288px, 340px);
 }
+/* When the active tool has no panel (e.g. Select), the inspector collapses and the
+   stage takes the whole width. */
+.workspace-body.no-inspector {
+  grid-template-columns: minmax(0, 1fr);
+}
 
 @media (max-width: 1200px) {
   .app {
@@ -1018,6 +1023,11 @@ body {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+}
+/* display:flex overrides the plain [hidden] attribute, so hide it explicitly when
+   the active tool has no panel. */
+.inspector[hidden] {
+  display: none;
 }
 
 .inspector .panel-head {
@@ -2227,18 +2237,48 @@ body.viewer {
   font-size: var(--text-xs);
   color: var(--ink-muted);
 }
-/* The hue slider shows the spectrum so the DM aims straight at a colour. */
-.hsl-row--h input[type="range"] {
-  background: linear-gradient(
-    to right,
-    #ff0000,
-    #ffff00,
-    #00ff00,
-    #00ffff,
-    #0000ff,
-    #ff00ff,
-    #ff0000
-  );
+/* Fully custom track so the per-channel gradient (set inline) actually shows —
+   native range inputs draw their own track over any background. The thumb is a
+   white puck ringed in black so it reads on any colour. */
+.hsl-row input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--r-full);
+  outline: 1px solid var(--border);
+  cursor: pointer;
+}
+.hsl-row input[type="range"]::-webkit-slider-runnable-track {
+  height: 14px;
+  border-radius: var(--r-full);
+  background: transparent;
+}
+.hsl-row input[type="range"]::-moz-range-track {
+  height: 14px;
+  border-radius: var(--r-full);
+  background: transparent;
+}
+.hsl-row input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid oklch(0 0 0 / 0.55);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 0.5);
+}
+.hsl-row input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid oklch(0 0 0 / 0.55);
+}
+.hsl-row input[type="range"]:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 1px;
 }
 
 /* --- Config tabs ------------------------------------------------------------ */

@@ -526,26 +526,29 @@ function renderInspector() {
   if (gridSliding) return;
   inspectorEl.dataset.tool = activeTool;
   const editing = editingScene();
-  if (!editing) {
-    inspectorEl.innerHTML = `<p class="empty">Pick a Scene in the library to edit it.</p>`;
-    return;
-  }
-  inspectorEl.innerHTML = inspectorBody(editing.scene, editing.campaign);
+  const html = editing ? inspectorBody(editing.scene, editing.campaign) : '';
+  // An empty panel (e.g. the Select tool with nothing to configure) collapses the
+  // inspector rail so the stage takes the space; it reappears the moment a tool
+  // has something to show.
+  const empty = !html;
+  document.querySelector('.workspace-body')?.classList.toggle('no-inspector', empty);
+  inspectorEl.hidden = empty;
+  inspectorEl.innerHTML = empty ? '' : html;
 }
 
-// The inspector's contents for the active tool.
+// The inspector's contents for the active tool — an empty string means "no panel"
+// (the rail collapses). Config is always populated; Select shows nothing (it's the
+// Camera tool, configured on the map, not here).
 function inspectorBody(scene, campaign) {
-  // Config: scene identity + actions, then a tabbed Scene / Grid panel.
   if (activeTool === 'config') {
     const tab = configTab === 'grid' ? gridBody(normalizeGrid(scene.grid), scene) : sceneTabBody(scene, campaign);
     return sceneIdentity(scene) + configTabs() + tab;
   }
   if (activeTool === 'overlays') return overlaysBody(scene, campaign);
-  if (activeTool === 'select') return selectBody(scene);
   if (isFogTool()) return fogBody(scene);
   if (isMeasureTool()) return measureBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
-  return `<p class="empty">Nothing to configure for this tool.</p>`;
+  return ''; // Select (and anything with no panel) → collapsed
 }
 
 // Config's two tabs. `configTab` is view-local; the click handler swaps it.
@@ -944,15 +947,28 @@ function hslToHex(h, s, l) {
   return `#${to(r)}${to(g)}${to(b)}`;
 }
 
-// A colour control built from three HSL sliders + a live swatch. `consumer` tags
-// which tool reads it ('grid' persists to the Scene, 'ping' is view-local); the
-// delegated handlers rebuild the hex from the group's three channels on the fly.
+// The gradient each HSL slider's track shows, computed from the current colour so
+// they read as real HSL axes: Hue sweeps the spectrum at the current S/L, Sat runs
+// grey→full at the current H/L, Light runs black→colour→white at the current H/S.
+function hslGradients(h, s, l) {
+  const hue = Array.from({ length: 13 }, (_, i) => `hsl(${i * 30}, ${s}%, ${l}%)`).join(',');
+  return {
+    h: `linear-gradient(to right, ${hue})`,
+    s: `linear-gradient(to right, hsl(${h}, 0%, ${l}%), hsl(${h}, 100%, ${l}%))`,
+    l: `linear-gradient(to right, hsl(${h}, ${s}%, 0%), hsl(${h}, ${s}%, 50%), hsl(${h}, ${s}%, 100%))`,
+  };
+}
+
+// A colour control built from three HSL sliders (each with its live gradient track)
+// + a swatch. `consumer` tags which tool reads it ('grid' persists to the Scene,
+// 'ping' is view-local); the delegated handlers rebuild the hex on the fly.
 function hslControl(consumer, label, hex) {
   const { h, s, l } = hexToHsl(hex);
+  const grad = hslGradients(h, s, l);
   const row = (ch, val, max) => `
     <span class="hsl-row hsl-row--${ch}">
       <span class="hsl-ch">${ch.toUpperCase()}</span>
-      <input type="range" min="0" max="${max}" step="1" value="${val}"
+      <input type="range" min="0" max="${max}" step="1" value="${val}" style="background:${grad[ch]}"
              data-hsl="${consumer}" data-ch="${ch}" aria-label="${label} ${ch.toUpperCase()}" />
       <span class="mono hsl-val" data-hsl-val="${ch}">${val}</span>
     </span>`;
@@ -963,16 +979,25 @@ function hslControl(consumer, label, hex) {
     </div>`;
 }
 
-// Rebuild a group's hex from its three sliders, updating the swatch, readouts and
-// stored value in place. Returns the hex so the caller can commit it.
+// Rebuild a group's hex from its three sliders, updating the swatch, readouts, the
+// live gradient tracks and the stored value in place. Returns the hex to commit.
 function hslGroupHex(sliderEl) {
   const group = sliderEl.closest('.hsl');
   const ch = (c) => Number(group.querySelector(`[data-ch="${c}"]`).value);
-  const hex = hslToHex(ch('h'), ch('s'), ch('l'));
+  const h = ch('h');
+  const s = ch('s');
+  const l = ch('l');
+  const hex = hslToHex(h, s, l);
   group.dataset.value = hex;
   group.querySelector('[data-hsl-swatch]').style.background = hex;
   const readout = group.querySelector(`[data-hsl-val="${sliderEl.dataset.ch}"]`);
   if (readout) readout.textContent = String(Number(sliderEl.value));
+  // Sat/Light tracks depend on the other channels, so refresh all three gradients.
+  const grad = hslGradients(h, s, l);
+  for (const c of ['h', 's', 'l']) {
+    const el = group.querySelector(`[data-ch="${c}"]`);
+    if (el) el.style.background = grad[c];
+  }
   return hex;
 }
 
@@ -1070,20 +1095,6 @@ function measureBody(scene) {
 // always the same expanding ring (spec, story 58). The panel just explains the
 // gesture; dropping one on the stage is the whole interaction. Like Measure it
 // sends nothing from here.
-// The Select tool's contextual panel: Select is the Camera tool — it frames what
-// the Viewer sees. (Overlays have their own tool now.)
-function selectBody(scene) {
-  return `
-    <div class="inspector-body">
-      <p class="insp-sub">Grab the Camera frame to pan or zoom what the Viewer sees. Drag empty map to pan your own view.</p>
-      <p class="hint grid-hint">${
-        scene.background
-          ? 'The Camera frame is only grabbable with the Select tool — other tools leave it be so they reach the map beneath.'
-          : 'Add a background first — then frame the Camera on the map.'
-      }</p>
-    </div>`;
-}
-
 // The Ping inspector: the ring's radius (feet) and colour the next drop takes.
 // View-local like the other tool settings; dropping on the map is what fires it.
 function pingBody(scene) {
