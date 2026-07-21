@@ -61,7 +61,23 @@ test('normalizeGrid keeps valid hex config and canonicalizes the offset', () => 
     orientation: 'flat',
     feetPerCell: 10,
     showOnViewer: false,
+    color: '#ffffff', // absent → default
+    lineWidth: 1, // absent → default
   });
+});
+
+test('normalizeGrid keeps a valid hex colour and clamps line thickness', () => {
+  const g = normalizeGrid({ color: '#A1B2C3', lineWidth: 3 });
+  assert.equal(g.color, '#a1b2c3', 'a valid hex colour is kept (lower-cased)');
+  assert.equal(g.lineWidth, 3);
+  assert.equal(normalizeGrid({ lineWidth: 0 }).lineWidth, 1, 'below the minimum clamps up');
+  assert.equal(normalizeGrid({ lineWidth: 99 }).lineWidth, 8, 'above the maximum clamps down');
+});
+
+test('normalizeGrid rejects a malformed colour, falling back to the default', () => {
+  assert.equal(normalizeGrid({ color: 'red' }).color, '#ffffff');
+  assert.equal(normalizeGrid({ color: '#abc' }).color, '#ffffff'); // shorthand not accepted
+  assert.equal(normalizeGrid({ color: 42 }).color, '#ffffff');
 });
 
 test('normalizeGrid wraps an offset larger than a cell into [0, cell)', () => {

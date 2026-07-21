@@ -23,6 +23,15 @@ export const DEFAULT_FEET_PER_CELL = 5; // spec, story 20 — a 5 ft square by d
 const DEFAULT_CELL = 70; // px — a sensible starting cell before the DM aligns it
 const MIN_CELL = 4; // px — below this the grid is unreadable and the math noisy
 
+// The Grid line's look, editable by the DM. `color` is a plain hex the colour
+// input yields; `lineWidth` is a constant on-screen thickness (px) the DM View
+// counter-scales against zoom so it never balloons with the map.
+const DEFAULT_COLOR = '#ffffff';
+const DEFAULT_LINE_WIDTH = 1;
+const MIN_LINE_WIDTH = 1;
+const MAX_LINE_WIDTH = 8;
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
 // The Grid a fresh Scene starts with: a visible 5 ft square shown on the Viewer,
 // which the DM then aligns (cell + offset) to the map's own printed grid.
 export function defaultGrid() {
@@ -34,6 +43,8 @@ export function defaultGrid() {
     orientation: 'pointy',
     feetPerCell: DEFAULT_FEET_PER_CELL,
     showOnViewer: true,
+    color: DEFAULT_COLOR,
+    lineWidth: DEFAULT_LINE_WIDTH,
   };
 }
 
@@ -57,6 +68,10 @@ export function normalizeGrid(grid) {
     feetPerCell:
       Number.isFinite(g.feetPerCell) && g.feetPerCell > 0 ? g.feetPerCell : DEFAULT_FEET_PER_CELL,
     showOnViewer: g.showOnViewer !== false,
+    color: HEX_COLOR.test(g.color) ? g.color.toLowerCase() : DEFAULT_COLOR,
+    lineWidth: Number.isFinite(g.lineWidth)
+      ? Math.min(MAX_LINE_WIDTH, Math.max(MIN_LINE_WIDTH, g.lineWidth))
+      : DEFAULT_LINE_WIDTH,
   };
 }
 

@@ -105,7 +105,7 @@
           // this Scene (spec, story 22); the DM View keeps showing it regardless.
           const grid = normalizeGrid(p.scene.grid);
           const gridSvg = grid.showOnViewer
-            ? `<path class="grid-lines" d="${gridPath(grid, w, h)}" vector-effect="non-scaling-stroke" />`
+            ? `<path class="grid-lines" d="${gridPath(grid, w, h)}" vector-effect="non-scaling-stroke" style="--grid-color:${grid.color};--grid-line-width:${grid.lineWidth}" />`
             : "";
           const fogSvg = p.scene.fog ? fogImage(p.scene) : "";
           // Shared Measurements are the top layer, above the fog (DESIGN layer

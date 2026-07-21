@@ -936,17 +936,23 @@ body {
   pointer-events: none;
 }
 
+/* Colour and thickness are DM-editable (per Scene), carried in as --grid-color and
+   --grid-line-width on the path. The width divides by the DM zoom (var(--zoom),
+   unset on the Viewer → 1) so the line holds a constant on-screen thickness at any
+   zoom, like the Camera frame and rulers. A gentle base opacity keeps it an overlay
+   rather than a wall whatever colour the DM picks. */
 .grid-lines {
   fill: none;
-  stroke: oklch(1 0 0 / 0.3);
-  stroke-width: 1;
+  stroke: var(--grid-color, #ffffff);
+  stroke-width: calc(var(--grid-line-width, 1) / var(--zoom, 1));
+  stroke-opacity: 0.5;
 }
 
 /* Hidden from the Viewer, the Grid still guides the DM — a dashed, fainter line
    marks it as DM-only. (Azure is reserved for what IS live to players, so it is
    not used here; the "Show grid on Viewer" switch carries that signal instead.) */
 .grid-layer[data-dm-only] .grid-lines {
-  stroke-opacity: 0.55;
+  stroke-opacity: 0.3;
   stroke-dasharray: 4 5;
 }
 
@@ -1036,6 +1042,35 @@ body {
   align-items: center;
   justify-content: space-between;
   cursor: pointer;
+}
+
+/* The Grid line-colour picker: a compact swatch that reads as part of the panel
+   rather than a raw OS control. */
+.color-swatch {
+  width: 48px;
+  height: 26px;
+  padding: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.color-swatch::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.color-swatch::-webkit-color-swatch {
+  border: none;
+  border-radius: 3px;
+}
+.color-swatch::-moz-color-swatch {
+  border: none;
+  border-radius: 3px;
+}
+.color-swatch:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
 }
 
 /* Segmented control — the canonical enum picker; the selected segment glows in

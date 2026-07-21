@@ -266,7 +266,8 @@ function gridLayer(grid, scene) {
   return `
     <svg class="grid-layer" viewBox="0 0 ${scene.w} ${scene.h}" preserveAspectRatio="none"
          aria-hidden="true"${g.showOnViewer ? '' : ' data-dm-only'}>
-      <path class="grid-lines" d="${gridPath(g, scene.w, scene.h)}" vector-effect="non-scaling-stroke" />
+      <path class="grid-lines" d="${gridPath(g, scene.w, scene.h)}" vector-effect="non-scaling-stroke"
+            style="--grid-color:${g.color};--grid-line-width:${g.lineWidth}" />
     </svg>`;
 }
 
@@ -865,6 +866,12 @@ function gridControls(g, scene) {
       ${pxRange('grid-cell', 'Cell size', 'cell', cell, 8, 256)}
       ${pxRange('grid-ox', 'Offset X', 'offsetX', g.offsetX, 0, cell)}
       ${pxRange('grid-oy', 'Offset Y', 'offsetY', g.offsetY, 0, cell)}
+      <div class="field field--row">
+        <label class="field-label" for="grid-color">Line colour</label>
+        <input id="grid-color" class="color-swatch" type="color" value="${g.color}"
+               data-grid-color aria-label="Grid line colour" />
+      </div>
+      ${pxRange('grid-line', 'Line thickness', 'lineWidth', g.lineWidth, 1, 8)}
       <div class="field">
         <span class="field-label">Scale</span>
         <div class="field-inline">
@@ -930,6 +937,13 @@ inspectorEl.addEventListener('change', (e) => {
     sendGrid({ [toggle.dataset.gridToggle]: toggle.checked });
     return;
   }
+  const color = e.target.closest('[data-grid-color]');
+  if (color) {
+    // Picker committed: flush the final colour and let the panel rebuild again.
+    sendGrid({ color: color.value });
+    gridSliding = false;
+    return;
+  }
   const range = e.target.closest('[data-grid-range]');
   if (range) {
     // Drag finished: flush the final value and let the panel rebuild again.
@@ -942,6 +956,14 @@ inspectorEl.addEventListener('change', (e) => {
 // echoes don't rebuild it under the pointer), and coalesce the send. The stage's
 // Grid layer updates from those echoes, so the DM sees the alignment move live.
 inspectorEl.addEventListener('input', (e) => {
+  const color = e.target.closest('[data-grid-color]');
+  if (color) {
+    // Live-preview the colour as the DM drags in the picker; hold the panel so the
+    // open picker isn't torn out by the echo (cleared on change).
+    gridSliding = true;
+    scheduleGrid({ color: color.value });
+    return;
+  }
   const range = e.target.closest('[data-grid-range]');
   if (!range) return;
   gridSliding = true;

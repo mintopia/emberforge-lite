@@ -61,3 +61,13 @@ already supports editing a non-presented Scene — see `server/index.js:431`).
   hold a constant on-screen size. Handles re-centre on their corner via translate
   percentages so resizing them never nudges them off the frame. `var(--zoom, 1)`
   fallback leaves the Viewer (no DM zoom) untouched.
+
+## Follow-ups (round 4)
+- **Grid line: constant thickness + editable colour/thickness.** The grid line now
+  counter-scales against `--zoom` like the other chrome, so it holds a constant
+  on-screen thickness. `grid.color` (hex) and `grid.lineWidth` (px) are new,
+  persisted grid fields (through `normalizeGrid`, so `scene/set-grid` handles them
+  with no new message); the Grid inspector gains a colour swatch and a thickness
+  slider. Both the DM path and the Viewer path carry them as `--grid-color` /
+  `--grid-line-width` CSS vars. A fixed 0.5 base opacity keeps the grid an overlay
+  whatever colour is chosen (opacity itself isn't exposed yet).
