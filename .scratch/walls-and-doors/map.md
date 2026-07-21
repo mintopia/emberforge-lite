@@ -91,3 +91,13 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   path at all → wall-free scenes byte-identical. Blockers reach all five
   paint sites (three DM in app.js via the shared `dmIlluminationArgs`, two
   Viewer in viewer.html).
+- 03 resolved: the Wall tool traces chains (`W`, own toolbar group after
+  Light). Core grew `openWallEnds`/`nearestOpenEnd`/`fuseDraw` — the fuse is a
+  pure draw-finish plan (add / absorb / close-gapped / bridge-two, older id
+  survives, locked+hidden never merge, endpoint-to-endpoint only), tested.
+  Gestures: click places, dblclick or click-the-start-dot closes, Enter open,
+  Esc cancels, sub-minimum cancels; snap resolves open-end (10 screen px via
+  the live rect — never cached) → Shift grid → raw. NB pointerdown `detail`
+  carries no click count — the double-click close must ride `dblclick`.
+  Preview (dashed draft + dots + snap ring) rebuilds inside renderStage so
+  mid-trace echo re-renders repaint it. See the ticket's Answer for detail.

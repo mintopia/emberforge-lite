@@ -723,10 +723,10 @@ body {
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit) {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit) {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit)
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit)
   .camera:not(.is-locked) {
   cursor: move;
 }
@@ -2195,6 +2195,68 @@ body.viewer {
 .wall-object.is-selected path {
   stroke: var(--wall-bright);
   filter: drop-shadow(0 0 calc(4px / var(--zoom, 1)) var(--wall));
+}
+
+/* Tracing a Wall (ticket 03): the whole map is the trace surface, so the
+   Camera frame steps aside and the cursor reads as a crosshair (like Fog,
+   Measure and Ping edit). */
+.scene-canvas.is-wall-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.scene-canvas.is-wall-edit .camera {
+  pointer-events: none;
+}
+
+/* The trace preview: the placed chain plus the rubber band to the cursor,
+   dashed in the bright wall hue — draft, not yet structure. The layer never
+   eats pointer events (clicks are the gesture). */
+.wall-preview {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.wall-draft path {
+  fill: none;
+  stroke: var(--wall-bright);
+  vector-effect: non-scaling-stroke;
+  stroke-width: calc(2.5 / var(--zoom, 1));
+  stroke-dasharray: 6 4;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* Placed vertices: counter-scaled dots (the handle idiom). The start dot is
+   larger — once the chain can legally close, it is the close-the-loop target. */
+.wall-draft-vertex {
+  position: absolute;
+  width: calc(8px / var(--zoom, 1));
+  height: calc(8px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--wall-bright);
+  border: calc(1px / var(--zoom, 1)) solid var(--bg);
+}
+
+.wall-draft-vertex.is-start {
+  width: calc(13px / var(--zoom, 1));
+  height: calc(13px / var(--zoom, 1));
+}
+
+/* The endpoint-snap affordance: a glowing ring over the open end (or the
+   chain's own start) the next click will land on exactly — visible before
+   the commit. It promises the landing spot, not a fuse: whether the finish
+   fuses is the draw-finish plan's call (a closed finish never does). */
+.wall-snap-ring {
+  position: absolute;
+  width: calc(20px / var(--zoom, 1));
+  height: calc(20px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: calc(2px / var(--zoom, 1)) solid var(--wall-bright);
+  box-shadow: 0 0 calc(10px / var(--zoom, 1)) var(--wall);
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */

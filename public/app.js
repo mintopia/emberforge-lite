@@ -35,7 +35,7 @@ import {
   resizeDrawing,
   DEFAULT_DRAWING_COLOR,
 } from './drawing.js';
-import { wallSvg, blockingSegments } from './wall.js';
+import { wallSvg, blockingSegments, nearestOpenEnd, fuseDraw, WALL_MIN_OPEN, WALL_MIN_CLOSED } from './wall.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -742,6 +742,41 @@ function wallLineLayer(scene) {
     : '';
 }
 
+// The Wall tool's tracing chrome (ticket 03): the placed chain plus a rubber
+// band to the cursor in wall colour, a counter-scaled dot per placed vertex
+// (the start dot larger — it is the close-the-loop target), and the
+// endpoint-snap ring over whatever open end the next click would land on
+// exactly. Only present while the Wall tool is open; content is rebuilt from
+// wallDraw/wallHover here so an echo's re-render mid-trace repaints it whole.
+function wallPreviewLayer(bg) {
+  if (!isWallTool()) return '';
+  return `<div class="wall-preview" data-wall-preview aria-hidden="true">${wallPreviewContent(bg)}</div>`;
+}
+
+function wallPreviewContent(bg) {
+  const d = wallDraw;
+  const h = wallHover;
+  if (!d && !h?.snap) return '';
+  let path = '';
+  let dots = '';
+  if (d) {
+    // The rubber band runs to the resolved cursor point — when the hover snaps
+    // to the chain's own start, the band IS the closing run.
+    const pts = h ? [...d.points, h.p] : d.points;
+    if (pts.length > 1) path = `<path d="M ${pts.map((p) => `${p.x} ${p.y}`).join(' L ')}" />`;
+    dots = d.points
+      .map(
+        (p, i) =>
+          `<span class="wall-draft-vertex${i === 0 ? ' is-start' : ''}" style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"></span>`,
+      )
+      .join('');
+  }
+  const ring = h?.snap
+    ? `<span class="wall-snap-ring" style="left:${(h.snap.x / bg.w) * 100}%;top:${(h.snap.y / bg.h) * 100}%"></span>`
+    : '';
+  return `<svg class="wall-layer wall-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${path}</svg>${dots}${ring}`;
+}
+
 // The edit surface for Overlays: a transparent frame over each overlay that the
 // DM grabs to move (body) or scale (corner/edge handles), only rendered while the
 // Select tool (the neutral pointer) is active. The selected overlay shows
@@ -940,6 +975,7 @@ function renderStage() {
     const placingText = isTextTool();
     const freehandDrawing = isDrawTool();
     const placingLight = isLightTool();
+    const tracingWall = isWallTool();
     // The layer cake (DESIGN.md): background → grid → the Object stack with the
     // Fog canvas at its marker's slot → the draw preview → pings → the Camera
     // frame. The grid sits directly on the map — content covers it, fog swallows
@@ -948,7 +984,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -957,6 +993,7 @@ function renderStage() {
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${wallLineLayer(scene)}
+          ${wallPreviewLayer(scene.background)}
           ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
@@ -1083,6 +1120,7 @@ function contextSection(scene, campaign) {
     return singleSelected()?.type === 'light' ? lightSelectionBody(scene) : lightBody(scene);
   }
   if (activeTool === 'ping') return pingBody(scene);
+  if (isWallTool()) return wallBody(scene);
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
     // same-type pick, the common axes for a mixed one) — ticket 03.
@@ -1147,6 +1185,21 @@ function wallSelectionBody() {
       </div>
       <p class="insp-sub">Its line is DM chrome — players never see it. Show/hide and lock live on its row in the list below.</p>
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
+    </div>`;
+}
+
+// The Wall tool's inspector: nothing to configure — a Wall is bare geometry in
+// the one wall colour (ADR-0010), so like Ping the panel just teaches the
+// gestures.
+function wallBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Finishing on another wall&rsquo;s open end fuses the two into one.'
+          : 'Add a background first — walls are traced on the map.'
+      }</p>
     </div>`;
 }
 
@@ -1712,6 +1765,8 @@ const ICON_PING =
 // brand is EmberForge), so a torch flame reads faster than a bulb here.
 const ICON_FLAME =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>';
+// The Wall tool wears the same brickwork as a Wall's list row (ICON_WALL,
+// declared with the row icons above).
 // Select is a real tab, first in the rail: the neutral pointer the bar returns to
 // when the active tool is clicked again (or V is pressed). At rest its lit tab is
 // the "you are here" — the bar always shows exactly one active tool.
@@ -1730,6 +1785,9 @@ const TOOLS = [
   // Light sits in its own group between the annotation tools and Ping: click
   // the map to place a Light with the panel's current settings (ADR-0009).
   { id: 'light', label: 'Light', key: 'L', icon: ICON_FLAME, group: 'light' },
+  // Wall keeps its own group beside Light — the two halves of the lighting
+  // story: trace a light-blocking chain click by click (ADR-0010, ticket 03).
+  { id: 'wall', label: 'Wall', key: 'W', icon: ICON_WALL, group: 'wall' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -1758,6 +1816,9 @@ const isDrawTool = () => activeTool === 'draw';
 // The Light tool: click the map to place a Light with the panel's current
 // settings; the placed Light is retuned via Select (ADR-0009).
 const isLightTool = () => activeTool === 'light';
+// The Wall tool: trace a light-blocking chain on the map, click by click
+// (ADR-0010, ticket 03).
+const isWallTool = () => activeTool === 'wall';
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -1818,6 +1879,8 @@ function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     commitTextEdit(); // switching tools commits an open inline Text edit
     drawPass = null; // switching tools ends the drawing pass (ticket 05)
+    wallDraw = null; // an in-progress wall trace cancels, uncommitted (ticket 03)
+    wallHover = null;
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
@@ -5380,4 +5443,165 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
     hideLine();
     onDrop(dragged.id, insertionAt(e.clientY).toIndex);
   });
+}
+
+// --- walls -------------------------------------------------------------------
+
+// The Wall tool (ticket 03): trace a light-blocking chain click by click — a
+// dungeon is click-click-click, like a rig of torches. Unlike the drag tools
+// the trace spans many pointerdowns, so the in-progress chain lives here (not
+// in a capture-scoped drag) and the preview layer rebuilds it after any echo's
+// re-render. Double-click, or a click on the start dot, closes the loop;
+// Enter finishes an open run; Escape cancels; a finish below the shape's floor
+// (2 open / 3 closed) cancels too. Every click resolves through the same
+// snap: an open wall end within reach wins (that is how a fuse is aimed),
+// then Shift's grid lattice, then the raw point.
+let wallDraw = null; // { sceneId, points } while a chain is being traced
+let wallHover = null; // { p, snap, closing } — the resolved cursor, for the preview
+
+const WALL_SNAP_PX = 10; // endpoint-snap reach in *screen* pixels, any zoom
+
+// Resolve a pointer event to the point the next vertex would take. The
+// tolerance converts per event through the live canvas rect, so it tracks
+// zoom, and the rect is never cached across renders (the stage rebuilds under
+// long gestures — the measure-rects-after-render rule).
+function resolveWallPoint(e, rect, scene) {
+  const raw = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const tol = (WALL_SNAP_PX * scene.background.w) / rect.width;
+  // Once a loop is legal, the chain's own start dot is the closing target.
+  if (wallDraw && wallDraw.points.length >= WALL_MIN_CLOSED) {
+    const start = wallDraw.points[0];
+    if (Math.hypot(raw.x - start.x, raw.y - start.y) <= tol) {
+      return { p: start, snap: start, closing: true };
+    }
+  }
+  const end = nearestOpenEnd(raw, sceneObjects(scene), tol);
+  if (end) return { p: { x: end.x, y: end.y }, snap: end, closing: false };
+  return { p: e.shiftKey ? snapPointToGrid(normalizeGrid(scene.grid), raw) : raw, snap: null, closing: false };
+}
+
+function paintWallPreview() {
+  const layer = stageEl.querySelector('[data-wall-preview]');
+  const bg = editingScene()?.scene.background;
+  if (layer && bg) layer.innerHTML = wallPreviewContent(bg);
+}
+
+// The rubber band and snap ring follow the bare pointer — no button held.
+stageEl.addEventListener('pointermove', (e) => {
+  if (!isWallTool()) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  const inside =
+    e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  wallHover = inside ? resolveWallPoint(e, rect, scene) : null;
+  paintWallPreview();
+});
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isWallTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a vertex
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface traces
+  }
+  e.preventDefault();
+  const hit = resolveWallPoint(e, rect, scene);
+  wallHover = hit;
+  if (!wallDraw) {
+    wallDraw = { sceneId: scene.id, points: [hit.p] };
+  } else if (hit.closing) {
+    finishWallDraw(true);
+    return;
+  } else {
+    const last = wallDraw.points.at(-1);
+    // A re-click on or next to the last vertex places nothing — measured in
+    // screen pixels, because a double-click's two presses land a hair apart
+    // and the second must not inject a near-duplicate vertex before the
+    // dblclick below closes the loop.
+    const dupTol = (4 * scene.background.w) / rect.width;
+    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) wallDraw.points.push({ ...hit.p });
+  }
+  paintWallPreview();
+});
+
+// Double-click places the final vertex and closes the loop back to the start.
+// The double's two presses ran through the handler above — the first placed
+// the vertex, the second was swallowed by the duplicate guard — so by the
+// time the browser's dblclick lands, the chain is complete and this just
+// closes it. (A pointerdown's `detail` doesn't carry the click count, so the
+// close must ride the real dblclick event.)
+stageEl.addEventListener('dblclick', (e) => {
+  if (!isWallTool() || !wallDraw) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const rect = canvas?.getBoundingClientRect();
+  if (!rect || e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface closes — the letterbox around it is not a gesture
+  }
+  e.preventDefault();
+  if (wallDraw.points.length < 2) {
+    // A one-point chain here is the double's own debris — its first press
+    // finished a trace (a double-click on the start dot) or opened this one,
+    // and its second press can't mean anything alone. Drop it rather than
+    // leave a phantom trace armed under the next click.
+    wallDraw = null;
+    wallHover = null;
+    render();
+    return;
+  }
+  finishWallDraw(true);
+});
+
+// Enter finishes the traced chain as an open run; Escape drops it without
+// committing. Ignored while typing, like the tool hotkeys.
+window.addEventListener('keydown', (e) => {
+  if (!wallDraw || !isWallTool()) return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    finishWallDraw(false);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    wallDraw = null;
+    wallHover = null;
+    render();
+  }
+});
+
+// Commit the trace. Fusing happens here and only here (draw-finish, ADR-0010):
+// the pure core decides whether the chain lands as its own Wall, is absorbed
+// into the wall whose open end it finished on (the older wall keeps its id,
+// name and axes), closes a gapped wall whose two open ends it bridged, or —
+// bridging two walls — merges all three chains into the oldest. The messages
+// are ordered on the socket, so the update always applies before the remove.
+function finishWallDraw(closed) {
+  const d = wallDraw;
+  wallDraw = null;
+  wallHover = null;
+  const scene = editingScene()?.scene;
+  const enough = d && d.points.length >= (closed ? WALL_MIN_CLOSED : WALL_MIN_OPEN);
+  // A finish below the shape's floor cancels cleanly — as does a Scene
+  // switched under the trace.
+  if (!enough || !scene || scene.id !== d.sceneId) {
+    render();
+    return;
+  }
+  if (closed) {
+    sendObject({ type: 'object/add', object: { type: 'wall', points: d.points, closed: true } });
+  } else {
+    const plan = fuseDraw(d.points, sceneObjects(scene));
+    if (plan.op === 'add') {
+      sendObject({ type: 'object/add', object: { type: 'wall', points: plan.points, closed: false } });
+    } else {
+      sendObject({ type: 'object/update', objectId: plan.id, patch: { points: plan.points, closed: plan.closed } });
+      if (plan.removeId) sendObject({ type: 'object/remove', objectId: plan.removeId });
+    }
+  }
+  render();
 }

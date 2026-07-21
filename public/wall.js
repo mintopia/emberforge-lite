@@ -172,6 +172,111 @@ export function visibilityPolygon(origin, segments, bounds) {
   return hits.map(({ x, y }) => ({ x, y }));
 }
 
+// --- drawing: endpoint snap & fuse (ticket 03) -------------------------------
+
+// The open ends of every visible open Wall in a Scene's Object stack — the
+// endpoint-snap targets the Wall tool offers while drawing. A closed loop has
+// no open ends; a hidden Wall offers none (you cannot aim at what you cannot
+// see). A Locked wall's ends still snap — locking guards its geometry, not the
+// geometry of walls drawn against it — but carry the flag so the fuse can
+// refuse them. Door endpoints join this list when Doors arrive (ticket 05).
+export function openWallEnds(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const ends = [];
+  list.forEach((o, stackIndex) => {
+    if (!o || typeof o !== 'object' || o.type !== 'wall' || o.visible === false) return;
+    const { points, closed } = normalizeWall(o);
+    if (closed || !points.length) return;
+    const locked = o.locked === true;
+    ends.push(
+      { id: o.id, locked, stackIndex, which: 'start', x: points[0].x, y: points[0].y },
+      { id: o.id, locked, stackIndex, which: 'end', x: points.at(-1).x, y: points.at(-1).y },
+    );
+  });
+  return ends;
+}
+
+// The nearest open end within `tolerance` of `p`, or null — the snap the Wall
+// tool applies to a click (tolerance arrives in Scene pixels; the ~10 screen-px
+// feel is the caller's conversion, so the snap holds at any zoom).
+export function nearestOpenEnd(p, objects, tolerance) {
+  let best = null;
+  let bestDist = tolerance;
+  for (const end of openWallEnds(objects)) {
+    const d = Math.hypot(p.x - end.x, p.y - end.y);
+    // Strictly nearer wins; a dead tie keeps the earlier (older) end.
+    if (best ? d < bestDist : d <= tolerance) {
+      best = end;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+// Points already snapped to the same end coordinates match exactly after the
+// 0.01-px rounding both sides pass through; the hair of tolerance only absorbs
+// float noise. Fusing is deliberate (you snapped there), never coincidental.
+const FUSE_EPS = 0.005;
+
+function samePoint(a, b) {
+  return Math.abs(a.x - b.x) <= FUSE_EPS && Math.abs(a.y - b.y) <= FUSE_EPS;
+}
+
+// Orient a chain so the matched end is last / first — fusing concatenates
+// chains, so each piece must face the join.
+const endingAt = (points, which) => (which === 'end' ? points : [...points].reverse());
+const startingAt = (points, which) => (which === 'start' ? points : [...points].reverse());
+
+// The meaning of a finished open draw (fusing happens at draw-finish only,
+// ADR-0010): what the freshly traced chain does to the Scene's Object stack.
+//   { op: 'add', points, closed: false }              — lands as its own Wall
+//   { op: 'update', id, points, closed, removeId? }   — absorbed into a wall
+// An end landing exactly on another wall's open end fuses the chains — the
+// older wall (earlier in the stack) keeps its id, name and axes; both ends
+// landing on the two open ends of the same wall close it. Endpoint-to-endpoint
+// only: mid-segment contact (a T-junction) and interior vertices stay separate
+// Objects. Locked and hidden walls never merge.
+export function fuseDraw(points, objects) {
+  const chain = normalizeWall({ points }).points;
+  const add = { op: 'add', points: chain, closed: false };
+  if (chain.length < WALL_MIN_OPEN) return add;
+  const ends = openWallEnds(objects).filter((e) => !e.locked);
+  const head = chain[0];
+  const tail = chain.at(-1);
+  const headEnd = ends.find((e) => samePoint(head, e)) ?? null;
+  // A chain whose own ends coincide is already a loop onto itself — only the
+  // head can fuse, or the same end would be claimed twice.
+  const tailEnd = samePoint(head, tail)
+    ? null
+    : (ends.find((e) => samePoint(tail, e) && !(headEnd && e.id === headEnd.id && e.which === headEnd.which)) ?? null);
+  if (!headEnd && !tailEnd) return add;
+
+  const wallPoints = (end) => normalizeWall(objects[end.stackIndex]).points;
+
+  if (headEnd && tailEnd && headEnd.id === tailEnd.id) {
+    // Both ends on the same wall's two open ends: the bridge closes the loop.
+    const merged = [...endingAt(wallPoints(headEnd), headEnd.which), ...chain.slice(1, -1)];
+    if (merged.length < WALL_MIN_CLOSED) return add; // a zero-area loop is nothing
+    return { op: 'update', id: headEnd.id, points: merged, closed: true };
+  }
+  if (headEnd && tailEnd) {
+    // A bridge between two walls: one chain over all three pieces. The older
+    // wall — earlier in the stack — keeps its identity; the newer is absorbed.
+    const merged = [
+      ...endingAt(wallPoints(headEnd), headEnd.which),
+      ...chain.slice(1, -1),
+      ...startingAt(wallPoints(tailEnd), tailEnd.which),
+    ];
+    const [older, newer] = headEnd.stackIndex < tailEnd.stackIndex ? [headEnd, tailEnd] : [tailEnd, headEnd];
+    return { op: 'update', id: older.id, points: merged, closed: false, removeId: newer.id };
+  }
+  // One end fused: the wall continues into the drawn chain (or vice versa).
+  if (headEnd) {
+    return { op: 'update', id: headEnd.id, points: [...endingAt(wallPoints(headEnd), headEnd.which), ...chain.slice(1)], closed: false };
+  }
+  return { op: 'update', id: tailEnd.id, points: [...chain, ...startingAt(wallPoints(tailEnd), tailEnd.which).slice(1)], closed: false };
+}
+
 // The Wall as an SVG group in Scene Space — one straight-line path along the
 // chain, closed with Z for a loop. DM View only (players never see wall lines,
 // ADR-0010), so the whole presentation — the dedicated wall hue (never

@@ -18,6 +18,9 @@ import {
   castRay,
   visibilityPolygon,
   blockingSegments,
+  openWallEnds,
+  nearestOpenEnd,
+  fuseDraw,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from '../public/wall.js';
@@ -243,4 +246,162 @@ test('blockingSegments takes every visible Wall and nothing else', () => {
   assert.equal(blockingSegments(objects).length, 5);
   assert.deepEqual(blockingSegments(null), []);
   assert.deepEqual(blockingSegments([{ type: 'wall', points: [{ x: 1, y: 1 }] }]), []);
+});
+
+// --- openWallEnds / nearestOpenEnd (ticket 03) -------------------------------
+
+// Two open chains sharing the Scene: `west` older (earlier in the stack).
+const WEST = { id: 'west', type: 'wall', points: [{ x: 0, y: 0 }, { x: 100, y: 0 }] };
+const EAST = { id: 'east', type: 'wall', points: [{ x: 200, y: 0 }, { x: 300, y: 0 }] };
+
+test('openWallEnds lists both ends of every visible open Wall, nothing else', () => {
+  const objects = [
+    WEST,
+    { id: 'loop', type: 'wall', points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }], closed: true },
+    { id: 'ghost', type: 'wall', points: [{ x: 5, y: 5 }, { x: 6, y: 6 }], visible: false },
+    { id: 'stub', type: 'wall', points: [{ x: 1, y: 1 }] }, // below the floor — no ends
+    { id: 'lamp', type: 'light', x: 1, y: 2 },
+    null,
+  ];
+  const ends = openWallEnds(objects);
+  assert.deepEqual(
+    ends.map((e) => ({ id: e.id, x: e.x, y: e.y })),
+    [
+      { id: 'west', x: 0, y: 0 },
+      { id: 'west', x: 100, y: 0 },
+    ],
+  );
+  assert.deepEqual(openWallEnds(null), []);
+});
+
+test('a Locked wall still offers its ends to snap to, flagged locked', () => {
+  const ends = openWallEnds([{ ...WEST, locked: true }]);
+  assert.equal(ends.length, 2);
+  assert.ok(ends.every((e) => e.locked === true));
+});
+
+test('nearestOpenEnd picks the closest end within tolerance, or null', () => {
+  const objects = [WEST, EAST];
+  const hit = nearestOpenEnd({ x: 104, y: 3 }, objects, 10);
+  assert.equal(hit.id, 'west');
+  assert.deepEqual({ x: hit.x, y: hit.y }, { x: 100, y: 0 });
+  assert.equal(nearestOpenEnd({ x: 150, y: 0 }, objects, 10), null); // mid-gap: nothing in reach
+  // Two ends in reach: the nearer one wins.
+  const near = nearestOpenEnd({ x: 195, y: 0 }, [{ id: 'a', type: 'wall', points: [{ x: 190, y: 0 }, { x: 190, y: 50 }] }, EAST], 20);
+  assert.equal(near.id, 'a');
+});
+
+// --- fuseDraw (ticket 03: fusing at draw-finish only) ------------------------
+
+test('a free chain is a plain add, normalised and open', () => {
+  const plan = fuseDraw([{ x: 400, y: 0.006 }, { x: 500, y: 0 }], [WEST, EAST]);
+  assert.equal(plan.op, 'add');
+  assert.deepEqual(plan.points, [{ x: 400, y: 0.01 }, { x: 500, y: 0 }]);
+  assert.equal(plan.closed, false);
+});
+
+test('a chain starting on an open end is absorbed into that wall', () => {
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 100, y: 50 }], [WEST, EAST]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'west');
+  assert.deepEqual(plan.points, [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 50 }]);
+  assert.equal(plan.closed, false);
+  assert.equal(plan.removeId, undefined);
+});
+
+test('a chain ending on an open end is absorbed too, the wall reoriented to follow', () => {
+  // The chain runs into WEST's first point, so WEST continues from it as-is.
+  const plan = fuseDraw([{ x: -50, y: 40 }, { x: 0, y: 0 }], [WEST]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'west');
+  assert.deepEqual(plan.points, [{ x: -50, y: 40 }, { x: 0, y: 0 }, { x: 100, y: 0 }]);
+  assert.equal(plan.closed, false);
+});
+
+test('bridging two walls fuses all three chains; the older wall keeps its id', () => {
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 150, y: 30 }, { x: 200, y: 0 }], [WEST, EAST]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'west'); // earlier in the stack — older
+  assert.equal(plan.removeId, 'east');
+  assert.deepEqual(plan.points, [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 150, y: 30 },
+    { x: 200, y: 0 },
+    { x: 300, y: 0 },
+  ]);
+  assert.equal(plan.closed, false);
+});
+
+test('the older wall survives even when the chain starts on the newer one', () => {
+  const plan = fuseDraw([{ x: 200, y: 0 }, { x: 150, y: 30 }, { x: 100, y: 0 }], [WEST, EAST]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'west');
+  assert.equal(plan.removeId, 'east');
+  // Whatever the orientation, the plan must be one connected chain over all
+  // three pieces' points.
+  const key = (p) => `${p.x},${p.y}`;
+  assert.deepEqual(
+    new Set(plan.points.map(key)),
+    new Set([...WEST.points, ...EAST.points, { x: 150, y: 30 }].map(key)),
+  );
+  for (let i = 1; i < plan.points.length; i++) {
+    const step = Math.hypot(plan.points[i].x - plan.points[i - 1].x, plan.points[i].y - plan.points[i - 1].y);
+    // The fixture's longest genuine segment is 100 px (each wall's own run);
+    // a mis-ordered chain would jump ≥190 px (west's far end to east's), so
+    // 120 separates the two cleanly.
+    assert.ok(step > 0 && step <= 120, `consecutive points should be one wall step apart, got ${step}`);
+  }
+});
+
+test('a pure two-point bridge joins the gap with no interior vertex', () => {
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 200, y: 0 }], [WEST, EAST]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'west');
+  assert.equal(plan.removeId, 'east');
+  assert.deepEqual(plan.points, [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 200, y: 0 },
+    { x: 300, y: 0 },
+  ]);
+});
+
+test('both ends landing on the two open ends of the same wall close it', () => {
+  const gapped = { id: 'u', type: 'wall', points: [{ x: 0, y: 100 }, { x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }] };
+  const plan = fuseDraw([{ x: 100, y: 100 }, { x: 50, y: 150 }, { x: 0, y: 100 }], [gapped]);
+  assert.equal(plan.op, 'update');
+  assert.equal(plan.id, 'u');
+  assert.equal(plan.closed, true);
+  assert.deepEqual(plan.points, [
+    { x: 0, y: 100 },
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 100 },
+    { x: 50, y: 150 },
+  ]);
+});
+
+test('a Locked wall never merges — the draw lands as its own Object', () => {
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 100, y: 50 }], [{ ...WEST, locked: true }]);
+  assert.equal(plan.op, 'add');
+});
+
+test('a hidden wall never merges — you cannot fuse into what you cannot see', () => {
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 100, y: 50 }], [{ ...WEST, visible: false }]);
+  assert.equal(plan.op, 'add');
+});
+
+test('a closed loop has no open ends to fuse with', () => {
+  const loop = { id: 'loop', type: 'wall', points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }], closed: true };
+  const plan = fuseDraw([{ x: 100, y: 0 }, { x: 200, y: 50 }], [loop]);
+  assert.equal(plan.op, 'add');
+});
+
+test('endpoint-to-endpoint only: mid-segment and interior-vertex contact stay separate', () => {
+  const bent = { id: 'bent', type: 'wall', points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }] };
+  // T-junction onto the middle of a segment…
+  assert.equal(fuseDraw([{ x: 50, y: 0 }, { x: 50, y: -60 }], [bent]).op, 'add');
+  // …and a landing on an interior vertex — neither is an open end.
+  assert.equal(fuseDraw([{ x: 100, y: 0 }, { x: 180, y: -60 }], [bent]).op, 'add');
 });
