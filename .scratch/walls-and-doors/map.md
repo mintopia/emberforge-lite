@@ -1,0 +1,70 @@
+# Walls & Doors — light-blocking geometry with Google Maps-style editing
+
+**Wall** and **Door** Objects that block placed Lights (never Ambient), drawn
+and edited like the Google Maps polygon tool. Grilled with the user
+(`/grill-with-docs`, 2026-07-21); this map is the confirmed design and phasing.
+Decisions live in **ADR-0010**; vocabulary in `CONTEXT.md` (Wall, Door, and the
+amended Object entry).
+
+## The model (confirmed with user)
+
+- **Wall = Object**: `{ id, type:'wall', visible, locked, name, points:[{x,y}…],
+  closed }`. Open chain or closed loop (min 2 / 3 points), infinitely thin,
+  z-slot inert. **No `shared` field** — first Object without the axis: lines
+  are DM chrome players never see; a visible Wall occludes **both** views,
+  Hidden blocks nothing.
+- **Door = Object**: `{ id, type:'door', visible, locked, name, points:[2],
+  open }`. One segment; **Closed blocks exactly like a wall, Open blocks
+  nothing** while keeping its DM marker. Born **Closed**. No `shared` either.
+  "A wall that can block/unblock is a Door."
+- **Occlusion**: clips placed Lights only — Ambient is positionless and never
+  blocked (sealed rooms keep moonlight; fake daylight with wide-radius Lights
+  placed outside). Hard shadows, per-Light visibility clip inside the existing
+  reduced-res lighting buffer. ADR-0009's exemption matrix untouched. Vision
+  (future) reuses these occluders.
+- **Drawing**: click places vertices; double-click or clicking the start
+  vertex closes the loop; **Enter** finishes open; **Escape** cancels. Shift
+  snaps to grid. ~10 screen-px endpoint snap to open wall ends + Door ends.
+- **Fusing (draw-finish only)**: an end landing on another wall's open end
+  fuses the chains — older wall's id/name/axes survive; both ends onto the
+  same wall's two open ends closes it. Endpoint-to-endpoint only (no
+  T-junction welding); vertex-drag never fuses; Locked walls never merge.
+- **Editing** (single selection, Select tool or Wall tool): drag vertex moves;
+  click segment inserts a vertex; click vertex deletes it (refuses below the
+  minimum — no undo exists); pointerdown+move past threshold on the body drags
+  the whole wall. Walls/Doors join marquee, multi-drag, and group rotation
+  (pure point math); no per-object rotate/scale gizmo.
+- **Door tool**: press-drag-release draws a free-standing Door; click a
+  hover-highlighted wall segment converts it to a Door **in place**, splitting
+  the Wall (closed loop → one open chain; open chain → two walls). Deleting
+  the Door leaves the gap — accepted; bridging the gap re-fuses. Toggle =
+  double-click on stage or the Open/Closed chip in the selection header.
+- **Rendering**: dedicated colours (orange/red walls, amber Doors — never the
+  azure/DM signal palette), Open Doors gapped/dashed. View-local, unsynced
+  **"show wall lines"** toggle hides the chrome without touching occlusion;
+  Wall/Door tools force lines on while active.
+
+## Tickets
+
+Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07 needs 03+05.
+
+1. `01-wall-object-core` — schema, store, DM render, list row. No tool.
+2. `02-walls-block-light` — occlusion clip in the lighting buffer, both views.
+3. `03-wall-tool-draw-snap-fuse` — drawing gestures + endpoint snap + fusing.
+4. `04-vertex-editing-and-selection` — grips, insert/delete, marquee/rotate.
+5. `05-door-object-and-tool` — free-standing Doors, Open/Closed, occlusion.
+6. `06-segment-to-door-conversion` — click segment → Door, wall splits.
+7. `07-show-wall-lines-toggle` — local chrome toggle.
+
+## Notes
+
+- Seam-A (ADR-0005): pure `wall.js` core (normalize, snap, fuse, split,
+  visibility geometry) next to `light.js`; DOM glue in app.js / viewer.
+- Jess uses the live app while this ships: throwaway test objects only,
+  restart the server after `server/*` or shared-core edits; verify the Viewer
+  via the sandbox copy, never the live server.
+- Commit straight to `main`, one ticket per commit, tests green each ticket.
+
+## Decisions-so-far
+
+(fill in as tickets resolve)
