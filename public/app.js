@@ -35,7 +35,7 @@ import {
   resizeDrawing,
   DEFAULT_DRAWING_COLOR,
 } from './drawing.js';
-import { wallSvg } from './wall.js';
+import { wallSvg, blockingSegments } from './wall.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -4003,14 +4003,10 @@ function paintObjItem(item) {
     const scene = editingScene()?.scene;
     const canvas = stageEl.querySelector('[data-light]');
     if (scene && canvas) {
-      paintIllumination(canvas, {
-        lighting: scene.lighting,
-        lights: sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o)),
-        grid: scene.grid,
-        background: scene.background,
-        style: LIGHT_DM_STYLE,
-        fullStrength: lightPreview,
-      });
+      paintIllumination(
+        canvas,
+        dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
+      );
     }
   } else {
     paintMeasureObject(item.id, item.m);
@@ -4268,15 +4264,23 @@ let fogRepaintScheduled = false;
 function paintDmLight(scene, t = null) {
   const canvas = stageEl.querySelector('[data-light]');
   if (!canvas) return;
-  paintIllumination(canvas, {
+  paintIllumination(canvas, { ...dmIlluminationArgs(scene, sceneLights(scene)), t });
+}
+
+// The DM View's illumination arguments, shared by the full repaint above and
+// the two in-place drag painters (which substitute the dragged light's patched
+// geometry) so the style, preview toggle and blocking-Wall set can never
+// diverge between them.
+function dmIlluminationArgs(scene, lights) {
+  return {
     lighting: scene.lighting,
-    lights: sceneLights(scene),
+    lights,
     grid: scene.grid,
     background: scene.background,
     style: LIGHT_DM_STYLE,
     fullStrength: lightPreview,
-    t,
-  });
+    blockers: blockingSegments(sceneObjects(scene)),
+  };
 }
 
 // The DM View's animation clock: one rAF loop, alive only while the edited
@@ -5204,14 +5208,10 @@ function paintLightChrome(d) {
   if (scene) {
     const canvas = stageEl.querySelector('[data-light]');
     if (canvas) {
-      paintIllumination(canvas, {
-        lighting: scene.lighting,
-        lights: sceneLights(scene).map((o) => (o.id === d.id ? { ...o, ...d.light } : o)),
-        grid: scene.grid,
-        background: scene.background,
-        style: LIGHT_DM_STYLE,
-        fullStrength: lightPreview,
-      });
+      paintIllumination(
+        canvas,
+        dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === d.id ? { ...o, ...d.light } : o))),
+      );
     }
   }
 }

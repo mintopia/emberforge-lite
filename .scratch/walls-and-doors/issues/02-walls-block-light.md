@@ -1,7 +1,7 @@
 # 02 — Walls block light in both views
 
 Type: task
-Status: ready-for-agent
+Status: done
 
 The payoff slice: a Light inside a walled room stops at the walls. Place a
 torch, surround it with an injected rectangle Wall, and the glow is clipped
@@ -26,10 +26,10 @@ Blocked by: 01 — Wall Object core.
 
 Done when:
 
-- [ ] Torch inside an injected closed-rectangle Wall: glow clipped to the room
+- [x] Torch inside an injected closed-rectangle Wall: glow clipped to the room
       in the DM View and (via the sandbox Viewer) the Viewer; a gap in the
       wall leaks a light wedge through it
-- [ ] Ambient level/colour unaffected inside the sealed room
-- [ ] Hiding the Wall restores the full glow without a reload
-- [ ] Visibility-polygon core unit-tested; wall-free scenes byte-identical
+- [x] Ambient level/colour unaffected inside the sealed room
+- [x] Hiding the Wall restores the full glow without a reload
+- [x] Visibility-polygon core unit-tested; wall-free scenes byte-identical
       lighting output; light animation still smooth with walls present

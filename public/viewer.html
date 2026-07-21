@@ -32,6 +32,7 @@
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
       import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
       import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
+      import { blockingSegments } from "./wall.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -142,6 +143,7 @@
                 background: p.scene.background,
                 style: LIGHT_VIEWER_STYLE,
                 onViewer: true,
+                blockers: blockingSegments(p.scene.objects ?? []),
               })}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
@@ -221,6 +223,7 @@
               style: LIGHT_VIEWER_STYLE,
               onViewer: true,
               t: performance.now() / 1000,
+              blockers: blockingSegments(pn.scene.objects ?? []),
             }),
           );
         }, 42);

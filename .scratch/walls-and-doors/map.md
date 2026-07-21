@@ -79,3 +79,15 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   markers; hidden = removed outright, no ghost. Deferred to 04: marquee, group
   move, any stage gesture (walls excluded from `marqueeHits`/`beginGroupMove`
   for now).
+- 02 resolved: occlusion clips both views. `wall.js` grew the pure solve —
+  `castRay` (nearest parametric hit), `visibilityPolygon` (rays to every
+  endpoint ± 1e-4 to peek past corners, world closed by the Scene rect
+  stretched to cover an outside origin), `blockingSegments` (every visible
+  Wall; Closed Doors join in 05). `light-canvas.js` clips each Light's glow
+  with `ctx.clip()` inside the buffer, after the Ambient fill — Ambient is
+  never blocked. Per-Light polygon memo keyed on (id, x, y, blocking-segment
+  fingerprint) and bounded by the Scene rect, not the radius, so
+  flicker/pulse animation never re-runs the solve. No blockers → no clip
+  path at all → wall-free scenes byte-identical. Blockers reach all five
+  paint sites (three DM in app.js via the shared `dmIlluminationArgs`, two
+  Viewer in viewer.html).

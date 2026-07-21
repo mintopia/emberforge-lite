@@ -25,6 +25,7 @@ import {
   lightAtTime,
   hexToRgb,
 } from './light.js';
+import { visibilityPolygon } from './wall.js';
 
 const TAU = Math.PI * 2;
 
@@ -46,15 +47,37 @@ export function lightBufferSize(background) {
   return { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) };
 }
 
+// Per-Light visibility polygons, memoised across frames: the solve re-runs
+// only when the light moves or the blocking geometry changes (ticket 02) —
+// never for the animation clock, whose frames change intensity, radius and
+// colour but not position. Keyed by light id; the blocking-segment set is
+// fingerprinted by its coordinates (`key`), cheap next to the solve itself.
+const visCache = new Map();
+function lightVisibility(id, x, y, segments, key, bounds) {
+  const hit = visCache.get(id);
+  if (hit && hit.x === x && hit.y === y && hit.key === key) return hit.poly;
+  if (visCache.size > 256) visCache.clear(); // scenes come and go; never hoard
+  const poly = visibilityPolygon({ x, y }, segments, bounds);
+  visCache.set(id, { x, y, key, poly });
+  return poly;
+}
+
 // Paint the Scene's illumination into `canvas` (resizing it to the buffer
 // size). `onViewer` gates DM-only Lights out of the players' buffer;
 // `fullStrength` is the DM's view-local preview toggle (ignore the floor and
 // show the honest darkness). `t` is the local animation clock in seconds —
 // null paints every light at its base values (the static frame, and the
-// reduced-motion fallback). Pure function of its arguments.
+// reduced-motion fallback). `blockers` is the Scene's blocking-segment list
+// (wall.js blockingSegments): each light's glow is clipped to its visibility
+// polygon, so walls throw hard shadows — the Ambient fill is painted before
+// any clip and never blocked (a sealed room keeps its moonlight, ADR-0010).
+// With no blockers no clip is ever set, so a wall-free Scene renders
+// byte-identically to the pre-wall pipeline. A pure function of its arguments
+// but for the visibility memo, which only ever skips recomputation — it can
+// never change what a call paints.
 export function paintIllumination(
   canvas,
-  { lighting, lights = [], grid, background, style = LIGHT_VIEWER_STYLE, fullStrength = false, onViewer = false, t = null },
+  { lighting, lights = [], grid, background, style = LIGHT_VIEWER_STYLE, fullStrength = false, onViewer = false, t = null, blockers = [] },
 ) {
   const buf = lightBufferSize(background);
   if (canvas.width !== buf.w) canvas.width = buf.w;
@@ -72,6 +95,10 @@ export function paintIllumination(
   ctx.globalCompositeOperation = 'lighter';
   const sx = buf.w / (background?.w || 1);
   const sy = buf.h / (background?.h || 1);
+  const segs = Array.isArray(blockers) ? blockers : [];
+  // The blocking-segment fingerprint for the visibility memo — built once per
+  // paint, so the per-frame cost with an unchanged scene is string comparison.
+  const segsKey = segs.map((s) => `${s.a.x},${s.a.y},${s.b.x},${s.b.y}`).join(';');
   for (const o of lights) {
     if (!lightEmits(o, { onViewer })) continue;
     // The frame to paint: time-evaluated when a clock is running and this
@@ -79,7 +106,26 @@ export function paintIllumination(
     const f = t != null && lightAnimates(o) ? lightAtTime(o, t) : normalizeLight(o);
     const radius = lightRadiusPixels(grid, f) * sx;
     if (!(radius > 0)) continue;
-    paintLight(ctx, f, f.x * sx, f.y * sy, radius);
+    if (segs.length) {
+      // Hard shadows: the glow paints only inside the light's line of sight.
+      // The polygon is bounded by the Scene rect, not the light's radius, so
+      // radius animation (flicker, pulse) never invalidates the memo.
+      const poly = lightVisibility(o.id, f.x, f.y, segs, segsKey, {
+        x: 0,
+        y: 0,
+        w: background?.w || 1,
+        h: background?.h || 1,
+      });
+      ctx.save();
+      ctx.beginPath();
+      poly.forEach((p, i) => (i ? ctx.lineTo(p.x * sx, p.y * sy) : ctx.moveTo(p.x * sx, p.y * sy)));
+      ctx.closePath();
+      ctx.clip();
+      paintLight(ctx, f, f.x * sx, f.y * sy, radius);
+      ctx.restore(); // drops the clip; the saved 'lighter' composite survives
+    } else {
+      paintLight(ctx, f, f.x * sx, f.y * sy, radius);
+    }
   }
   ctx.globalCompositeOperation = 'source-over';
 }

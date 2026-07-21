@@ -94,6 +94,84 @@ export function wallBounds(w) {
   return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
 }
 
+// --- occlusion (ticket 02) ---------------------------------------------------
+
+// Every blocking segment in a Scene's Object stack: a visible Wall occludes
+// both views alike (no Shared axis, ADR-0010), a hidden one blocks nothing.
+// Locked is a gesture guard, not an optical property. Visible Closed Doors
+// join this set in ticket 05 — this is the one place "what blocks light" is
+// decided, so the two views can never disagree.
+export function blockingSegments(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const segments = [];
+  for (const o of list) {
+    if (!o || typeof o !== 'object' || o.visible === false) continue;
+    if (o.type === 'wall') segments.push(...wallSegments(o));
+  }
+  return segments;
+}
+
+const RAY_EPS = 1e-9; // a hit at the origin itself is no hit — it would collapse the polygon
+
+// The nearest intersection of the ray from `origin` at `angle` (radians) with
+// any segment: { x, y, dist }, or null if every segment misses. Solved
+// parametrically — ray o + t·d against segment a + u·(b−a), keeping the
+// smallest t ≥ 0 with u in [0, 1].
+export function castRay(origin, angle, segments) {
+  const dx = Math.cos(angle);
+  const dy = Math.sin(angle);
+  let best = Infinity;
+  for (const s of segments) {
+    const ex = s.b.x - s.a.x;
+    const ey = s.b.y - s.a.y;
+    const denom = ex * dy - ey * dx;
+    if (Math.abs(denom) < 1e-12) continue; // parallel — grazing along a wall is not a hit
+    const ax = s.a.x - origin.x;
+    const ay = s.a.y - origin.y;
+    const t = (ex * ay - ey * ax) / denom;
+    const u = (dx * ay - dy * ax) / denom;
+    if (t > RAY_EPS && u >= -RAY_EPS && u <= 1 + RAY_EPS && t < best) best = t;
+  }
+  if (best === Infinity) return null;
+  return { x: origin.x + dx * best, y: origin.y + dy * best, dist: best };
+}
+
+// The area lit from `origin`: rays cast to every segment endpoint plus a hair
+// to either side (the ±epsilon pair lets light peek past a corner instead of
+// smearing to it), nearest hit per ray, hits sorted by angle into a polygon.
+// `bounds` (a Scene's background rect) closes the world so every ray lands —
+// stretched to include an origin dragged outside it, so the solve never
+// degenerates. With no blocking segments the polygon is just the bounds rect:
+// the caller may clip with it or skip clipping entirely, identically.
+const CORNER_EPS = 1e-4;
+
+export function visibilityPolygon(origin, segments, bounds) {
+  const pad = 1;
+  const x0 = Math.min(bounds.x, origin.x - pad);
+  const y0 = Math.min(bounds.y, origin.y - pad);
+  const x1 = Math.max(bounds.x + bounds.w, origin.x + pad);
+  const y1 = Math.max(bounds.y + bounds.h, origin.y + pad);
+  const world = [
+    ...segments,
+    { a: { x: x0, y: y0 }, b: { x: x1, y: y0 } },
+    { a: { x: x1, y: y0 }, b: { x: x1, y: y1 } },
+    { a: { x: x1, y: y1 }, b: { x: x0, y: y1 } },
+    { a: { x: x0, y: y1 }, b: { x: x0, y: y0 } },
+  ];
+  const hits = [];
+  for (const s of world) {
+    for (const p of [s.a, s.b]) {
+      const angle = Math.atan2(p.y - origin.y, p.x - origin.x);
+      for (const a of [angle - CORNER_EPS, angle, angle + CORNER_EPS]) {
+        const hit = castRay(origin, a, world);
+        if (hit) hits.push({ angle: a, x: hit.x, y: hit.y });
+      }
+    }
+  }
+  hits.sort((p, q) => p.angle - q.angle);
+  return hits.map(({ x, y }) => ({ x, y }));
+}
+
 // The Wall as an SVG group in Scene Space — one straight-line path along the
 // chain, closed with Z for a loop. DM View only (players never see wall lines,
 // ADR-0010), so the whole presentation — the dedicated wall hue (never
