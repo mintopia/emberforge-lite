@@ -60,6 +60,7 @@ test('normalizeGrid keeps valid hex config and canonicalizes the offset', () => 
     offsetY: 84, // -6 mod 90
     orientation: 'flat',
     feetPerCell: 10,
+    unit: 'ft', // absent → default
     showOnViewer: false,
     color: '#ffffff', // absent → default
     lineWidth: 1, // absent → default
@@ -167,4 +168,10 @@ test('a hex grid path is a set of closed hexagons and differs by orientation', (
   assert.ok(pointy.includes('Z'), 'hexes are closed subpaths');
   assert.ok((pointy.match(/Z/g) || []).length > 1, 'more than one hex is drawn');
   assert.notEqual(pointy, flat, 'orientation changes the geometry');
+});
+
+test('normalizeGrid defaults the scale unit to ft and validates it', () => {
+  assert.equal(normalizeGrid({}).unit, 'ft', 'absent → ft');
+  assert.equal(normalizeGrid({ unit: 'mi' }).unit, 'mi', 'a supported unit is kept');
+  assert.equal(normalizeGrid({ unit: 'furlong' }).unit, 'ft', 'an unsupported unit falls back to ft');
 });

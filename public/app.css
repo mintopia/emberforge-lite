@@ -1355,10 +1355,16 @@ body {
   opacity: 0.35;
 }
 
-/* While the Overlays tool is open, the Camera frame steps aside so overlays under
-   or around it stay grabbable; the edit layer sits on top and takes the pointer. */
-.scene-canvas.is-overlay-edit .camera {
+/* In the Overlays tool the Camera frame steps aside so overlays under or around it
+   stay grabbable (the Camera isn't grabbable there anyway). NOT under the Select
+   tool, where the Camera IS grabbable — overlay frames sit on top of it, so they
+   still take their own clicks. */
+.scene-canvas.is-overlay-edit:not(.is-select) .camera {
   pointer-events: none;
+}
+/* The Select tool keeps the Camera grabbable — show the move cursor over its body. */
+.scene-canvas.is-select .camera:not(.is-locked) {
+  cursor: move;
 }
 
 /* The transparent edit frame over each overlay: hairline bound for all, ember for
@@ -2415,4 +2421,11 @@ body.viewer {
 }
 .bg-rotate .btn--icon:hover {
   color: var(--ink);
+}
+
+/* Campaign row-action icons (rename/delete) as SVGs, matching the scene actions. */
+.row-actions .btn--icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
 }

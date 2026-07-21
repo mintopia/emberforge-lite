@@ -19,6 +19,12 @@
 
 const SQRT3 = Math.sqrt(3);
 
+// The distance unit a cell's scale is expressed in. Feet is the default (5e); miles,
+// metres and kilometres cover large-area and metric maps. `feetPerCell` is really
+// "units per cell" — the number is unit-agnostic; only the label changes.
+export const UNITS = ['ft', 'mi', 'yd', 'm', 'km'];
+const DEFAULT_UNIT = 'ft';
+
 export const DEFAULT_FEET_PER_CELL = 5; // spec, story 20 — a 5 ft square by default
 const DEFAULT_CELL = 70; // px — a sensible starting cell before the DM aligns it
 const MIN_CELL = 4; // px — below this the grid is unreadable and the math noisy
@@ -46,6 +52,7 @@ export function defaultGrid() {
     offsetY: 0,
     orientation: 'pointy',
     feetPerCell: DEFAULT_FEET_PER_CELL,
+    unit: DEFAULT_UNIT,
     showOnViewer: true,
     color: DEFAULT_COLOR,
     lineWidth: DEFAULT_LINE_WIDTH,
@@ -72,6 +79,7 @@ export function normalizeGrid(grid) {
     orientation: g.orientation === 'flat' ? 'flat' : 'pointy',
     feetPerCell:
       Number.isFinite(g.feetPerCell) && g.feetPerCell > 0 ? g.feetPerCell : DEFAULT_FEET_PER_CELL,
+    unit: UNITS.includes(g.unit) ? g.unit : DEFAULT_UNIT,
     showOnViewer: g.showOnViewer !== false,
     color: HEX_COLOR.test(g.color) ? g.color.toLowerCase() : DEFAULT_COLOR,
     lineWidth: Number.isFinite(g.lineWidth)

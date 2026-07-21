@@ -5,7 +5,7 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath } from './grid.js';
+import { normalizeGrid, gridPath, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
@@ -496,8 +496,8 @@ function renderCampaign(campaign) {
         <span class="campaign-name">${esc(campaign.name)}</span>
         <span class="count">${campaign.scenes.length}</span>
         <span class="row-actions">
-          <button class="btn btn--ghost btn--icon" data-action="campaign-rename" data-id="${campaign.id}" title="Rename campaign" aria-label="Rename campaign">✎</button>
-          <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">🗑</button>
+          <button class="btn btn--ghost btn--icon" data-action="campaign-rename" data-id="${campaign.id}" title="Rename campaign" aria-label="Rename campaign">${ICON_EDIT}</button>
+          <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">${ICON_TRASH}</button>
         </span>
       </summary>
       <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
@@ -595,7 +595,7 @@ function measureSelectionBody(scene) {
   const label = m.shape[0].toUpperCase() + m.shape.slice(1);
   return `
     <div class="inspector-body">
-      <p class="insp-sub">Selected <b>${label}</b> — <span class="mono">${feet} ft</span>. Drag it on the map to move it.</p>
+      <p class="insp-sub">Selected <b>${label}</b> — <span class="mono">${feet} ${grid.unit}</span>. Drag it on the map to move it.</p>
       ${segmented('Visibility', 'shared', m.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], m.shared ? 'shared' : 'dm', 'measure-sel')}
       <button class="btn btn--ghost measure-clear" data-measure-del="${m.id}">Delete measurement</button>
     </div>`;
@@ -1136,7 +1136,7 @@ function measureBody(scene) {
       return `
         <li class="measure-row">
           <span class="measure-row-name">${label}</span>
-          <span class="mono measure-row-size">${feet} ft</span>
+          <span class="mono measure-row-size">${feet} ${grid.unit}</span>
           ${tag}
           <button class="btn btn--ghost btn--icon" data-measure-dismiss="${i}" title="Dismiss" aria-label="Dismiss measurement">✕</button>
         </li>`;
@@ -1145,7 +1145,7 @@ function measureBody(scene) {
     .join('');
   return `
     <div class="inspector-body">
-      <p class="insp-sub">The <b>${shape}</b> tool is active — drag on the map to draw it. Each is sized in feet via the Grid scale; shared ones show live on the Viewer.</p>
+      <p class="insp-sub">The <b>${shape}</b> tool is active — drag on the map to draw it. Each is sized via the Grid scale; shared ones show live on the Viewer.</p>
       ${segmented('Visibility', 'shared', measureTool.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], measureTool.shared ? 'shared' : 'dm', 'measure-set')}
       <p class="hint grid-hint">${
         scene.background
@@ -1168,10 +1168,11 @@ function measureBody(scene) {
 // The Ping inspector: the ring's radius (feet) and colour the next drop takes.
 // View-local like the other tool settings; dropping on the map is what fires it.
 function pingBody(scene) {
+  const unit = normalizeGrid(scene.grid).unit;
   return `
     <div class="inspector-body">
       <p class="insp-sub">Drop a marker to draw the party's eye to a spot. Every Ping is shared to the Viewer and fades on its own after a couple of seconds.</p>
-      ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit: 'ft' })}
+      ${pxRange('ping-radius', 'Ring radius', 'radius', pingTool.radius, 2, 60, { attr: 'ping-range', unit })}
       ${swatchPicker(pingTool.color)}
       <p class="hint grid-hint">${
         scene.background
@@ -1188,7 +1189,7 @@ inspectorEl.addEventListener('input', (e) => {
   if (!range) return;
   pingTool.radius = Number(range.value);
   const readout = inspectorEl.querySelector('[data-readout="radius"]');
-  if (readout) readout.textContent = `${Math.round(pingTool.radius)} ft`;
+  if (readout) readout.textContent = `${Math.round(pingTool.radius)} ${range.dataset.unit || 'ft'}`;
 });
 
 // The Ping colour picker: two rows of swatches (predefined + the DM's saved custom
@@ -1284,9 +1285,11 @@ function gridBody(g, scene) {
         <span class="field-label">Scale</span>
         <div class="field-inline">
           <span class="muted">1 cell =</span>
-          <input class="num" type="number" min="1" max="1000" step="1"
-                 value="${g.feetPerCell}" data-grid-num="feetPerCell" aria-label="Feet per cell" />
-          <span class="muted">ft</span>
+          <input class="num" type="number" min="1" max="100000" step="1"
+                 value="${g.feetPerCell}" data-grid-num="feetPerCell" aria-label="Units per cell" />
+          <select class="num grid-unit" data-grid-unit aria-label="Scale unit">
+            ${UNITS.map((u) => `<option value="${u}"${u === g.unit ? ' selected' : ''}>${u}</option>`).join('')}
+          </select>
         </div>
       </div>
       <p class="hint grid-hint">${
@@ -1331,6 +1334,11 @@ inspectorEl.addEventListener('change', (e) => {
   if (num) {
     const value = Number(num.value);
     if (Number.isFinite(value) && value > 0) sendGrid({ [num.dataset.gridNum]: value });
+    return;
+  }
+  const unit = e.target.closest('[data-grid-unit]');
+  if (unit) {
+    sendGrid({ unit: unit.value });
     return;
   }
   const range = e.target.closest('[data-grid-range]');

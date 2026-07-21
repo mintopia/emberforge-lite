@@ -15,7 +15,7 @@
 // in Scene-Space pixels. `origin` is where the DM pressed, `end` where they
 // dragged to; each shape reads its own size from that pair (see measurementPixels).
 
-import { pixelsToFeet, feetToPixels } from './grid.js';
+import { pixelsToFeet, feetToPixels, normalizeGrid } from './grid.js';
 
 export const SHAPES = ['ruler', 'cone', 'circle', 'square'];
 
@@ -89,9 +89,10 @@ export function measurementFeet(grid, m) {
   return pixelsToFeet(grid, measurementPixels(m));
 }
 
-// The size label the DM reads and (for shared ones) players see: whole feet.
+// The size label the DM reads and (for shared ones) players see: whole scale units
+// (feet by default; the Grid's chosen unit otherwise).
 export function measurementLabel(grid, m) {
-  return `${Math.round(measurementFeet(grid, m))} ft`;
+  return `${Math.round(measurementFeet(grid, m))} ${normalizeGrid(grid).unit}`;
 }
 
 // The point the size label is anchored at, in Scene Space: a shape's natural
