@@ -133,6 +133,13 @@
   --dm-tint: oklch(0.72 0.16 305 / 0.16);
   --dm-glow: oklch(0.72 0.16 305 / 0.45);
 
+  /* Wall — light-blocking structure (ADR-0010). Players never see wall lines,
+     so this deliberately sits outside the azure/violet shared-axis palette: a
+     burnt red-orange between the ember brand (hue 47) and danger (hue 25),
+     reading as masonry, not as a signal. */
+  --wall: oklch(0.68 0.18 35);
+  --wall-bright: oklch(0.82 0.15 45);
+
   --success: oklch(0.78 0.14 155);
   --warning: oklch(0.82 0.135 85);
   --danger: oklch(0.68 0.175 25);
@@ -2155,6 +2162,39 @@ body.viewer {
 
 .sel-delete {
   align-self: flex-start;
+}
+
+/* --- Walls (light-blocking structure, ADR-0010) ----------------------------- */
+
+/* The Wall layer is DM chrome above the Object stack, like the Light markers —
+   the Viewer never renders it. One Scene-Space SVG; it never eats pointer
+   events (the Wall tool's gestures arrive on the scene canvas, ticket 03). */
+.wall-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* A Wall's segment chain: a crisp structural line in the dedicated wall hue
+   (never azure/DM violet — walls have no shared axis to signal). Stroke width
+   holds on screen at any zoom, the Measurement trick; a closed loop stays an
+   outline — fill would read as a shape Object, not a blocker. */
+.wall-object path {
+  fill: none;
+  stroke: var(--wall);
+  vector-effect: non-scaling-stroke;
+  stroke-width: calc(3 / var(--zoom, 1));
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* Selection brightens the line rather than recolouring it — an is-selected
+   Wall must still read as a wall, just lit. */
+.wall-object.is-selected path {
+  stroke: var(--wall-bright);
+  filter: drop-shadow(0 0 calc(4px / var(--zoom, 1)) var(--wall));
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */

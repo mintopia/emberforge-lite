@@ -451,6 +451,17 @@ export class Store {
             shared: desc.shared !== false,
           });
           at = objects.length;
+        } else if (desc.type === 'wall') {
+          // A Wall is a point chain in Scene Space (ADR-0010). The
+          // normalizeWall gate drops junk points and empties a chain below
+          // its floor (2 open / 3 closed) — an empty chain is nothing, so it
+          // is refused here like a strokeless Drawing. No Shared axis: the
+          // normalizeObject gate strips one a stray message carries. Its
+          // z-slot never affects rendering (the lines are chrome), so it
+          // just lands on top, like a Light.
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'wall' });
+          if (object.points.length === 0) return null;
+          at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
           if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
@@ -546,11 +557,21 @@ export class Store {
           for (const k of ['color', 'animation']) {
             if (typeof patch[k] === 'string') merged[k] = patch[k];
           }
+        } else if (current.type === 'wall') {
+          // The whole chain replaces wholesale (a vertex edit sends the full
+          // point run — ticket 04); closing or opening the loop rides the
+          // same patch. Type-checked here, value-checked by the gate below.
+          if (Array.isArray(patch.points)) merged.points = patch.points;
+          if (typeof patch.closed === 'boolean') merged.closed = patch.closed;
         }
         const object = normalizeObject(merged);
         // The strokeless gate, like the empty-Text one: a patch may not erase
         // every stroke (the client deletes the Object instead).
         if (object.type === 'drawing' && object.strokes.length === 0) return null;
+        // The shapeless gate for a Wall: normalizeWall empties a chain below
+        // its floor (2 open / 3 closed), and with no undo a patch may not
+        // collapse a Wall into nothing (the client deletes it instead).
+        if (object.type === 'wall' && object.points.length === 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
         const nextObjects = objects.slice();
         nextObjects[oi] = object;
@@ -671,7 +692,9 @@ export class Store {
   // Flip one of an Object's common axes (visible / shared / locked) — the three
   // object/set-* messages share this shape exactly. Only a real boolean lands;
   // an unchanged flag or an unknown id is a no-op; the Fog marker is skipped —
-  // it carries none of the axes (ADR-0008).
+  // it carries none of the axes (ADR-0008). The flipped Object passes back
+  // through the normalizeObject gate, so an axis a type doesn't carry (a
+  // Wall's `shared`, ADR-0010) is stripped and reads as "nothing changed".
   #setObjectFlag(message, field, value) {
     if (typeof value !== 'boolean') return null;
     const state = this.#state;
@@ -681,9 +704,10 @@ export class Store {
     const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
     if (oi === -1) return null;
     const current = normalizeObject(objects[oi]);
-    if (current[field] === value) return null;
+    const object = normalizeObject({ ...current, [field]: value });
+    if (JSON.stringify(object) === JSON.stringify(current)) return null;
     const nextObjects = objects.slice();
-    nextObjects[oi] = { ...current, [field]: value };
+    nextObjects[oi] = object;
     const scenes = found.campaign.scenes.slice();
     scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
     return { ...state, campaigns: withScenes(state.campaigns, found.ci, scenes) };

@@ -4,11 +4,13 @@
 // overlays[] → objects[] migration.
 //
 // A Scene's content is one ordered array of typed Objects (ADR-0007):
-//   { id, type: overlay|measurement|text|drawing|light, name, visible, shared, locked, …typeSpecific }
+//   { id, type: overlay|measurement|text|drawing|light|wall, name, visible, shared, locked, …typeSpecific }
 // Array order is the z-order (earlier paints underneath). Every Object carries
 // two independent axes — `visible` (off ⇒ hidden on the DM View and the Viewer
 // alike) and `shared` (off ⇒ the Viewer never sees it) — plus `locked`, the
-// edit-time pin. This module owns those common fields; each type's geometry is
+// edit-time pin. The one exception: a Wall has no `shared` field at all
+// (ADR-0010) — its lines are DM chrome, but its occlusion hits both views.
+// This module owns those common fields; each type's geometry is
 // normalised by its own core (overlays.js, measure.js, text.js, drawing.js)
 // behind the same Seam-A contract (ADR-0005), so a new Object type is a new
 // entry in the registry.
@@ -24,6 +26,7 @@ import { normalizeMeasurement } from './measure.js';
 import { normalizeText } from './text.js';
 import { normalizeDrawing } from './drawing.js';
 import { normalizeLight, normalizeLighting } from './light.js';
+import { normalizeWall } from './wall.js';
 
 export const FOG_LAYER_ID = 'fog';
 
@@ -91,6 +94,10 @@ const GEOMETRY = {
       speed: g.speed,
     };
   },
+  wall(o) {
+    const g = normalizeWall(o);
+    return { points: g.points, closed: g.closed };
+  },
 };
 
 export const OBJECT_TYPES = Object.keys(GEOMETRY);
@@ -111,7 +118,10 @@ export function normalizeObject(obj) {
     type,
     name: typeof o.name === 'string' ? o.name.trim().slice(0, 80) : '',
     visible: o.visible !== false,
-    shared: o.shared === true,
+    // A Wall carries no Shared axis at all (ADR-0010): its lines are DM chrome
+    // players never see, while a visible Wall occludes both views alike — so
+    // the field is absent, not false, and a stray one is stripped right here.
+    ...(type === 'wall' ? {} : { shared: o.shared === true }),
     locked: o.locked === true,
     ...GEOMETRY[type](o),
   };

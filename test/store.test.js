@@ -1285,3 +1285,126 @@ test('litBy opts a Text or Drawing into scene lighting; default is exempt', () =
   // A non-boolean never lands.
   assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { litBy: 'yes' } }), null);
 });
+
+// --- Walls (ADR-0010) ---------------------------------------------------------
+
+const WALL_POINTS = [
+  { x: 0, y: 0 },
+  { x: 100, y: 0 },
+  { x: 100, y: 80 },
+];
+
+function addWall(store, sceneId, w = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'wall', points: WALL_POINTS, ...w },
+  });
+}
+
+test('an added Wall persists as an Object with no shared axis at all', () => {
+  const store = storeWithBackground();
+  const state = addWall(store, 'id2', { shared: true }); // a stray shared rides in…
+  const wall = objectsOf(state)[0];
+  assert.equal(wall.type, 'wall');
+  assert.deepEqual(wall.points, WALL_POINTS);
+  assert.equal(wall.closed, false);
+  assert.equal(wall.visible, true);
+  assert.equal(wall.locked, false);
+  assert.equal('shared' in wall, false, '…and the normalizer strips it (ADR-0010)');
+});
+
+test('a closed loop needs 3 points, an open chain 2; junk points drop first', () => {
+  const store = storeWithBackground();
+  assert.equal(addWall(store, 'id2', { points: [{ x: 1, y: 1 }] }), null);
+  assert.equal(addWall(store, 'id2', { points: WALL_POINTS.slice(0, 2), closed: true }), null);
+  assert.equal(addWall(store, 'id2', { points: 'zigzag' }), null);
+  assert.equal(
+    addWall(store, 'id2', { points: [{ x: 0, y: 0 }, { x: NaN, y: 2 }] }),
+    null,
+    'a junk point drops and the chain falls below the floor',
+  );
+  const loop = addWall(store, 'id2', { points: WALL_POINTS, closed: true });
+  assert.equal(objectsOf(loop)[0].closed, true);
+  // A junk point drops but the chain still stands.
+  const trimmed = addWall(store, 'id2', { points: [...WALL_POINTS, { x: 'a', y: 1 }] });
+  assert.deepEqual(objectsOf(trimmed)[1].points, WALL_POINTS);
+});
+
+test('a Wall needs Scene Space like every Object', () => {
+  assert.equal(addWall(storeWithOneScene(), 'id2'), null);
+});
+
+test('object/set-shared on a Wall is a no-op — the axis does not exist', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addWall(store, 'id2'))[0].id;
+  assert.equal(store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: true }), null);
+  const wall = objectsOf(store.getState())[0];
+  assert.equal('shared' in wall, false, 'nothing landed');
+});
+
+test('object/update reshapes a Wall through the gate; below-minimum patches are refused', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addWall(store, 'id2'))[0].id;
+
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { points: [{ x: 10, y: 10 }, { x: 200, y: 10 }, { x: 200, y: 90 }], closed: true },
+  });
+  const wall = objectsOf(moved)[0];
+  assert.deepEqual(wall.points[0], { x: 10, y: 10 });
+  assert.equal(wall.closed, true);
+
+  // A patch may not collapse the chain below its floor (no undo exists).
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { points: [{ x: 1, y: 1 }] } }), null);
+  // Junk points drop; if the remainder is below the floor the patch is refused.
+  assert.equal(
+    store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { points: [{ x: 0, y: 0 }, { x: NaN, y: 5 }] } }),
+    null,
+  );
+  // Re-opening the loop is fine; re-sending the same shape changes nothing.
+  const opened = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { closed: false } });
+  assert.equal(objectsOf(opened)[0].closed, false);
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { closed: false } }), null);
+});
+
+test('the common axes and list plumbing treat a Wall like any Object — minus shared', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addWall(store, 'id2'))[0].id;
+  const hidden = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
+  assert.equal(objectsOf(hidden)[0].visible, false);
+  const locked = store.apply({ type: 'object/set-lock', id: 'id2', objectId: id, locked: true });
+  assert.equal(objectsOf(locked)[0].locked, true, 'Locked survives normalization');
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'North wall' });
+  assert.equal(objectsOf(named)[0].name, 'North wall');
+  const reordered = store.apply({ type: 'object/reorder', id: 'id2', objectId: id, toIndex: 0 });
+  assert.equal(objectsOf(reordered)[0].id, id, 'walls ride the stack like anything else');
+  const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });
+  assert.equal(objectsOf(removed).length, 0);
+});
+
+test('a hand-edited save with shared on a Wall loses it on load (migration re-normalises)', () => {
+  const store = seededStore({
+    campaigns: [
+      {
+        id: 'c1',
+        name: 'A',
+        scenes: [
+          {
+            id: 's1',
+            name: 'Keep',
+            background: { file: 'bg.png', w: 1600, h: 1000, mime: 'image/png' },
+            objects: [{ id: 'w1', type: 'wall', points: WALL_POINTS, shared: true }],
+          },
+        ],
+      },
+    ],
+    presentedSceneId: null,
+    rev: 0,
+  });
+  const wall = store.getState().campaigns[0].scenes[0].objects.find((o) => o.type === 'wall');
+  assert.equal('shared' in wall, false);
+  assert.deepEqual(wall.points, WALL_POINTS);
+});

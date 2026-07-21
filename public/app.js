@@ -35,6 +35,7 @@ import {
   resizeDrawing,
   DEFAULT_DRAWING_COLOR,
 } from './drawing.js';
+import { wallSvg } from './wall.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -90,6 +91,9 @@ function sceneDrawings(scene) {
 }
 function sceneLights(scene) {
   return sceneObjects(scene).filter((o) => o.type === 'light');
+}
+function sceneWalls(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'wall');
 }
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
@@ -148,6 +152,7 @@ function objectDisplayName(o) {
   }
   if (o.type === 'drawing') return 'Drawing';
   if (o.type === 'light') return 'Light';
+  if (o.type === 'wall') return 'Wall';
   return shapeLabel(o.shape);
 }
 
@@ -713,6 +718,30 @@ function lightMarkerLayer(scene) {
   return markers ? `<div class="light-markers" data-light-markers>${markers}</div>` : '';
 }
 
+// Every visible Wall's segment chain, one Scene-Space SVG above the stack —
+// DM chrome like the Light markers (ADR-0010: players never see wall lines,
+// so the Viewer renders none of this, and the dedicated wall colour lives in
+// CSS, deliberately outside the azure/DM-violet signal palette). Hidden
+// removes the line outright, no ghost: a hidden Wall blocks nothing, and its
+// list row is the way back to it. The layer never eats pointer events; the
+// Wall tool's gestures arrive with ticket 03.
+function wallLineLayer(scene) {
+  const bg = scene.background;
+  const walls = sceneWalls(scene)
+    .filter((o) => o.visible !== false)
+    .map((o) =>
+      wallSvg(
+        o,
+        [selection.has(o.id) ? 'is-selected' : '', o.locked ? 'is-locked' : ''].filter(Boolean).join(' '),
+      ),
+    )
+    .join('');
+  return walls
+    ? `<svg class="wall-layer" data-wall-layer viewBox="0 0 ${bg.w} ${bg.h}"
+         preserveAspectRatio="none" aria-hidden="true">${walls}</svg>`
+    : '';
+}
+
 // The edit surface for Overlays: a transparent frame over each overlay that the
 // DM grabs to move (body) or scale (corner/edge handles), only rendered while the
 // Select tool (the neutral pointer) is active. The selected overlay shows
@@ -778,8 +807,12 @@ function selectionLayer(scene) {
       : '';
   const single = picked.length === 1 ? picked[0] : null;
   // A Light never rotates (a point has no spin) — its chrome is the marker
-  // layer's ring instead, so it takes no rotation arm.
-  const arm = single && !single.locked && single.type !== 'light' ? rotationArm(single, bg) : '';
+  // layer's ring instead, so it takes no rotation arm. A Wall has no gizmo
+  // either (ADR-0010: group rotation only, pure point math — ticket 04).
+  const arm =
+    single && !single.locked && single.type !== 'light' && single.type !== 'wall'
+      ? rotationArm(single, bg)
+      : '';
   if (!outline && !arm) return '';
   return `<div class="selection-layer">${outline}${arm}</div>`;
 }
@@ -923,6 +956,7 @@ function renderStage() {
           ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
+          ${wallLineLayer(scene)}
           ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
@@ -1063,7 +1097,9 @@ function contextSection(scene, campaign) {
             ? drawingSelectionBody()
             : picked[0].type === 'light'
               ? lightSelectionBody(scene)
-              : measureSelectionBody(scene);
+              : picked[0].type === 'wall'
+                ? wallSelectionBody()
+                : measureSelectionBody(scene);
     }
     // At rest (Select, nothing picked) say so quietly — paired with the lit
     // Select tab, the resting state reads as a state rather than a void.
@@ -1094,6 +1130,24 @@ function sharedChip(o) {
   return `<button type="button" class="chip ${o.shared ? 'chip--live' : 'chip--dm'} sel-chip sel-share" data-obj-share="${o.id}"
       aria-pressed="${o.shared}"
       title="${o.shared ? 'Shared — players see it. Click to make it DM-only.' : 'DM-only — players never see it. Click to share it.'}">${o.shared ? 'Shared' : 'DM-only'}</button>`;
+}
+
+// The Select-tool panel for a picked Wall — the one selection header with no
+// Shared chip, because a Wall has no Shared axis to flip (ADR-0010): its line
+// is DM chrome, its occlusion hits both views. Drawing and vertex editing
+// arrive with the Wall tool (tickets 03-04); for now the panel names it and
+// offers delete, with show/hide and lock on its list row like every Object.
+function wallSelectionBody() {
+  const o = singleSelected();
+  if (o?.type !== 'wall') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+      </div>
+      <p class="insp-sub">Its line is DM chrome — players never see it. Show/hide and lock live on its row in the list below.</p>
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
+    </div>`;
 }
 
 // The Select-tool panel for a picked Overlay: its two axes (show, show-to-players)
@@ -1163,6 +1217,9 @@ const ICON_UNLOCK =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>';
 const ICON_FRAME =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>';
+// Staggered brickwork for a Wall row — masonry, unmistakably not a drawing.
+const ICON_WALL =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9.3h18M3 14.7h18M12 4v5.3M7.5 9.3v5.4M16.5 9.3v5.4M12 14.7V20"/></svg>';
 
 // The object-list accordion: the Scene's stack as a vector-tool layer list — one
 // draggable row per Object in z-order (top of the list = front), the Fog row in
@@ -1234,7 +1291,17 @@ function objectRowHtml({ entry }, scene, campaign) {
           ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
           : o.type === 'light'
             ? `<span class="obj-glyph" aria-hidden="true">${ICON_FLAME}</span>`
-            : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+            : o.type === 'wall'
+              ? `<span class="obj-glyph" aria-hidden="true">${ICON_WALL}</span>`
+              : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+  // A Wall has no Shared axis (ADR-0010), so its row carries no share button —
+  // there is nothing to flip, and a dead "DM-only" chip would misread as state.
+  const share =
+    o.type === 'wall'
+      ? ''
+      : `<button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
+                title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
+                aria-label="Shared to players">${o.shared ? 'Shared' : 'DM-only'}</button>`;
   return `
     <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
@@ -1243,9 +1310,7 @@ function objectRowHtml({ entry }, scene, campaign) {
       ${glyph}
       <span class="obj-name"><span class="obj-name-text" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span></span>
       <span class="obj-actions">
-        <button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
-                title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
-                aria-label="Shared to players">${o.shared ? 'Shared' : 'DM-only'}</button>
+        ${share}
         <button class="btn btn--ghost btn--icon obj-eye" data-obj-eye="${o.id}" aria-pressed="${o.visible}"
                 title="${o.visible ? 'Hide' : 'Show'}" aria-label="Visible">${o.visible ? ICON_EYE : ICON_EYE_OFF}</button>
         <button class="btn btn--ghost btn--icon obj-lock${o.locked ? ' is-on' : ''}" data-obj-lock="${o.id}" aria-pressed="${o.locked}"
@@ -1324,11 +1389,16 @@ function multiSelectionBody(picked) {
             ? 'texts'
             : sameType === 'drawing'
               ? 'drawings'
-              : 'measurements'
+              : sameType === 'wall'
+                ? 'walls'
+                : 'measurements'
       }`
     : `${picked.length} objects`;
   const allVisible = picked.every((o) => o.visible !== false);
-  const allShared = picked.every((o) => o.shared);
+  // Walls carry no Shared axis (ADR-0010): the share flip reads and drives
+  // only the members that have one, and an all-wall pick shows no button.
+  const shareable = picked.filter((o) => o.type !== 'wall');
+  const allShared = shareable.length > 0 && shareable.every((o) => o.shared);
   const allLocked = picked.every((o) => o.locked);
   const measures = sameType === 'measurement';
   const allHighlight = measures && picked.every((o) => o.highlight);
@@ -1341,7 +1411,7 @@ function multiSelectionBody(picked) {
       <p class="insp-sub">Drag any of them on the map to move the group. Shift-click adds or removes one; resize needs a single pick.</p>
       <div class="multi-actions" role="group" aria-label="Group actions">
         <button class="btn btn--ghost btn--sm" data-multi="visible" data-value="${!allVisible}">${allVisible ? 'Hide all' : 'Show all'}</button>
-        <button class="btn btn--ghost btn--sm" data-multi="shared" data-value="${!allShared}">${allShared ? 'Make DM-only' : 'Share all'}</button>
+        ${shareable.length ? `<button class="btn btn--ghost btn--sm" data-multi="shared" data-value="${!allShared}">${allShared ? 'Make DM-only' : 'Share all'}</button>` : ''}
         <button class="btn btn--ghost btn--sm" data-multi="locked" data-value="${!allLocked}">${allLocked ? 'Unlock all' : 'Lock all'}</button>
         <button class="btn btn--ghost btn--sm" data-multi="front">Bring to front</button>
         <button class="btn btn--ghost btn--sm" data-multi="back">Send to back</button>
@@ -1394,6 +1464,7 @@ inspectorEl.addEventListener('click', (e) => {
     const value = btn.dataset.value === 'true';
     const msg = { visible: 'object/set-visible', shared: 'object/set-shared', locked: 'object/set-lock' }[action];
     for (const o of picked) {
+      if (action === 'shared' && o.type === 'wall') continue; // no Shared axis to flip (ADR-0010)
       const current = action === 'visible' ? o.visible !== false : action === 'shared' ? o.shared === true : o.locked === true;
       if (current !== value) sendObject({ type: msg, objectId: o.id, [action]: value });
     }
@@ -3739,7 +3810,10 @@ function beginDrawingScale(e, rect, scene, dObj, handle) {
 // Drag the whole selection together: every unlocked member translates by the
 // same Scene-Space delta (group move — resize stays single-object).
 function beginGroupMove(e, scene) {
-  const movable = selectedObjects().filter((o) => !o.locked);
+  // Walls sit out until their vertex/body drags land (ticket 04) — a
+  // row-picked Wall riding a group move would need a points translate this
+  // gesture doesn't speak yet.
+  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall');
   if (!movable.length) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);

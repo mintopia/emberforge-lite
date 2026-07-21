@@ -13,6 +13,7 @@ import { isFogLayer } from './objects.js';
 import { measurementRegion, normalizeRotation, regionHitsRect, rotateAboutDeg } from './measure.js';
 import { textRect } from './text.js';
 import { drawingRect } from './drawing.js';
+import { wallBounds } from './wall.js';
 
 // Snap an angle to the nearest `step`-degree increment, wrapped into [0, 360) —
 // what Shift does to the rotation grabber.
@@ -47,6 +48,12 @@ function objectRegion(o) {
   // glow, not footprint, so it deliberately doesn't widen the region.
   if (o.type === 'light') {
     return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
+  }
+  // A Wall is its chain's extent — an infinitely thin line has no thickness
+  // to pad, and walls never rotate individually (ADR-0010).
+  if (o.type === 'wall') {
+    const r = wallBounds(o);
+    return { kind: 'rect', ...r, bbox: [r.x, r.y, r.x + r.w, r.y + r.h] };
   }
   // A Text is its wrap box with the derived (auto-fit) height, a Drawing its
   // ink's padded box — from here on both behave exactly like an overlay's
@@ -90,12 +97,14 @@ export function groupBounds(objects) {
 // The ids a marquee rect selects, in stack order: every visible, unlocked
 // Object whose real shape intersects the rect. Fog is a layer, not an Object;
 // locked Objects are only reachable via their list row (ticket 03); hidden ones
-// are ghosts a marquee shouldn't scoop up.
+// are ghosts a marquee shouldn't scoop up. Walls sit out until their editing
+// gestures land (ticket 04) — a marquee mustn't scoop what a drag can't move.
 export function marqueeHits(objects, rect) {
   return (objects ?? [])
     .filter(
       (o) =>
         !isFogLayer(o) &&
+        o.type !== 'wall' &&
         o.visible !== false &&
         o.locked !== true &&
         regionHitsRect(objectRegion(o), rect.x, rect.y, rect.w, rect.h),

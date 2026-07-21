@@ -67,4 +67,15 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
 
 ## Decisions-so-far
 
-(fill in as tickets resolve)
+- 01 resolved: wall core + store + DM chrome landed. `public/wall.js` owns
+  normalize (junk points *dropped*, never zero-filled — a phantom (0,0) corner
+  would occlude wrongly; a chain below its floor of 2 open / 3 closed empties
+  and the store refuses it, like a strokeless Drawing), `wallSegments`,
+  `distToSegment`/`wallHitSegment`, `wallBounds`, `wallSvg` (colour/width in
+  CSS only — `--wall`, a burnt red-orange between ember and danger).
+  `normalizeObject` omits `shared` for walls (absent, not false) and
+  `#setObjectFlag` re-normalises, so `object/set-shared` on a Wall is a no-op.
+  Walls land on top of the stack; the DM `wall-layer` SVG sits under the Light
+  markers; hidden = removed outright, no ghost. Deferred to 04: marquee, group
+  move, any stage gesture (walls excluded from `marqueeHits`/`beginGroupMove`
+  for now).

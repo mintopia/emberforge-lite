@@ -1,7 +1,7 @@
 # 01 — Wall Object core: schema, store, render, list row
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 
 The foundation slice: a Wall injected over the sync socket shows up as an
 orange chain in the DM View and a normal row in the object list — and the
