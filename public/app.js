@@ -177,7 +177,7 @@ const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 // reloads — one shared palette, whichever tool saves into it. `activeSwatch`
 // is the saved colour currently open in the HSL popover ({ consumer, index }),
 // or null when no popover is up.
-const PALETTE = ['#48c4f2', '#ff5b5b', '#ffb020', '#43d17a', '#b072ff', '#ff74bd', '#ffffff', '#93a1b5'];
+const PALETTE = ['#48c4f2', '#ff5b5b', '#ffb020', '#43d17a', '#b072ff', '#ff74bd', '#ffffff', '#000000', '#93a1b5'];
 let activeSwatch = null;
 // The Fog brush and the DM's live copy of the presented Scene's mask. The mask is
 // the DM's working truth while editing this Scene; it loads from the saved PNG on
