@@ -716,8 +716,14 @@ body {
 }
 
 .tool-bar .tool-icon {
+  display: inline-flex;
   font-size: 17px;
   line-height: 1;
+}
+.tool-bar .tool-icon svg {
+  width: 18px;
+  height: 18px;
+  display: block;
 }
 
 .tool-bar .tool:hover {

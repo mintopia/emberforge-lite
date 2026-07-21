@@ -600,7 +600,6 @@ function focusInspectorSection(id) {
 // On-air state with a Put-on-air hand-off, the background thumbnail + Set/Replace,
 // and the Camera lock toggle.
 function sceneHeader(scene, campaign) {
-  const onAir = scene.id === state.presentedSceneId;
   const bg = scene.background;
   const dims = bg ? `${bg.w} × ${bg.h} px` : 'No background';
   const thumb = bg
@@ -613,11 +612,6 @@ function sceneHeader(scene, campaign) {
           <span class="scene-head-name">${esc(scene.name)}</span>
           <span class="scene-head-dim mono" title="Scene Space">${dims}</span>
         </div>
-        ${
-          onAir
-            ? `<span class="chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
-            : `<button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>`
-        }
       </div>
       <div class="scene-head-actions" role="group" aria-label="Scene actions">
         <button class="btn btn--ghost btn--icon" data-action="scene-rename" data-id="${scene.id}" title="Rename scene" aria-label="Rename scene">✎</button>
@@ -647,9 +641,6 @@ inspectorEl.addEventListener('click', async (e) => {
   if (!actionEl) return;
   const { action, id } = actionEl.dataset;
   switch (action) {
-    case 'go-live':
-      sync.send({ type: 'present', sceneId: id });
-      break;
     case 'pick-bg':
     case 'replace-bg':
       filePicker.click();
@@ -694,10 +685,20 @@ inspectorEl.addEventListener('change', (e) => {
 // of separation in the rail) and lets the gesture handlers ask "is a fog/measure
 // tool active?" without listing every id. Switching a tool is view-local — it sends
 // nothing. Grid and Overlays are NOT here: they're always-open inspector sections.
+// Icon glyphs: an SVG cursor for Select and SVG clouds for the Fog pair (a hollow
+// cloud reads as revealing/clearing, a filled cloud as hiding/covering); the rest
+// are monochrome unicode. All inherit currentColor, so they tint with the tool
+// state like the text glyphs do.
+const ICON_POINTER =
+  '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/></svg>';
+const ICON_CLOUD_OUTLINE =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
+const ICON_CLOUD_FILLED =
+  '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const TOOLS = [
-  { id: 'select', label: 'Select', key: 'V', icon: '⌖', group: 'select' },
-  { id: 'fog-reveal', label: 'Reveal', key: 'R', icon: '◐', group: 'fog' },
-  { id: 'fog-hide', label: 'Hide', key: 'H', icon: '●', group: 'fog' },
+  { id: 'select', label: 'Select', key: 'V', icon: ICON_POINTER, group: 'select' },
+  { id: 'fog-reveal', label: 'Reveal', key: 'R', icon: ICON_CLOUD_OUTLINE, group: 'fog' },
+  { id: 'fog-hide', label: 'Hide', key: 'H', icon: ICON_CLOUD_FILLED, group: 'fog' },
   { id: 'ruler', label: 'Ruler', key: 'M', icon: '⟋', group: 'measure' },
   { id: 'cone', label: 'Cone', key: 'C', icon: '◁', group: 'measure' },
   { id: 'circle', label: 'Circle', key: 'O', icon: '◯', group: 'measure' },
@@ -733,7 +734,6 @@ function stageBadge(scene) {
   return scene.id === state.presentedSceneId
     ? `<span class="stage-badge chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
     : `<span class="stage-badge stage-badge--off">
-         <span class="muted">Off air</span>
          <button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>
        </span>`;
 }
