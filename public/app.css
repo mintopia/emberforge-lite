@@ -1189,6 +1189,17 @@ body {
   color: var(--ember-bright);
 }
 
+/* The selection header's Shared/DM-only chip is a real toggle (the row
+   button's twin), so it needs button resets and a press affordance. */
+.sel-share {
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.sel-share:hover {
+  filter: brightness(1.25);
+}
+
 /* Painting Fog: the whole map is the brush surface, so the Camera frame steps
    aside (like the Overlays edit mode) and the cursor reads as a brush. */
 .scene-canvas.is-fog-edit {

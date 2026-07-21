@@ -1077,6 +1077,16 @@ function objectSwitch(field, id, on, main, sub) {
     </label>`;
 }
 
+// The Shared/DM-only chip on a selection panel's header. Not just a badge: it
+// is the same toggle as the row's share button — it even carries the same
+// data attribute, so the one delegated handler serves both — matching the
+// object list's pattern (click to flip who can see it).
+function sharedChip(o) {
+  return `<button type="button" class="chip ${o.shared ? 'chip--live' : 'chip--dm'} sel-chip sel-share" data-obj-share="${o.id}"
+      aria-pressed="${o.shared}"
+      title="${o.shared ? 'Shared — players see it. Click to make it DM-only.' : 'DM-only — players never see it. Click to share it.'}">${o.shared ? 'Shared' : 'DM-only'}</button>`;
+}
+
 // The Select-tool panel for a picked Overlay: its two axes (show, show-to-players)
 // and delete. Placement happens on the map (drag the frame, scale its handles);
 // lock and z-order live on its object-list row like every other Object.
@@ -1088,7 +1098,7 @@ function overlaySelectionBody(scene, campaign) {
       <div class="sel-focus">
         <span class="obj-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')"></span>
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
-        ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+        ${sharedChip(o)}
       </div>
       <p class="insp-sub">Drag it on the map to move it, its handles to scale. Show/hide and sharing live on its row in the list below.</p>
       ${pxRange('overlay-opacity', 'Opacity', 'ov-opacity', Math.round(o.opacity * 100), 0, 100, { attr: 'overlay-range', unit: '%' })}
@@ -1267,7 +1277,7 @@ function measureSelectionBody(scene) {
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(m))}</span>
         <span class="mono sel-focus-size">${feet} ${grid.unit}</span>
-        ${m.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+        ${sharedChip(m)}
       </div>
       <p class="insp-sub">Drag it on the map to move it, or set its size below.</p>
       <div class="field field--row">
@@ -2091,7 +2101,7 @@ function textSelectionBody() {
     <div class="inspector-body">
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(t))}</span>
-        ${t.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+        ${sharedChip(t)}
       </div>
       <p class="insp-sub">Double-click it on the map to edit the words. Corners scale the letters; side handles set where they wrap.</p>
       ${textFormatFields(t)}
@@ -2209,7 +2219,7 @@ function drawingSelectionBody() {
     <div class="inspector-body">
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(d))}</span>
-        ${d.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+        ${sharedChip(d)}
       </div>
       <p class="insp-sub">Drag it on the map to move it; its corner handles scale the whole path, thickness and all.</p>
       ${drawFormatFields(d)}
@@ -2375,7 +2385,7 @@ function lightSelectionBody(scene) {
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
         ${o.lit === false ? '<span class="chip sel-chip">Off</span>' : ''}
-        ${o.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+        ${sharedChip(o)}
       </div>
       <p class="insp-sub">Drag its marker on the map to move it; drag the ring to set its radius.</p>
       ${objectSwitch('lit', o.id, o.lit !== false, 'On', '— off keeps its marker in place')}
