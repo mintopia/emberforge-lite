@@ -127,15 +127,54 @@ export function measurementShapeSvg(m) {
   // cone: apex at origin, base centred at origin + dir·L with full width == L, so
   // the two base corners sit ±L/2 along the perpendicular — the D&D 5e cone whose
   // end is as wide as it is long.
+  const v = coneVerts(s);
+  if (dist(o, e) === 0) return `<polygon points="${round(o.x)},${round(o.y)}" />`;
+  return `<polygon points="${v.map(([x, y]) => `${round(x)},${round(y)}`).join(' ')}" />`;
+}
+
+// The three vertices of a cone Measurement (apex + two base corners), in Scene
+// Space. Shared by the render and the grid-highlight paths so they agree.
+function coneVerts(s) {
+  const { origin: o, end: e } = s;
   const L = dist(o, e);
-  if (L === 0) return `<polygon points="${round(o.x)},${round(o.y)}" />`;
+  if (L === 0) return [[o.x, o.y], [o.x, o.y], [o.x, o.y]];
   const dx = (e.x - o.x) / L;
   const dy = (e.y - o.y) / L;
   const bx = o.x + dx * L;
   const by = o.y + dy * L;
   const px = -dy * (L / 2);
   const py = dx * (L / 2);
-  return `<polygon points="${round(o.x)},${round(o.y)} ${round(bx + px)},${round(by + py)} ${round(bx - px)},${round(by - py)}" />`;
+  return [[o.x, o.y], [bx + px, by + py], [bx - px, by - py]];
+}
+
+// A Measurement's covered region as a plain geometric description (with a bounding
+// box), so a caller can test which Grid cells it touches without re-deriving each
+// shape's math. Kinds: 'seg' (ruler), 'tri' (cone), 'circle', 'rect' (square).
+export function measurementRegion(m) {
+  const s = normalizeMeasurement(m);
+  const { shape, origin: o, end: e } = s;
+  if (shape === 'circle') {
+    const r = dist(o, e);
+    return { kind: 'circle', cx: o.x, cy: o.y, r, bbox: [o.x - r, o.y - r, o.x + r, o.y + r] };
+  }
+  if (shape === 'square') {
+    const r = squareRect(s);
+    return { kind: 'rect', x: r.x, y: r.y, w: r.side, h: r.side, bbox: [r.x, r.y, r.x + r.side, r.y + r.side] };
+  }
+  if (shape === 'cone') {
+    const pts = coneVerts(s);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return { kind: 'tri', pts, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+  }
+  return {
+    kind: 'seg',
+    ax: o.x,
+    ay: o.y,
+    bx: e.x,
+    by: e.y,
+    bbox: [Math.min(o.x, e.x), Math.min(o.y, e.y), Math.max(o.x, e.x), Math.max(o.y, e.y)],
+  };
 }
 
 // The full Measurement as an SVG group: its outline plus a size label, both in

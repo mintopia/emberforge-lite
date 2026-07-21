@@ -18,6 +18,7 @@ import {
   measurementLabelPoint,
   measurementShapeSvg,
   measurementSvg,
+  measurementRegion,
 } from '../public/measure.js';
 
 // A 70 px / 5 ft square grid → 14 px per foot: the scale the shapes below read
@@ -175,4 +176,28 @@ test('the size label sits at the shape’s centre', () => {
     measurementLabelPoint({ shape: 'ruler', origin: { x: 0, y: 0 }, end: { x: 100, y: 200 } }),
     { x: 50, y: 100 },
   );
+});
+
+// --- measurementRegion (grid-highlight geometry) ----------------------------
+
+test('measurementRegion describes each shape with a correct bounding box', () => {
+  const circle = measurementRegion({ shape: 'circle', origin: { x: 100, y: 100 }, end: { x: 130, y: 140 } });
+  assert.equal(circle.kind, 'circle');
+  assert.equal(circle.r, 50); // 3-4-5 → dist 50
+  assert.deepEqual(circle.bbox, [50, 50, 150, 150]);
+
+  const square = measurementRegion({ shape: 'square', origin: { x: 20, y: 20 }, end: { x: 120, y: 60 } });
+  assert.equal(square.kind, 'rect');
+  assert.equal(square.w, 100); // side = larger drag axis
+  assert.deepEqual(square.bbox, [20, 20, 120, 120]);
+
+  const ruler = measurementRegion({ shape: 'ruler', origin: { x: 0, y: 0 }, end: { x: 40, y: 30 } });
+  assert.equal(ruler.kind, 'seg');
+  assert.deepEqual(ruler.bbox, [0, 0, 40, 30]);
+
+  const cone = measurementRegion({ shape: 'cone', origin: { x: 0, y: 0 }, end: { x: 100, y: 0 } });
+  assert.equal(cone.kind, 'tri');
+  assert.equal(cone.pts.length, 3);
+  // apex at origin; base corners at (100, ±50) → the 5e cone as wide as it is long.
+  assert.deepEqual(cone.bbox, [0, -50, 100, 50]);
 });

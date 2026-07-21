@@ -5,11 +5,17 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay, normalizeOverlay } from './overlays.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
-import { normalizeMeasurement, measurementFeet, measurementSvg, measurementPixels } from './measure.js';
+import {
+  normalizeMeasurement,
+  measurementFeet,
+  measurementSvg,
+  measurementPixels,
+  measurementRegion,
+} from './measure.js';
 import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
 
 const libraryEl = document.getElementById('library');
@@ -334,14 +340,202 @@ function measureLayer(scene) {
 // The committed Measurements plus, mid-draw, the shape being dragged — the layer's
 // full contents, rebuilt in place during a gesture and on every render.
 function measureItemsSvg() {
-  const grid = normalizeGrid(editingScene()?.scene.grid);
+  const editing = editingScene();
+  const grid = normalizeGrid(editing?.scene.grid);
+  const scene = editing?.scene.background;
+  // Grid-cell highlights render first so they sit under the outlines.
+  const highlights = scene
+    ? measurements
+        .filter((m) => m.highlight)
+        .map((m) => measurementCellsSvg(grid, scene, m))
+        .join('')
+    : '';
   const items = measurements.map((m) => {
     const svg = measurementSvg(grid, m);
     // Mark the Select-tool pick so CSS can highlight it.
     return m.id === selectedMeasureId ? svg.replace('<g class="measure', '<g class="measure is-selected') : svg;
   });
   if (measureDrag?.preview) items.push(measurementSvg(grid, measureDrag.preview));
-  return items.join('');
+  return highlights + items.join('');
+}
+
+// --- measurement grid-cell highlighting -------------------------------------
+
+// The Grid cells a Measurement covers, as an SVG fill group. Square grids test exact
+// cell/shape overlap; hex grids test each hex's inscribed circle against the shape
+// (a close approximation that's cheap and reads right). Bounded by a cell cap so a
+// tiny cell under a huge shape can't stall the frame.
+const HL_CELL_CAP = 6000;
+function measurementCellsSvg(grid, scene, m) {
+  const region = measurementRegion(m);
+  const cells = grid.type === 'hex' ? hexCellsTouched(grid, scene, region) : squareCellsTouched(grid, scene, region);
+  if (!cells.length) return '';
+  const cls = m.shared ? 'measure-hl measure-hl--shared' : 'measure-hl';
+  return `<g class="${cls}" aria-hidden="true">${cells.join('')}</g>`;
+}
+
+function hlRound(x) {
+  return Math.round(x * 100) / 100;
+}
+
+function squareCellsTouched(g, scene, region) {
+  const c = g.cell;
+  const [minx, miny, maxx, maxy] = region.bbox;
+  const x0 = Math.max(0, minx);
+  const y0 = Math.max(0, miny);
+  const x1 = Math.min(scene.w, maxx);
+  const y1 = Math.min(scene.h, maxy);
+  if (x1 < x0 || y1 < y0) return [];
+  const i0 = Math.floor((x0 - g.offsetX) / c);
+  const i1 = Math.floor((x1 - g.offsetX) / c);
+  const j0 = Math.floor((y0 - g.offsetY) / c);
+  const j1 = Math.floor((y1 - g.offsetY) / c);
+  if ((i1 - i0 + 1) * (j1 - j0 + 1) > HL_CELL_CAP) return [];
+  const out = [];
+  for (let i = i0; i <= i1; i++) {
+    for (let j = j0; j <= j1; j++) {
+      const x = g.offsetX + i * c;
+      const y = g.offsetY + j * c;
+      if (x >= scene.w || y >= scene.h || x + c <= 0 || y + c <= 0) continue;
+      if (regionHitsRect(region, x, y, c, c)) {
+        out.push(`<rect x="${hlRound(x)}" y="${hlRound(y)}" width="${hlRound(c)}" height="${hlRound(c)}" />`);
+      }
+    }
+  }
+  return out;
+}
+
+// Hex layout mirrors grid.js's hexPath: `cell` is the flat-to-flat step, the
+// inscribed-circle radius is cell/2, and hexes stagger by 1.5·R along one axis.
+function hexCellsTouched(g, scene, region) {
+  const R = g.cell / Math.sqrt(3);
+  const pointy = g.orientation !== 'flat';
+  const inradius = g.cell / 2;
+  const step = 1.5 * R;
+  const corners = [];
+  for (let k = 0; k < 6; k++) {
+    const deg = 60 * k + (pointy ? -30 : 0);
+    const rad = (deg * Math.PI) / 180;
+    corners.push([R * Math.cos(rad), R * Math.sin(rad)]);
+  }
+  const centre = pointy
+    ? (i, j) => [g.offsetX + i * g.cell + (j & 1 ? g.cell / 2 : 0), g.offsetY + j * step]
+    : (i, j) => [g.offsetX + i * step, g.offsetY + j * g.cell + (i & 1 ? g.cell / 2 : 0)];
+  const iStep = pointy ? g.cell : step;
+  const jStep = pointy ? step : g.cell;
+  const [minx, miny, maxx, maxy] = region.bbox;
+  const iMin = Math.floor((minx - R - g.offsetX) / iStep) - 1;
+  const iMax = Math.ceil((maxx + R - g.offsetX) / iStep) + 1;
+  const jMin = Math.floor((miny - R - g.offsetY) / jStep) - 1;
+  const jMax = Math.ceil((maxy + R - g.offsetY) / jStep) + 1;
+  if ((iMax - iMin + 1) * (jMax - jMin + 1) > HL_CELL_CAP) return [];
+  const out = [];
+  for (let j = jMin; j <= jMax; j++) {
+    for (let i = iMin; i <= iMax; i++) {
+      const [cx, cy] = centre(i, j);
+      if (cx < 0 || cx > scene.w || cy < 0 || cy > scene.h) continue;
+      if (!regionHitsCircle(region, cx, cy, inradius)) continue;
+      const pts = corners.map(([dx, dy]) => `${hlRound(cx + dx)},${hlRound(cy + dy)}`).join(' ');
+      out.push(`<polygon points="${pts}" />`);
+    }
+  }
+  return out;
+}
+
+// --- geometry predicates (Scene Space) --------------------------------------
+
+function clampTo(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function pointInRect(px, py, rx, ry, rw, rh) {
+  return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+}
+function circleRectHit(cx, cy, rad, rx, ry, rw, rh) {
+  const nx = clampTo(cx, rx, rx + rw);
+  const ny = clampTo(cy, ry, ry + rh);
+  return (cx - nx) ** 2 + (cy - ny) ** 2 <= rad * rad;
+}
+function segCross(ax, ay, bx, by) {
+  return ax * by - ay * bx;
+}
+function segSeg(ax, ay, bx, by, cx, cy, dx, dy) {
+  const d1 = segCross(dx - cx, dy - cy, ax - cx, ay - cy);
+  const d2 = segCross(dx - cx, dy - cy, bx - cx, by - cy);
+  const d3 = segCross(bx - ax, by - ay, cx - ax, cy - ay);
+  const d4 = segCross(bx - ax, by - ay, dx - ax, dy - ay);
+  return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+}
+function segRectHit(ax, ay, bx, by, rx, ry, rw, rh) {
+  if (pointInRect(ax, ay, rx, ry, rw, rh) || pointInRect(bx, by, rx, ry, rw, rh)) return true;
+  const e = [
+    [rx, ry, rx + rw, ry],
+    [rx + rw, ry, rx + rw, ry + rh],
+    [rx + rw, ry + rh, rx, ry + rh],
+    [rx, ry + rh, rx, ry],
+  ];
+  return e.some(([x1, y1, x2, y2]) => segSeg(ax, ay, bx, by, x1, y1, x2, y2));
+}
+function triSign(px, py, a, b) {
+  return (px - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (py - b[1]);
+}
+function pointInTri(px, py, t) {
+  const d1 = triSign(px, py, t[0], t[1]);
+  const d2 = triSign(px, py, t[1], t[2]);
+  const d3 = triSign(px, py, t[2], t[0]);
+  const neg = d1 < 0 || d2 < 0 || d3 < 0;
+  const pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+function triRectHit(t, rx, ry, rw, rh) {
+  if (t.some(([x, y]) => pointInRect(x, y, rx, ry, rw, rh))) return true;
+  const corners = [[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]];
+  if (corners.some(([x, y]) => pointInTri(x, y, t))) return true;
+  const te = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+  const re = [
+    [[rx, ry], [rx + rw, ry]],
+    [[rx + rw, ry], [rx + rw, ry + rh]],
+    [[rx + rw, ry + rh], [rx, ry + rh]],
+    [[rx, ry + rh], [rx, ry]],
+  ];
+  return te.some(([a, b]) => re.some(([c, d]) => segSeg(a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1])));
+}
+function distToSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? clampTo(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1) : 0;
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+function regionHitsRect(region, rx, ry, rw, rh) {
+  switch (region.kind) {
+    case 'circle':
+      return circleRectHit(region.cx, region.cy, region.r, rx, ry, rw, rh);
+    case 'rect':
+      return region.x < rx + rw && region.x + region.w > rx && region.y < ry + rh && region.y + region.h > ry;
+    case 'tri':
+      return triRectHit(region.pts, rx, ry, rw, rh);
+    default:
+      return segRectHit(region.ax, region.ay, region.bx, region.by, rx, ry, rw, rh);
+  }
+}
+// Does the shape come within `rad` of (cx, cy)? — the hex inscribed-circle test.
+function regionHitsCircle(region, cx, cy, rad) {
+  switch (region.kind) {
+    case 'circle':
+      return Math.hypot(region.cx - cx, region.cy - cy) <= region.r + rad;
+    case 'rect':
+      return circleRectHit(cx, cy, rad, region.x, region.y, region.w, region.h);
+    case 'tri': {
+      if (pointInTri(cx, cy, region.pts)) return true;
+      const t = region.pts;
+      const edges = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+      return edges.some(([a, b]) => distToSeg(cx, cy, a[0], a[1], b[0], b[1]) <= rad);
+    }
+    default:
+      return distToSeg(cx, cy, region.ax, region.ay, region.bx, region.by) <= rad;
+  }
 }
 
 // The Pings ringing over the whole Scene as one SVG layer whose viewBox is Scene
@@ -595,10 +789,43 @@ function measureSelectionBody(scene) {
   const label = m.shape[0].toUpperCase() + m.shape.slice(1);
   return `
     <div class="inspector-body">
-      <p class="insp-sub">Selected <b>${label}</b> — <span class="mono">${feet} ${grid.unit}</span>. Drag it on the map to move it.</p>
+      <p class="insp-sub">Selected <b>${label}</b>. Drag it on the map to move it.</p>
+      <div class="field field--row">
+        <label class="field-label" for="measure-size">Size</label>
+        <div class="field-inline">
+          <input class="num" id="measure-size" type="number" min="0" step="1" value="${feet}"
+                 data-measure-size="${m.id}" aria-label="Measurement size" />
+          <span class="muted">${grid.unit}</span>
+        </div>
+      </div>
       ${segmented('Visibility', 'shared', m.shared ? 'live' : 'neutral', [['dm', 'DM-only'], ['shared', 'Shared']], m.shared ? 'shared' : 'dm', 'measure-sel')}
+      <label class="field field--row switch-field">
+        <span class="field-label">Highlight grid <span class="muted">— cells it touches</span></span>
+        <span class="switch">
+          <input type="checkbox"${m.highlight ? ' checked' : ''} data-measure-highlight="${m.id}" />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
       <button class="btn btn--ghost measure-clear" data-measure-del="${m.id}">Delete measurement</button>
     </div>`;
+}
+
+// Resize a Measurement to a target size in the Grid's scale units, keeping its
+// origin and direction — the inspector's editable Size does this.
+function setMeasurementSize(m, units, grid) {
+  const px = feetToPixels(grid, Math.max(0, units));
+  const dx = m.end.x - m.origin.x;
+  const dy = m.end.y - m.origin.y;
+  const len = Math.hypot(dx, dy);
+  if (m.shape === 'square') {
+    const sx = dx < 0 ? -1 : 1;
+    const sy = dy < 0 ? -1 : 1;
+    m.end = { x: m.origin.x + sx * px, y: m.origin.y + sy * px };
+  } else {
+    const ux = len > 1e-6 ? dx / len : 1;
+    const uy = len > 1e-6 ? dy / len : 0;
+    m.end = { x: m.origin.x + ux * px, y: m.origin.y + uy * px };
+  }
 }
 
 // Config's two tabs. `configTab` is view-local; the click handler swaps it.
@@ -2366,6 +2593,31 @@ inspectorEl.addEventListener('click', (e) => {
     measurements = [];
     if (hadShared) broadcastSharedMeasurements();
     render();
+  }
+});
+
+// The Select-tool selection panel's editable Size and Highlight-grid toggle (both
+// change events). Resizing keeps the shape's origin/direction; either edit re-
+// broadcasts the shared set if the Measurement is shared, and re-renders.
+inspectorEl.addEventListener('change', (e) => {
+  const size = e.target.closest('[data-measure-size]');
+  if (size) {
+    const m = measurements.find((x) => x.id === size.dataset.measureSize);
+    const value = Number(size.value);
+    if (m && Number.isFinite(value)) {
+      setMeasurementSize(m, value, normalizeGrid(editingScene()?.scene.grid));
+      if (m.shared) broadcastSharedMeasurements();
+      render();
+    }
+    return;
+  }
+  const hl = e.target.closest('[data-measure-highlight]');
+  if (hl) {
+    const m = measurements.find((x) => x.id === hl.dataset.measureHighlight);
+    if (m) {
+      m.highlight = hl.checked;
+      render();
+    }
   }
 });
 

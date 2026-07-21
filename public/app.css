@@ -2433,3 +2433,22 @@ body.viewer {
   height: 15px;
   display: block;
 }
+
+/* --- Measurement grid highlight --------------------------------------------- */
+
+/* The cells a highlighted Measurement touches — a soft fill under its outline,
+   ember for DM-only, azure for shared. Non-interactive (it's not a .measure). */
+.measure-hl rect,
+.measure-hl polygon {
+  fill: var(--ember-bright);
+  fill-opacity: 0.22;
+  stroke: var(--ember-bright);
+  stroke-opacity: 0.35;
+  stroke-width: calc(1 / var(--zoom, 1));
+  vector-effect: non-scaling-stroke;
+}
+.measure-hl--shared rect,
+.measure-hl--shared polygon {
+  fill: var(--live-bright);
+  stroke: var(--live-bright);
+}
