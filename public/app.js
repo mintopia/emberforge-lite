@@ -24,6 +24,15 @@ import {
 } from './measure.js';
 import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
 import { normalizeText, textRect, textSvg, resizeText, textFontFamily, TEXT_FONTS, TEXT_LINE_HEIGHT } from './text.js';
+import {
+  normalizeDrawing,
+  drawingRect,
+  drawingSvg,
+  simplifyStroke,
+  translateDrawing,
+  resizeDrawing,
+  DEFAULT_DRAWING_COLOR,
+} from './drawing.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -73,6 +82,9 @@ function sceneMeasurements(scene) {
 }
 function sceneTexts(scene) {
   return sceneObjects(scene).filter((o) => o.type === 'text');
+}
+function sceneDrawings(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'drawing');
 }
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
@@ -162,6 +174,16 @@ let measureDrag = null; // in-flight draw gesture, or null when idle
 const textTool = normalizeText({});
 let textDrag = null; // in-flight drag-to-create box (Text tool), or null when idle
 let textEdit = null; // the live inline Text editor session, or null when idle
+// The Drawing tool's view-local settings — the stroke colour and Scene-Space
+// thickness the next stroke takes (normalizeDrawing({}) seeds the core's
+// defaults, the textTool idiom) — and the current drawing pass: every stroke
+// joins the pass's Drawing Object until the DM switches tool or changes
+// colour/thickness, which nulls the pass so the next stroke starts a fresh
+// Drawing (ticket 05). The pass carries its own client-minted id and stroke
+// run, so a quick second stroke can join before the first's echo arrives.
+const drawTool = normalizeDrawing({});
+let drawPass = null; // { id, strokes, seen } — the open pass, or null → new pass
+let drawDrag = null; // in-flight freehand stroke, or null when idle
 // Pings are ephemeral too (never persisted, never in server state), but unlike
 // Measurements they're fire-and-forget: the DM drops one, it rings for a couple of
 // seconds on both screens (always shared), then it auto-expires. `pings` holds the
@@ -299,6 +321,7 @@ function reconcileEditing() {
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
   commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
+  drawPass = null; // a drawing pass belongs to the Scene it was drawn on
   editingSceneId = sceneId;
   clearSelection();
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
@@ -444,6 +467,11 @@ function objectStackLayers(scene, campaign) {
         if (o.visible === false && !(isSelectTool() || isTextTool())) return '';
         return textLayerSvg(scene.background, o);
       }
+      if (o.type === 'drawing') {
+        // The same ghost rule as a Text: Select or the Drawing tool keeps it findable.
+        if (o.visible === false && !(isSelectTool() || isDrawTool())) return '';
+        return drawingLayerSvg(scene.background, o);
+      }
       if (o.type === 'overlay') {
         if (!o.visible && !editing) return '';
         const p = rectPercents(o, scene.background);
@@ -486,6 +514,63 @@ function textLayerSvg(bg, t) {
   return `
     <svg class="text-layer" data-object-svg="${t.id}" viewBox="0 0 ${bg.w} ${bg.h}"
          preserveAspectRatio="none" aria-hidden="true">${textLayerContent(t)}</svg>`;
+}
+
+// One Drawing's layer contents: the shared SVG markup tagged with the
+// selection / hidden-ghost / DM-only classes (a DM-only Drawing dims like an
+// overlay — its stroke colour is the DM's own choice, so it never recolours
+// like a Measurement). Shared by the full render and the in-place repaint
+// during a drag.
+function drawingLayerContent(d) {
+  const extra = [
+    selection.has(d.id) ? 'is-selected' : '',
+    d.visible === false ? 'is-hidden' : '',
+    !d.shared ? 'is-dm-only' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return drawingSvg(d, extra);
+}
+
+// A Drawing rendered as its own Scene-Space SVG layer, so it sits at its
+// Object's slot in the stack like a Text (ADR-0007).
+function drawingLayerSvg(bg, d) {
+  return `
+    <svg class="drawing-layer" data-object-svg="${d.id}" viewBox="0 0 ${bg.w} ${bg.h}"
+         preserveAspectRatio="none" aria-hidden="true">${drawingLayerContent(d)}</svg>`;
+}
+
+// The edit surface for Drawings, mirroring the Text frames: a transparent
+// frame over each Drawing's padded stroke box, grabbed to move, with corner
+// handles that scale the whole path — thickness included — uniformly (single
+// pick only; no side handles, a Drawing has no independent axes). Only
+// rendered under the Select tool; a locked Drawing's frame is pointer-inert (CSS).
+function drawingEditLayer(scene) {
+  const single = singleSelected();
+  return sceneDrawings(scene)
+    .map((d) => {
+      const p = rectPercents(drawingRect(d), scene.background);
+      const spin = d.rotation ? `;transform:rotate(${d.rotation}deg)` : '';
+      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}`;
+      const selected = selection.has(d.id);
+      const handles =
+        selected && single?.id === d.id && !d.locked
+          ? ['nw', 'ne', 'sw', 'se'].map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`).join('')
+          : '';
+      return `<div class="overlay-frame drawing-frame${selected ? ' is-selected' : ''}${d.visible ? '' : ' is-hidden'}${d.locked ? ' is-locked' : ''}"
+                data-drawing-frame="${d.id}" style="${style}">${handles}</div>`;
+    })
+    .join('');
+}
+
+// The in-progress stroke, previewed on its own topmost layer until the release
+// commits it to the pass's Drawing (ticket 05). Only present while the Drawing
+// tool is open, so there is always a surface to paint the drag into.
+function drawPreviewLayer(bg) {
+  if (!isDrawTool()) return '';
+  return `
+    <svg class="drawing-layer" data-draw-preview viewBox="0 0 ${bg.w} ${bg.h}"
+         preserveAspectRatio="none" aria-hidden="true"></svg>`;
 }
 
 // The edit surface for Texts, mirroring the overlay frames: a transparent frame
@@ -620,6 +705,10 @@ function rotationPivot(o) {
     const r = textRect(o); // the wrap box with its derived (auto-fit) height
     return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
   }
+  if (o.type === 'drawing') {
+    const r = drawingRect(o); // the strokes' padded box
+    return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+  }
   if (o.shape === 'square') {
     const { x, y, side } = squareLocalRect(o);
     return { x: x + side / 2, y: y + side / 2 };
@@ -633,13 +722,15 @@ function rotationPivot(o) {
 // and the angle it turns to. Shared by the render and the live drag updates so
 // the chrome can never sit anywhere the next render wouldn't put it.
 function rotationArmPlacement(o, bg) {
-  if (o.type === 'overlay' || o.type === 'text' || o.shape === 'square') {
+  if (o.type === 'overlay' || o.type === 'text' || o.type === 'drawing' || o.shape === 'square') {
     const rect =
       o.type === 'overlay'
         ? { x: o.x, y: o.y, w: o.w, h: o.h }
         : o.type === 'text'
           ? textRect(o)
-          : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
+          : o.type === 'drawing'
+            ? drawingRect(o)
+            : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
     const p = rectPercents(rect, bg);
     return { style: { left: p.left, top: p.top, width: p.width, height: p.height }, deg: o.rotation ?? 0 };
   }
@@ -697,7 +788,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit) return;
+  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -724,6 +815,7 @@ function renderStage() {
     const drawingMeasure = isMeasureTool();
     const dropping = activeTool === 'ping';
     const placingText = isTextTool();
+    const freehandDrawing = isDrawTool();
     // The layer cake (DESIGN.md): background → grid → the Object stack with the
     // Fog canvas at its marker's slot → the draw preview → pings → the Camera
     // frame. The grid sits directly on the map — content covers it, fog swallows
@@ -732,15 +824,17 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
+          ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
+          ${editingOverlays ? drawingEditLayer(scene) : ''}
           ${editingOverlays ? measureHandleLayer(scene) : ''}
           ${editingOverlays ? selectionLayer(scene) : ''}
         </div>
@@ -845,6 +939,7 @@ function contextSection(scene, campaign) {
   if (isFogTool()) return fogBody(scene);
   if (isMeasureTool()) return measureBody(scene);
   if (isTextTool()) return textBody(scene);
+  if (isDrawTool()) return drawBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
@@ -856,7 +951,9 @@ function contextSection(scene, campaign) {
         ? overlaySelectionBody(scene, campaign)
         : picked[0].type === 'text'
           ? textSelectionBody()
-          : measureSelectionBody(scene);
+          : picked[0].type === 'drawing'
+            ? drawingSelectionBody()
+            : measureSelectionBody(scene);
     }
   }
   return '';
@@ -1010,10 +1107,19 @@ function objectRowHtml({ entry }, scene, campaign) {
       ? `<span class="obj-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')"></span>`
       : o.type === 'text'
         ? `<span class="obj-glyph" aria-hidden="true">${ICON_TYPE}</span>`
-        : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+        : o.type === 'drawing'
+          ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
+          : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
   // A Text row is named by its words (the vector-tool idiom), clipped to fit.
   const textName = o.type === 'text' ? (o.text.length > 18 ? `${o.text.slice(0, 18)}…` : o.text) : '';
-  const name = o.type === 'overlay' ? 'Overlay' : o.type === 'text' ? esc(textName || 'Text') : shapeLabel(o.shape);
+  const name =
+    o.type === 'overlay'
+      ? 'Overlay'
+      : o.type === 'text'
+        ? esc(textName || 'Text')
+        : o.type === 'drawing'
+          ? 'Drawing'
+          : shapeLabel(o.shape);
   return `
     <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
@@ -1096,7 +1202,15 @@ function multiSelectionBody(picked) {
   const types = new Set(picked.map((o) => o.type));
   const sameType = types.size === 1 ? [...types][0] : null;
   const label = sameType
-    ? `${picked.length} ${sameType === 'overlay' ? 'overlays' : sameType === 'text' ? 'texts' : 'measurements'}`
+    ? `${picked.length} ${
+        sameType === 'overlay'
+          ? 'overlays'
+          : sameType === 'text'
+            ? 'texts'
+            : sameType === 'drawing'
+              ? 'drawings'
+              : 'measurements'
+      }`
     : `${picked.length} objects`;
   const allVisible = picked.every((o) => o.visible !== false);
   const allShared = picked.every((o) => o.shared);
@@ -1353,6 +1467,8 @@ const ICON_CLOUD_FILLED =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
 const ICON_TYPE =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>';
+const ICON_PEN =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
 // Select has no button: it's the implicit neutral state the bar returns to when
 // the active tool is clicked again (or V is pressed) — no tab reads as selected.
 const TOOLS = [
@@ -1364,6 +1480,9 @@ const TOOLS = [
   { id: 'circle', label: 'Circle', key: 'O', icon: '◯', group: 'measure' },
   { id: 'square', label: 'Square', key: 'Q', icon: '▢', group: 'measure' },
   { id: 'text', label: 'Text', key: 'T', icon: ICON_TYPE, group: 'text' },
+  // Draw shares Text's toolbar group — the two annotation tools sit together
+  // with no separator between them.
+  { id: 'draw', label: 'Draw', key: 'D', icon: ICON_PEN, group: 'text' },
   { id: 'ping', label: 'Ping', key: 'P', icon: '◎', group: 'ping' },
 ];
 
@@ -1384,6 +1503,9 @@ const isMeasureTool = () => toolGroup(activeTool) === 'measure';
 // The Text tool: drag a box on the map to place a Text and type straight into
 // it; press an existing Text to re-open its words (ticket 04).
 const isTextTool = () => activeTool === 'text';
+// The Drawing tool: freehand strokes on the map, each joining the current
+// drawing pass's Object (ticket 05).
+const isDrawTool = () => activeTool === 'draw';
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -1445,6 +1567,7 @@ function renderToolbar() {
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     commitTextEdit(); // switching tools commits an open inline Text edit
+    drawPass = null; // switching tools ends the drawing pass (ticket 05)
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
@@ -1458,6 +1581,12 @@ function setActiveTool(tool, { focusTab = false } = {}) {
       const grid = normalizeGrid(editingScene()?.scene.grid);
       textTool.size = Math.max(6, Math.round(feetToPixels(grid, 5)));
       textTool.w = textTool.size * 8;
+    }
+    if (tool === 'draw') {
+      // Seed the marker width from the Scene's grid — about an eighth of a
+      // 5-ft cell reads as a felt-tip on any map size (the Text seeding idiom).
+      const grid = normalizeGrid(editingScene()?.scene.grid);
+      drawTool.thickness = Math.max(2, Math.round(feetToPixels(grid, 5) / 8));
     }
     // Tool and selection are mutually exclusive (DESIGN.md): opening a
     // creation/brush tool drops any picked Object (and the Camera), so the
@@ -1659,6 +1788,10 @@ inspectorEl.addEventListener('input', (e) => {
     // under the pointer while the echoes repaint the stage.
     gridSliding = true;
     scheduleTextSetting(sl.dataset.hsl === 'text-fill' ? { fill: hex } : { outlineColor: hex });
+  } else if (sl.dataset.hsl === 'draw') {
+    // Streams live to a selected Drawing, like a Text's fill.
+    gridSliding = true;
+    scheduleDrawSetting({ color: hex });
   }
 });
 inspectorEl.addEventListener('change', (e) => {
@@ -1868,6 +2001,92 @@ inspectorEl.addEventListener('input', (e) => {
   scheduleTextSetting({ opacity: Number(range.value) / 100 });
 });
 
+// The Drawing settings, shared by the tool panel (the next stroke's look) and
+// the selection panel (the picked Drawing's look): stroke colour (the swatch
+// picker, the app's colour paradigm) and Scene-Space thickness.
+function drawFormatFields(d) {
+  return `
+    ${swatchPicker('Stroke colour', 'draw', d.color)}
+    ${pxRange('draw-thickness', 'Thickness', 'thickness', Math.round(d.thickness), 1, 100, { attr: 'draw-range', unit: 'px' })}`;
+}
+
+// The Drawing tool panel: the look the next stroke takes (view-local until a
+// stroke is committed), over the map gesture explainer.
+function drawBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">The <b>Draw</b> tool is active — drag on the map to draw freehand strokes. Strokes join one Drawing until you switch tool or change colour or thickness.</p>
+      ${drawFormatFields(normalizeDrawing(drawTool))}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'New Drawings start DM-only — share one from its row in the list below when it’s ready.'
+          : 'Add a background first — Drawings are drawn on the map.'
+      }</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Drawing: the same stroke fields, applied
+// to it live, plus delete. Show/hide, sharing, lock and z-order live on its
+// object-list row like every other Object.
+function drawingSelectionBody() {
+  const d = singleSelected();
+  if (d?.type !== 'drawing') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">Drawing</span>
+        ${d.shared ? '<span class="chip chip--live sel-chip">Shared</span>' : '<span class="chip chip--dm sel-chip">DM-only</span>'}
+      </div>
+      <p class="insp-sub">Drag it on the map to move it; its corner handles scale the whole path, thickness and all.</p>
+      ${drawFormatFields(d)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${d.id}">Delete drawing</button>
+    </div>`;
+}
+
+// Route a stroke-setting change: the tool's defaults always follow (the next stroke
+// inherits the last look) and the change ends the current pass — a new colour
+// or thickness starts a new Drawing (ticket 05). A selected Drawing is patched
+// live instead (object/update; the echo repaints both windows).
+function applyDrawSetting(patch) {
+  Object.assign(drawTool, patch);
+  drawPass = null;
+  const o = singleSelected();
+  if (o?.type === 'drawing') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// rAF-coalesce the thickness range's stream, like the Text ranges.
+let drawSendScheduled = false;
+let pendingDrawPatch = null;
+function scheduleDrawSetting(patch) {
+  pendingDrawPatch = { ...pendingDrawPatch, ...patch };
+  if (drawSendScheduled) return;
+  drawSendScheduled = true;
+  requestAnimationFrame(() => {
+    drawSendScheduled = false;
+    const p = pendingDrawPatch;
+    pendingDrawPatch = null;
+    if (p) applyDrawSetting(p);
+  });
+}
+
+// The thickness range streams live (readout in place, rAF-coalesced) while the
+// sliding guard holds the panel steady under the pointer; the final value
+// commits on change.
+inspectorEl.addEventListener('input', (e) => {
+  const range = e.target.closest('[data-draw-range]');
+  if (!range) return;
+  gridSliding = true;
+  const readout = inspectorEl.querySelector('[data-readout="thickness"]');
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} px`;
+  scheduleDrawSetting({ thickness: Number(range.value) });
+});
+inspectorEl.addEventListener('change', (e) => {
+  const range = e.target.closest('[data-draw-range]');
+  if (!range) return;
+  applyDrawSetting({ thickness: Number(range.value) });
+  gridSliding = false;
+});
+
 // The Ping inspector: there's nothing to configure — a Ping is always shared and
 // always the same expanding ring (spec, story 58). The panel just explains the
 // gesture; dropping one on the stage is the whole interaction. Like Measure it
@@ -1912,6 +2131,10 @@ const SWATCH_CONSUMERS = {
   'text-outline': {
     get: () => (singleSelected()?.type === 'text' ? singleSelected().outlineColor : textTool.outlineColor),
     set: (hex) => applyTextSetting({ outlineColor: hex }),
+  },
+  draw: {
+    get: () => (singleSelected()?.type === 'drawing' ? singleSelected().color : drawTool.color),
+    set: (hex) => applyDrawSetting({ color: hex }),
   },
 };
 
@@ -2851,7 +3074,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   const frameEl = e.target.closest('.overlay-frame');
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
   const hit = frameEl
-    ? findObject(frameEl.dataset.overlay ?? frameEl.dataset.textFrame)
+    ? findObject(frameEl.dataset.overlay ?? frameEl.dataset.textFrame ?? frameEl.dataset.drawingFrame)
     : objectAtPoint(e.clientX, e.clientY);
 
   if (!hit) {
@@ -2873,6 +3096,10 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   if (handle && hit.type === 'text' && singleSelected()?.id === hit.id) {
     beginTextScale(e, rect, scene, hit, handle);
+    return;
+  }
+  if (handle && hit.type === 'drawing' && singleSelected()?.id === hit.id) {
+    beginDrawingScale(e, rect, scene, hit, handle);
     return;
   }
   if (hit.type === 'text' && isTextDoublePress(e, hit)) {
@@ -2949,6 +3176,35 @@ function beginTextScale(e, rect, scene, t, handle) {
   window.addEventListener('pointerup', onObjUp, { once: true });
 }
 
+// Resize the single selected Drawing from a corner handle, through the shared
+// drawing core: one uniform scale for path and thickness alike (the inspector
+// Thickness follows live). A rotated Drawing measures the drag in its own
+// (unrotated) frame, like an overlay.
+function beginDrawingScale(e, rect, scene, dObj, handle) {
+  objDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    canvas: rect,
+    handle,
+    rotation: dObj.rotation ?? 0,
+    startX: e.clientX,
+    startY: e.clientY,
+    items: [
+      {
+        id: dObj.id,
+        type: 'drawing',
+        startD: { ...dObj },
+        d: { ...dObj },
+        frame: stageEl.querySelector(`.drawing-frame[data-drawing-frame="${cssId(dObj.id)}"]`),
+      },
+    ],
+  };
+  objDrag.items[0].frame?.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onObjMove);
+  window.addEventListener('pointerup', onObjUp, { once: true });
+}
+
 // Drag the whole selection together: every unlocked member translates by the
 // same Scene-Space delta (group move — resize stays single-object).
 function beginGroupMove(e, scene) {
@@ -2983,13 +3239,21 @@ function beginGroupMove(e, scene) {
               t: { ...o },
               frame: stageEl.querySelector(`.text-frame[data-text-frame="${cssId(o.id)}"]`),
             }
-          : {
-              id: o.id,
-              type: 'measurement',
-              m: { ...o },
-              startOrigin: { ...o.origin },
-              startEnd: { ...o.end },
-            },
+          : o.type === 'drawing'
+            ? {
+                id: o.id,
+                type: 'drawing',
+                startD: { ...o },
+                d: { ...o },
+                frame: stageEl.querySelector(`.drawing-frame[data-drawing-frame="${cssId(o.id)}"]`),
+              }
+            : {
+                id: o.id,
+                type: 'measurement',
+                m: { ...o },
+                startOrigin: { ...o.origin },
+                startEnd: { ...o.end },
+              },
     ),
   };
   canvas.setPointerCapture?.(e.pointerId);
@@ -3014,6 +3278,13 @@ function onObjMove(e) {
       paintObjItem(item);
       paintObjectChrome(item.t, d.scene);
       paintTextSizeReadout(item.t);
+    } else if (item.type === 'drawing') {
+      // One uniform scale for the whole path, thickness riding along (the
+      // shared drawing core owns the math); the Thickness readout follows live.
+      item.d = { ...item.startD, ...resizeDrawing(item.startD, d.handle, local.x, local.y) };
+      paintObjItem(item);
+      paintObjectChrome(item.d, d.scene);
+      paintDrawThicknessReadout(item.d);
     } else {
       item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
       if (e.shiftKey) item.rect = snapOverlayScale(d, item); // Shift locks the size to the Grid
@@ -3031,7 +3302,9 @@ function onObjMove(e) {
           ? { x: ref.startRect.x, y: ref.startRect.y }
           : ref.type === 'text'
             ? { x: ref.startT.x, y: ref.startT.y }
-            : ref.startOrigin;
+            : ref.type === 'drawing'
+              ? (({ x, y }) => ({ x, y }))(drawingRect(ref.startD))
+              : ref.startOrigin;
       const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy });
       dx = snapped.x - base.x;
       dy = snapped.y - base.y;
@@ -3041,6 +3314,8 @@ function onObjMove(e) {
         item.rect = moveOverlay(item.startRect, dx, dy);
       } else if (item.type === 'text') {
         item.t = { ...item.startT, x: item.startT.x + dx, y: item.startT.y + dy };
+      } else if (item.type === 'drawing') {
+        item.d = { ...item.startD, ...translateDrawing(item.startD, dx, dy) };
       } else {
         item.m = {
           ...item.m,
@@ -3054,7 +3329,13 @@ function onObjMove(e) {
     if (d.items.length === 1) {
       const it = d.items[0];
       paintObjectChrome(
-        it.type === 'overlay' ? { type: 'overlay', ...it.rect, rotation: it.rotation } : it.type === 'text' ? it.t : it.m,
+        it.type === 'overlay'
+          ? { type: 'overlay', ...it.rect, rotation: it.rotation }
+          : it.type === 'text'
+            ? it.t
+            : it.type === 'drawing'
+              ? it.d
+              : it.m,
         d.scene,
       );
     }
@@ -3093,6 +3374,9 @@ function paintObjItem(item) {
   } else if (item.type === 'text') {
     paintTextObject(item.id, item.t);
     if (item.frame) Object.assign(item.frame.style, rectPercents(textRect(item.t), objDrag.scene));
+  } else if (item.type === 'drawing') {
+    paintDrawingObject(item.id, item.d);
+    if (item.frame) Object.assign(item.frame.style, rectPercents(drawingRect(item.d), objDrag.scene));
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -3114,7 +3398,9 @@ function sendObjDrag() {
         ? item.rect
         : item.type === 'text'
           ? { x: item.t.x, y: item.t.y, w: item.t.w, size: item.t.size }
-          : { origin: item.m.origin, end: item.m.end };
+          : item.type === 'drawing'
+            ? { strokes: item.d.strokes, thickness: item.d.thickness }
+            : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
   }
 }
@@ -3216,6 +3502,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     ovRect: o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : null,
     m: o.type === 'measurement' ? { ...o } : null,
     t: o.type === 'text' ? { ...o } : null,
+    dr: o.type === 'drawing' ? { ...o } : null,
     patch: null,
   };
   e.preventDefault();
@@ -3259,6 +3546,12 @@ function onRotMove(e) {
       if (frame) frame.style.transform = rotation ? `rotate(${rotation}deg)` : '';
       live = d.t;
       paintTextObject(d.id, d.t);
+    } else if (d.type === 'drawing') {
+      d.dr = { ...d.dr, rotation };
+      const frame = stageEl.querySelector(`.drawing-frame[data-drawing-frame="${cssId(d.id)}"]`);
+      if (frame) frame.style.transform = rotation ? `rotate(${rotation}deg)` : '';
+      live = d.dr;
+      paintDrawingObject(d.id, d.dr);
     } else {
       d.m = { ...d.m, rotation };
       live = d.m;
@@ -3575,15 +3868,15 @@ function paintMeasureObject(id, m) {
   );
 }
 
-// The topmost unlocked Measurement or Text directly under the pointer. Uses
+// The topmost unlocked Measurement, Text or Drawing directly under the pointer. Uses
 // elementsFromPoint so a shape beneath the Camera frame is still found
 // (the frame paints over it); locked ones pass the click through to the next
 // shape beneath — they're pickable only via their list row (ticket 03).
 function objectAtPoint(clientX, clientY) {
   const scene = editingScene()?.scene;
   for (const el of document.elementsFromPoint(clientX, clientY)) {
-    const tagged = el.closest?.('[data-measure-id], [data-text-id]');
-    const id = tagged?.dataset.measureId || tagged?.dataset.textId;
+    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id]');
+    const id = tagged?.dataset.measureId || tagged?.dataset.textId || tagged?.dataset.drawingId;
     if (!id) continue;
     const o = sceneObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
     if (o && !o.locked) return o;
@@ -3988,6 +4281,122 @@ function isTextDoublePress(e, hit) {
     : { id: hit.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
   return again;
 }
+
+// --- drawings ----------------------------------------------------------------
+
+// The Drawing tool (ticket 05): press on the map and drag to draw a freehand
+// stroke. The raw pointer trail paints live into the preview layer; the
+// release simplifies it (RDP, through the shared core) and commits it to the
+// pass's Drawing — the first stroke of a pass is an object/add carrying a
+// client-minted id, every later stroke an object/update appending to the run.
+// The pass ends (the next stroke starts a fresh Drawing) on tool switch,
+// colour/thickness change, or Scene change.
+
+// Repaint one Drawing's own stack layer in place during a drag — renderStage
+// bows out while objDrag/rotDrag is set, like the other live gestures.
+function paintDrawingObject(id, d) {
+  const layer = stageEl.querySelector(`[data-object-svg="${cssId(id)}"]`);
+  if (layer) layer.innerHTML = drawingLayerContent(d);
+}
+
+// The inspector's Thickness readout follows a corner drag live, like the
+// Text's Size field.
+function paintDrawThicknessReadout(d) {
+  const range = inspectorEl.querySelector('[data-draw-range]');
+  if (range) range.value = String(Math.round(d.thickness));
+  const readout = inspectorEl.querySelector('[data-readout="thickness"]');
+  if (readout) readout.textContent = `${Math.round(d.thickness)} px`;
+}
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isDrawTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a stroke
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface draws
+  }
+  e.preventDefault();
+  drawDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    rect,
+    points: [scenePoint(rect, scene.background, e.clientX, e.clientY)],
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onDrawMove);
+  window.addEventListener('pointerup', onDrawUp, { once: true });
+});
+
+function onDrawMove(e) {
+  const d = drawDrag;
+  if (!d) return;
+  d.points.push(scenePoint(d.rect, d.scene, e.clientX, e.clientY));
+  // The raw trail previews live — smoothing and simplify land on commit.
+  const layer = stageEl.querySelector('[data-draw-preview]');
+  if (layer) {
+    layer.innerHTML = drawingSvg({ strokes: [d.points], color: drawTool.color, thickness: drawTool.thickness });
+  }
+}
+
+function onDrawUp() {
+  window.removeEventListener('pointermove', onDrawMove);
+  const d = drawDrag;
+  drawDrag = null;
+  if (!d) return;
+  // Simplify before persisting (ticket 05): tolerance rides the thickness, so
+  // a fat marker sheds more points than a fine pen. A stroke that never really
+  // moved commits nothing, like a zero-size Measurement.
+  const stroke = simplifyStroke(d.points, Math.max(0.75, drawTool.thickness / 6));
+  if (stroke.length >= 2) commitDrawStroke(d.sceneId, stroke);
+  render(); // rebuild the stage cleanly now the stroke is done
+}
+
+// Commit one simplified stroke. The pass keeps its own stroke run, so joining
+// never depends on the previous stroke's echo having arrived (the messages
+// are ordered on the socket — the add always applies before the updates). A
+// pass whose Drawing has been seen in state and then vanished was deleted (by
+// this window's panel or another DM window), so the next stroke starts fresh.
+function commitDrawStroke(sceneId, stroke) {
+  if (drawPass) {
+    if (findObject(drawPass.id)) drawPass.seen = true;
+    else if (drawPass.seen) drawPass = null;
+  }
+  if (drawPass) {
+    drawPass.strokes = [...drawPass.strokes, stroke];
+    sync.send({
+      type: 'object/update',
+      id: sceneId,
+      objectId: drawPass.id,
+      patch: { strokes: drawPass.strokes },
+    });
+    return;
+  }
+  drawPass = { id: crypto.randomUUID(), strokes: [stroke], seen: false };
+  sync.send({
+    type: 'object/add',
+    id: sceneId,
+    object: {
+      type: 'drawing',
+      id: drawPass.id,
+      strokes: drawPass.strokes,
+      color: drawTool.color,
+      thickness: drawTool.thickness,
+    },
+  });
+}
+
+// Escape cancels an in-progress stroke, dropping the preview without committing.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && drawDrag) {
+    window.removeEventListener('pointermove', onDrawMove);
+    drawDrag = null;
+    render();
+  }
+});
 
 // --- pings -----------------------------------------------------------------
 

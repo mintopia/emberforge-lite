@@ -13,12 +13,12 @@ Seam A.
 
 **Blocked by:** 04 (shares the tool/creation + selection patterns; independent of Text otherwise).
 
-**Status:** todo
+**Status:** done
 
-- [ ] Drawing tool: freehand capture → smoothed, simplified SVG path(s).
-- [ ] One Object per pass; new pass on tool switch or colour/thickness change.
-- [ ] Context panel: stroke colour (picker) + thickness (Scene-Space range).
-- [ ] Select → outline + handles; resize scales the path incl. thickness.
-- [ ] Two-axis rendering honoured (DM-only ⇒ semi-opaque); new Drawing defaults not-shared.
-- [ ] `drawing.js` Seam-A core + tests (simplify, bounding box, scale).
-- [ ] `node --test` green.
+- [x] Drawing tool: freehand capture → smoothed, simplified SVG path(s).
+- [x] One Object per pass; new pass on tool switch or colour/thickness change.
+- [x] Context panel: stroke colour (picker) + thickness (Scene-Space range).
+- [x] Select → outline + handles; resize scales the path incl. thickness.
+- [x] Two-axis rendering honoured (DM-only ⇒ semi-opaque); new Drawing defaults not-shared.
+- [x] `drawing.js` Seam-A core + tests (simplify, bounding box, scale).
+- [x] `node --test` green.

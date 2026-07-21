@@ -1858,6 +1858,62 @@ body.viewer {
   border-color: var(--border-strong);
 }
 
+/* --- Drawing Objects (ticket 05) --------------------------------------------- */
+
+/* Each Drawing renders as its own Scene-Space SVG layer at its Object's slot
+   in the stack, like a Text. The layer never eats pointer events; the strokes
+   themselves opt in under Select below. The in-progress stroke preview shares
+   this class (it stays inert — the map beneath keeps the gesture). */
+.drawing-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* Two-axis rendering: a hidden Drawing is a faded ghost while a tool that
+   could re-show it is open; a DM-only one dims like an overlay — its stroke
+   colour is the DM's own choice, so it never recolours the way a Measurement
+   does. Hidden wins over DM-only, so a ghost never brightens. */
+.drawing-object.is-hidden {
+  opacity: 0.28;
+}
+.drawing-object.is-dm-only:not(.is-hidden) {
+  opacity: 0.55;
+}
+
+/* Under Select the strokes are clickable (pick/move) — elementsFromPoint needs
+   them to take the pointer so a Drawing under the Camera frame is found. */
+.scene-canvas.is-select .drawing-object {
+  pointer-events: auto;
+  cursor: move;
+}
+
+/* The Drawing tool: the whole map is the drawing surface, so the Camera frame
+   steps aside (like Fog and Measure) and the cursor reads as a pen — the
+   toolbar's pen glyph, parchment over a dark keyline so it stays visible on
+   any map, its hotspot at the nib (bottom-left). Crosshair is the fallback. */
+.scene-canvas.is-draw-edit {
+  cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='24' height='24'><path d='M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z' fill='none' stroke='%23171310' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/><path d='M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z' fill='none' stroke='%23f2e9d8' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>")
+      2 22,
+    crosshair;
+  touch-action: none;
+}
+.scene-canvas.is-draw-edit .camera {
+  pointer-events: none;
+}
+
+/* A Drawing's edit frame shows no resting bound — the strokes themselves mark
+   where it sits (the Text-frame idiom). It surfaces on hover and glows when
+   selected (the shared .overlay-frame.is-selected rule). */
+.drawing-frame:not(.is-selected) {
+  border-color: transparent;
+}
+.drawing-frame:not(.is-selected):hover {
+  border-color: var(--border-strong);
+}
+
 /* The inline Text editor: a transparent textarea inside the scene canvas —
    it inherits the stage transform, so it pans/zooms with the map — styled by
    the client from the Text's own formatting, so typing looks like the render.

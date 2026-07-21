@@ -28,6 +28,7 @@
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
       import { measurementSvg, measurementCellsSvg } from "./measure.js";
       import { textSvg } from "./text.js";
+      import { drawingSvg } from "./drawing.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
 
       const stageEl = document.getElementById("stage");
@@ -116,6 +117,11 @@
                 // The same wrap and layout the DM View renders (the shared
                 // core), so the players read exactly the DM's lines.
                 return textSvg(o);
+              }
+              if (o.type === "drawing") {
+                // The same smoothed paths the DM View paints (the shared
+                // core), so the players see exactly the DM's strokes.
+                return drawingSvg(o);
               }
               return "";
             })

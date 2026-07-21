@@ -102,7 +102,7 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing']);
 });
 
 test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {
@@ -128,6 +128,23 @@ test('a text Object keeps its words, box and formatting through the gate (ticket
   assert.equal(t.shared, true);
   assert.equal(t.visible, true);
   assert.equal(t.locked, false);
+});
+
+test('a drawing Object keeps its strokes and style through the gate (ticket 05)', () => {
+  const d = normalizeObject({
+    id: 'd1',
+    type: 'drawing',
+    strokes: [[{ x: 0, y: 0 }, { x: 50, y: 20 }]],
+    color: '#aabbcc',
+    thickness: 8,
+    rotation: 45,
+  });
+  assert.equal(d.type, 'drawing');
+  assert.deepEqual(d.strokes, [[{ x: 0, y: 0 }, { x: 50, y: 20 }]]);
+  assert.deepEqual([d.color, d.thickness, d.rotation], ['#aabbcc', 8, 45]);
+  assert.equal(d.shared, false, 'a new Drawing defaults not-shared');
+  assert.equal(d.visible, true);
+  assert.equal(d.locked, false);
 });
 
 // --- the Fog layer marker ----------------------------------------------------

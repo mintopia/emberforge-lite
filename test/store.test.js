@@ -632,6 +632,87 @@ test('updating a Text edits its words, box and formatting through the gate', () 
   assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
 });
 
+function addDrawing(store, sceneId, d = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: {
+      type: 'drawing',
+      strokes: [[{ x: 10, y: 10 }, { x: 60, y: 40 }]],
+      color: '#aabbcc',
+      thickness: 8,
+      ...d,
+    },
+  });
+}
+
+// A pass id in the one shape the store accepts from a client (crypto.randomUUID).
+const PASS_ID = '6f1b0c3a-4b2d-4e5f-8a9b-0c1d2e3f4a5b';
+
+test('a committed Drawing persists on top of the stack with the client id (ticket 05)', () => {
+  const store = storeWithBackground();
+  const state = addDrawing(store, 'id2', { id: PASS_ID });
+  const objects = state.campaigns[0].scenes[0].objects;
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['fog', 'drawing'],
+    'a Drawing lands above Fog, like the other annotations',
+  );
+  const d = objects[1];
+  assert.equal(d.id, PASS_ID, 'the client-minted pass id is kept, so later strokes can join it');
+  assert.deepEqual(d.strokes, [[{ x: 10, y: 10 }, { x: 60, y: 40 }]]);
+  assert.deepEqual([d.color, d.thickness], ['#aabbcc', 8]);
+  assert.equal(d.shared, false, 'a new Drawing defaults not-shared (compose, then reveal)');
+  assert.equal(d.visible, true);
+});
+
+test('a Drawing add refuses a taken or junk id, and refuses no strokes at all', () => {
+  const store = storeWithBackground();
+  addDrawing(store, 'id2', { id: PASS_ID });
+  const again = addDrawing(store, 'id2', { id: PASS_ID });
+  const ids = objectsOf(again).map((o) => o.id);
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[1], PASS_ID, 'a colliding id gets a fresh server id instead');
+  // Only the UUID shape the client mints is accepted — a free-form string
+  // would ride unescaped into both windows' markup.
+  const freeform = addDrawing(store, 'id2', { id: '"><img onerror=x>' });
+  assert.notEqual(objectsOf(freeform).at(-1).id, '"><img onerror=x>', 'a non-UUID id gets a server id');
+  const unnamed = addDrawing(store, 'id2', { id: 42 });
+  assert.ok(objectsOf(unnamed).at(-1).id, 'a non-string id gets a server id');
+
+  assert.equal(addDrawing(store, 'id2', { strokes: [] }), null, 'a strokeless Drawing is nothing');
+  assert.equal(addDrawing(store, 'id2', { strokes: [[{ x: 1, y: 1 }]] }), null, 'one point is not a stroke');
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'drawing' } }), null);
+});
+
+test('updating a Drawing replaces strokes and restyles through the gate', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addDrawing(store, 'id2'))[0].id;
+
+  // A second stroke of the pass arrives as the whole run.
+  const strokes = [
+    [{ x: 10, y: 10 }, { x: 60, y: 40 }],
+    [{ x: 0, y: 0 }, { x: 5, y: 5 }],
+  ];
+  const next = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { strokes, color: '#112233', thickness: 12 },
+  });
+  const d = objectsOf(next)[0];
+  assert.deepEqual(d.strokes, strokes);
+  assert.deepEqual([d.color, d.thickness], ['#112233', 12]);
+
+  // A patch may not erase every stroke — the client deletes the Object instead.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { strokes: [] } }), null);
+  // A non-numeric thickness never merges, so the patch changes nothing.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { thickness: 'thick' } }), null);
+
+  const spun = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { rotation: -90 } });
+  assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
+});
+
 test('updating opacity persists for Texts and overlays, clamped to 0..1', () => {
   const store = storeWithBackground();
   const tId = objectsOf(addText(store, 'id2'))[0].id;

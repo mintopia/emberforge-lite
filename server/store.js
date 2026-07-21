@@ -36,6 +36,9 @@ export function emptyLibrary() {
 // A user-saved palette colour is a plain 6-digit hex. Kept as a small validated
 // gate so a stray client message can't wedge junk into the persisted palette.
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+// The one shape a client-minted Object id may take (crypto.randomUUID) — a
+// free-form string would ride unescaped into both windows' markup.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function validHex(c) {
   return typeof c === 'string' && HEX_COLOR.test(c);
 }
@@ -398,6 +401,20 @@ export class Store {
           if (![desc.x, desc.y].every(Number.isFinite)) return null;
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'text' });
           at = objects.length;
+        } else if (desc.type === 'drawing') {
+          // A drawing pass appends strokes to one Object across several
+          // gestures, so the client mints the id — it must know it before the
+          // echo arrives (ticket 05). Accept it only in the shape the client
+          // mints (a UUID) and only when it's fresh; anything else gets a
+          // server id like the other types. Lands on top of the stack, like a
+          // drawn Measurement.
+          const id =
+            typeof desc.id === 'string' && UUID_PATTERN.test(desc.id) && !objects.some((o) => o.id === desc.id)
+              ? desc.id
+              : this.#newId();
+          object = normalizeObject({ ...desc, id, type: 'drawing' });
+          if (object.strokes.length === 0) return null; // a strokeless Drawing is nothing
+          at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
           if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
@@ -412,7 +429,7 @@ export class Store {
           });
           at = fogIndex(objects);
         } else {
-          return null; // text/drawing arrive with their own tickets
+          return null; // an unknown type is nothing
         }
         const nextObjects = objects.slice();
         nextObjects.splice(at, 0, object);
@@ -468,8 +485,20 @@ export class Store {
           // The empty-Text gate, like the zero-size one above: a patch may not
           // erase the words (the client deletes the Object instead).
           if (merged.text.trim() === '') return null;
+        } else if (current.type === 'drawing') {
+          // Strokes replace wholesale (a stroke commit sends the whole run —
+          // ticket 05); colour/thickness/rotation ride the same patch. Each is
+          // type-checked here, value-checked by the normalizeObject gate below.
+          if (Array.isArray(patch.strokes)) merged.strokes = patch.strokes;
+          for (const k of ['thickness', 'rotation']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          if (typeof patch.color === 'string') merged.color = patch.color;
         }
         const object = normalizeObject(merged);
+        // The strokeless gate, like the empty-Text one: a patch may not erase
+        // every stroke (the client deletes the Object instead).
+        if (object.type === 'drawing' && object.strokes.length === 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
         const nextObjects = objects.slice();
         nextObjects[oi] = object;

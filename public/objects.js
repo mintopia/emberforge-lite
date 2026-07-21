@@ -4,23 +4,25 @@
 // overlays[] → objects[] migration.
 //
 // A Scene's content is one ordered array of typed Objects (ADR-0007):
-//   { id, type: overlay|measurement, visible, shared, locked, …typeSpecific }
+//   { id, type: overlay|measurement|text|drawing, visible, shared, locked, …typeSpecific }
 // Array order is the z-order (earlier paints underneath). Every Object carries
 // two independent axes — `visible` (off ⇒ hidden on the DM View and the Viewer
 // alike) and `shared` (off ⇒ the Viewer never sees it) — plus `locked`, the
 // edit-time pin. This module owns those common fields; each type's geometry is
-// normalised by its own core (overlays.js, measure.js) behind the same Seam-A
-// contract (ADR-0005), so a new Object type is a new entry in the registry.
+// normalised by its own core (overlays.js, measure.js, text.js, drawing.js)
+// behind the same Seam-A contract (ADR-0005), so a new Object type is a new
+// entry in the registry.
 //
 // Fog is a layer in the same stack but not an Object (ADR-0008): the ordering
 // carries a single marker row `{ id: 'fog', type: 'fog' }` for its z-position.
 // Objects below the marker are occluded by fog on the Viewer, Objects above it
 // float over; the marker can only be re-ordered — never hidden, locked, shared
-// or removed. Text and Drawing join the registry in later tickets.
+// or removed.
 
 import { normalizeOverlay } from './overlays.js';
 import { normalizeMeasurement } from './measure.js';
 import { normalizeText } from './text.js';
+import { normalizeDrawing } from './drawing.js';
 
 export const FOG_LAYER_ID = 'fog';
 
@@ -67,6 +69,10 @@ const GEOMETRY = {
       rotation: g.rotation,
       opacity: g.opacity,
     };
+  },
+  drawing(o) {
+    const g = normalizeDrawing(o);
+    return { strokes: g.strokes, color: g.color, thickness: g.thickness, rotation: g.rotation };
   },
 };
 

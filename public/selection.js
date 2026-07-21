@@ -12,6 +12,7 @@
 import { isFogLayer } from './objects.js';
 import { measurementRegion, normalizeRotation, regionHitsRect, rotateAboutDeg } from './measure.js';
 import { textRect } from './text.js';
+import { drawingRect } from './drawing.js';
 
 // Snap an angle to the nearest `step`-degree increment, wrapped into [0, 360) —
 // what Shift does to the rotation grabber.
@@ -41,9 +42,11 @@ export function overlayCorners(o) {
 // overlay as its (possibly spun) rect.
 function objectRegion(o) {
   if (o.type === 'measurement') return measurementRegion(o);
-  // A Text is its wrap box with the derived (auto-fit) height — from here on it
-  // behaves exactly like an overlay's rect, spin included.
-  const r = o.type === 'text' ? { ...o, ...textRect(o) } : o;
+  // A Text is its wrap box with the derived (auto-fit) height, a Drawing its
+  // ink's padded box — from here on both behave exactly like an overlay's
+  // rect, spin included.
+  const r =
+    o.type === 'text' ? { ...o, ...textRect(o) } : o.type === 'drawing' ? { ...o, ...drawingRect(o) } : o;
   if (!r.rotation) {
     return { kind: 'rect', x: r.x, y: r.y, w: r.w, h: r.h, bbox: [r.x, r.y, r.x + r.w, r.y + r.h] };
   }
