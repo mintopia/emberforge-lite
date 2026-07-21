@@ -301,14 +301,13 @@ test('panning the Camera stores a moved, clamped 16:9 rect', () => {
   assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 800, y: 550, w: 800, h: 450 });
 });
 
-test('a distorted or oversized Camera is snapped back to 16:9 within Scene Space', () => {
+test('a distorted Camera is snapped to 16:9 and capped at the overscan limit', () => {
   const store = storeWithBackground();
   const state = store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: -100, y: -100, w: 99999, h: 12 } });
   const cam = state.campaigns[0].scenes[0].camera;
   assert.ok(Math.abs(cam.w / cam.h - 16 / 9) < 1e-9, 'clamped to 16:9');
-  assert.equal(cam.w, 1600, 'capped at the largest that fits');
-  assert.equal(cam.x, 0); // x:-100 clamped up to the left edge
-  assert.equal(cam.y, 0); // y:-100 clamped up to the top edge
+  // The frame may now zoom out past the Scene, capped at 3× the fitting width (1600).
+  assert.equal(cam.w, 4800, 'capped at the overscan limit');
 });
 
 test('setting the Camera on a backgroundless (or missing) scene is ignored', () => {
@@ -323,18 +322,19 @@ test('re-sending the same Camera is a no-op (no needless broadcast)', () => {
   assert.equal(store.apply({ type: 'scene/set-camera', id: 'id2', camera: cam }), null);
 });
 
-test('replacing the background with a smaller map re-clamps the saved Camera', () => {
+test('replacing the background re-clamps the saved Camera to the new Scene', () => {
   const store = storeWithBackground();
   drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 900, y: 500, w: 700, h: 393.75 } }]);
-  // Swap in a much smaller Scene Space; the old framing can't point off it.
+  // Swap in a much smaller Scene Space; the framing is re-clamped to it.
   const state = store.apply({
     type: 'scene/set-background',
     id: 'id2',
     background: { file: 'small.png', w: 640, h: 480, mime: 'image/png' },
   });
   const cam = state.campaigns[0].scenes[0].camera;
-  assert.ok(cam.x + cam.w <= 640 + 1e-9 && cam.y + cam.h <= 480 + 1e-9, 'inside the new Scene');
   assert.ok(Math.abs(cam.w / cam.h - 16 / 9) < 1e-9, 'still 16:9');
+  // Re-clamped against the new Scene: no wider than its overscan cap (3× the fit).
+  assert.ok(cam.w <= 640 * 3 + 1e-9, 'capped at the new Scene overscan');
 });
 
 test('duplicating a scene carries its Camera to the copy', () => {

@@ -21,14 +21,26 @@ export const VIEWER_ASPECT = 16 / 9;
 // nothing (the deepest zoom). Never larger than what the Scene can hold.
 const MIN_CAMERA_W = 120;
 
+// The Camera may zoom out past the Scene's edges (to letterbox a map in the Viewer)
+// up to this multiple of the fitting width — so the widest frame is 3× the largest
+// 16:9 that fits. Panning still keeps the whole Scene inside the frame (below).
+const MAX_OVERSCAN = 3;
+
 function clampNum(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
 }
 
 // The largest 16:9 Camera width that fits inside a Scene of (sw, sh): the full
-// width unless that would overflow vertically, in which case the height binds.
+// width unless that would overflow vertically, in which case the height binds. This
+// is the "100%" zoom reference and the default frame — the fit, not the outer cap.
 export function maxCameraWidth(sw, sh) {
   return Math.min(sw, sh * VIEWER_ASPECT);
+}
+
+// The widest 16:9 Camera the DM may pull to — bigger than the Scene, so they can
+// frame the map with margins in the Viewer.
+function outerCameraWidth(sw, sh) {
+  return maxCameraWidth(sw, sh) * MAX_OVERSCAN;
 }
 
 // The largest 16:9 Camera, centred — a Scene's Camera before the DM touches it.
@@ -42,12 +54,15 @@ export function defaultCamera(scene) {
 // minimum and no larger than fits, positioned wholly inside the Scene. Idempotent
 // — the single gate every produced Camera passes through.
 export function clampCamera(cam, scene) {
-  const maxW = maxCameraWidth(scene.w, scene.h);
+  const maxW = outerCameraWidth(scene.w, scene.h);
   const minW = Math.min(MIN_CAMERA_W, maxW);
   const w = clampNum(cam.w, minW, maxW);
   const h = w / VIEWER_ASPECT;
-  const x = clampNum(cam.x, 0, scene.w - w);
-  const y = clampNum(cam.y, 0, scene.h - h);
+  // Position: when the frame is smaller than the Scene it stays inside it (x in
+  // [0, sw-w]); when it's larger, the Scene stays inside the frame (x in [sw-w, 0]).
+  // One expression covers both — the bounds just swap sign as w crosses sw.
+  const x = clampNum(cam.x, Math.min(0, scene.w - w), Math.max(0, scene.w - w));
+  const y = clampNum(cam.y, Math.min(0, scene.h - h), Math.max(0, scene.h - h));
   return { x, y, w, h };
 }
 
@@ -84,7 +99,7 @@ export function resizeCamera(cam, handle, dx, dy, scene) {
   else if (handle.includes('w')) dW = -dx;
   else dW = (handle.includes('s') ? dy : -dy) * VIEWER_ASPECT;
 
-  const maxW = maxCameraWidth(scene.w, scene.h);
+  const maxW = outerCameraWidth(scene.w, scene.h);
   const minW = Math.min(MIN_CAMERA_W, maxW);
   const w = clampNum(cam.w + dW, minW, maxW);
   const h = w / VIEWER_ASPECT;

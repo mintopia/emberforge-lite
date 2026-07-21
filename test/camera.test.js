@@ -36,6 +36,15 @@ function assertInside(cam, scene) {
   assert.ok(cam.y + cam.h <= scene.h + 1e-9, 'bottom edge inside the Scene');
 }
 
+// An oversized (zoomed-out-past-the-Scene) Camera keeps the whole Scene framed.
+function assertContainsScene(cam, scene) {
+  assert.ok(cam.x <= 1e-9 && cam.y <= 1e-9, 'frame reaches the Scene top-left');
+  assert.ok(
+    cam.x + cam.w >= scene.w - 1e-9 && cam.y + cam.h >= scene.h - 1e-9,
+    'frame covers the whole Scene',
+  );
+}
+
 // --- Fitting the Scene ------------------------------------------------------
 
 test('maxCameraWidth is limited by the Scene width when the Scene is narrower than 16:9', () => {
@@ -82,11 +91,13 @@ test('clampCamera pulls an out-of-bounds Camera back inside the Scene', () => {
   assert.equal(cam.y, 550); // 1000 - 450
 });
 
-test('clampCamera caps the width at the largest that fits (zoom-out limit)', () => {
+test('clampCamera caps the width at the overscan limit (zoom out past the Scene)', () => {
   const cam = clampCamera({ x: 0, y: 0, w: 99999, h: 99999 }, MAP);
   assertAspect(cam);
-  assertInside(cam, MAP);
-  assert.equal(cam.w, maxCameraWidth(MAP.w, MAP.h));
+  // The frame may now exceed the Scene — capped at 3× the fitting width — but it
+  // still keeps the whole Scene framed.
+  assert.equal(cam.w, maxCameraWidth(MAP.w, MAP.h) * 3);
+  assertContainsScene(cam, MAP);
 });
 
 // --- Pan (move) --------------------------------------------------------------
@@ -135,12 +146,12 @@ test('resizing an edge handle drives width and derives height, staying 16:9', ()
   assert.equal(grown.h, 1000 / VIEWER_ASPECT);
 });
 
-test('resizing never exceeds the largest 16:9 that fits the Scene', () => {
+test('resizing can zoom out past the Scene, capped at the overscan limit', () => {
   const start = defaultCamera(MAP);
   const huge = resizeCamera(start, 'se', 5000, 0, MAP); // yank it way out
   assertAspect(huge);
-  assertInside(huge, MAP);
-  assert.equal(huge.w, maxCameraWidth(MAP.w, MAP.h));
+  assert.equal(huge.w, maxCameraWidth(MAP.w, MAP.h) * 3);
+  assertContainsScene(huge, MAP);
 });
 
 test('resizing clamps to a minimum size (deepest zoom) rather than collapsing', () => {
