@@ -698,19 +698,17 @@ body {
 .tool-bar .tool {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-2);
+  justify-content: center;
+  width: 34px;
   height: 32px;
-  padding: 0 var(--sp-3);
+  padding: 0;
   font: inherit;
-  font-size: var(--text-sm);
-  font-weight: 600;
   line-height: 1;
   color: var(--ink-muted);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--r-full);
+  border-radius: var(--r-md);
   cursor: pointer;
-  white-space: nowrap;
   transition:
     color var(--dur-fast) var(--ease-out),
     background var(--dur-fast) var(--ease-out),
@@ -718,7 +716,7 @@ body {
 }
 
 .tool-bar .tool-icon {
-  font-size: 15px;
+  font-size: 17px;
   line-height: 1;
 }
 
@@ -747,17 +745,6 @@ body {
   height: 20px;
   margin: 0 var(--sp-1);
   background: var(--border);
-}
-
-/* Eight tools is a lot of rail — drop the labels to icons on tighter widths, keeping
-   only the active tool's label so the current mode still reads. */
-@media (max-width: 1360px) {
-  .tool-bar .tool:not(.is-on) .tool-label {
-    display: none;
-  }
-  .tool-bar .tool {
-    padding: 0 var(--sp-2);
-  }
 }
 
 /* The Presented Scene shows whole and undistorted; the DM frames a 16:9 Camera

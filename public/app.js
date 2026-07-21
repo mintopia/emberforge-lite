@@ -717,7 +717,7 @@ function toolbar() {
   const btn = (t) =>
     `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
        data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
-       title="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span><span class="tool-label">${t.label}</span></button>`;
+       title="${t.label} (${t.key})" aria-label="${t.label}"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
   // A hairline separator between tool groups (select | fog | measure | ping).
   const items = TOOLS.map((t, i) => {
     const sep = i > 0 && TOOLS[i - 1].group !== t.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
