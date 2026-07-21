@@ -945,14 +945,15 @@ body {
   fill: none;
   stroke: var(--grid-color, #ffffff);
   stroke-width: calc(var(--grid-line-width, 1) / var(--zoom, 1));
-  stroke-opacity: 0.5;
+  stroke-opacity: var(--grid-opacity, 0.5);
 }
 
-/* Hidden from the Viewer, the Grid still guides the DM — a dashed, fainter line
-   marks it as DM-only. (Azure is reserved for what IS live to players, so it is
-   not used here; the "Show grid on Viewer" switch carries that signal instead.) */
+/* Hidden from the Viewer, the Grid still guides the DM — a dashed line at a
+   dimmed fraction of the chosen opacity marks it as DM-only. (Azure is reserved
+   for what IS live to players, so it is not used here; the "Show grid on Viewer"
+   switch carries that signal instead.) */
 .grid-layer[data-dm-only] .grid-lines {
-  stroke-opacity: 0.3;
+  stroke-opacity: calc(var(--grid-opacity, 0.5) * 0.6);
   stroke-dasharray: 4 5;
 }
 

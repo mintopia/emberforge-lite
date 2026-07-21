@@ -71,3 +71,11 @@ already supports editing a non-presented Scene — see `server/index.js:431`).
   slider. Both the DM path and the Viewer path carry them as `--grid-color` /
   `--grid-line-width` CSS vars. A fixed 0.5 base opacity keeps the grid an overlay
   whatever colour is chosen (opacity itself isn't exposed yet).
+
+## Follow-ups (round 5)
+- **Grid opacity editable.** `grid.opacity` (0..1, default 0.5) joins colour and
+  thickness as a persisted grid field; the inspector adds a Line-opacity % slider
+  (converted to a 0..1 fraction on the way to the store). Carried through as
+  `--grid-opacity`; the DM-only (hidden-from-Viewer) grid shows at 0.6× the chosen
+  opacity so the "not live" dashed cue still reads. `pxRange` now emits its unit so
+  the live readout shows "%" rather than a hardcoded "px".

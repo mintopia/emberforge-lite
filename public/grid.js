@@ -32,6 +32,10 @@ const MIN_LINE_WIDTH = 1;
 const MAX_LINE_WIDTH = 8;
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
+// `opacity` is how strongly the line reads over the map, 0..1. Default a gentle
+// half so the grid stays an overlay rather than a wall.
+const DEFAULT_OPACITY = 0.5;
+
 // The Grid a fresh Scene starts with: a visible 5 ft square shown on the Viewer,
 // which the DM then aligns (cell + offset) to the map's own printed grid.
 export function defaultGrid() {
@@ -45,6 +49,7 @@ export function defaultGrid() {
     showOnViewer: true,
     color: DEFAULT_COLOR,
     lineWidth: DEFAULT_LINE_WIDTH,
+    opacity: DEFAULT_OPACITY,
   };
 }
 
@@ -72,6 +77,7 @@ export function normalizeGrid(grid) {
     lineWidth: Number.isFinite(g.lineWidth)
       ? Math.min(MAX_LINE_WIDTH, Math.max(MIN_LINE_WIDTH, g.lineWidth))
       : DEFAULT_LINE_WIDTH,
+    opacity: Number.isFinite(g.opacity) ? Math.min(1, Math.max(0, g.opacity)) : DEFAULT_OPACITY,
   };
 }
 

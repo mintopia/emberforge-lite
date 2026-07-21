@@ -63,6 +63,7 @@ test('normalizeGrid keeps valid hex config and canonicalizes the offset', () => 
     showOnViewer: false,
     color: '#ffffff', // absent → default
     lineWidth: 1, // absent → default
+    opacity: 0.5, // absent → default
   });
 });
 
@@ -72,6 +73,14 @@ test('normalizeGrid keeps a valid hex colour and clamps line thickness', () => {
   assert.equal(g.lineWidth, 3);
   assert.equal(normalizeGrid({ lineWidth: 0 }).lineWidth, 1, 'below the minimum clamps up');
   assert.equal(normalizeGrid({ lineWidth: 99 }).lineWidth, 8, 'above the maximum clamps down');
+});
+
+test('normalizeGrid clamps line opacity into 0..1, defaulting when absent or junk', () => {
+  assert.equal(normalizeGrid({}).opacity, 0.5, 'absent → default');
+  assert.equal(normalizeGrid({ opacity: 0.25 }).opacity, 0.25);
+  assert.equal(normalizeGrid({ opacity: -1 }).opacity, 0, 'below 0 clamps up');
+  assert.equal(normalizeGrid({ opacity: 5 }).opacity, 1, 'above 1 clamps down');
+  assert.equal(normalizeGrid({ opacity: 'x' }).opacity, 0.5, 'junk → default');
 });
 
 test('normalizeGrid rejects a malformed colour, falling back to the default', () => {

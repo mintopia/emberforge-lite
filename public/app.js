@@ -267,7 +267,7 @@ function gridLayer(grid, scene) {
     <svg class="grid-layer" viewBox="0 0 ${scene.w} ${scene.h}" preserveAspectRatio="none"
          aria-hidden="true"${g.showOnViewer ? '' : ' data-dm-only'}>
       <path class="grid-lines" d="${gridPath(g, scene.w, scene.h)}" vector-effect="non-scaling-stroke"
-            style="--grid-color:${g.color};--grid-line-width:${g.lineWidth}" />
+            style="--grid-color:${g.color};--grid-line-width:${g.lineWidth};--grid-opacity:${g.opacity}" />
     </svg>`;
 }
 
@@ -759,7 +759,7 @@ function pxRange(id, label, name, value, min, max, { attr = 'grid-range', unit =
       <label class="field-label" for="${id}">${label}
         <span class="mono" data-readout="${name}">${Math.round(value)} ${unit}</span></label>
       <input id="${id}" type="range" min="${min}" max="${max}" step="1"
-             value="${Math.round(value)}" data-${attr}="${name}" />
+             value="${Math.round(value)}" data-${attr}="${name}" data-unit="${unit}" />
     </div>`;
 }
 
@@ -872,6 +872,7 @@ function gridControls(g, scene) {
                data-grid-color aria-label="Grid line colour" />
       </div>
       ${pxRange('grid-line', 'Line thickness', 'lineWidth', g.lineWidth, 1, 8)}
+      ${pxRange('grid-opacity', 'Line opacity', 'opacity', Math.round(g.opacity * 100), 0, 100, { unit: '%' })}
       <div class="field">
         <span class="field-label">Scale</span>
         <div class="field-inline">
@@ -947,10 +948,18 @@ inspectorEl.addEventListener('change', (e) => {
   const range = e.target.closest('[data-grid-range]');
   if (range) {
     // Drag finished: flush the final value and let the panel rebuild again.
-    sendGrid({ [range.dataset.gridRange]: Number(range.value) });
+    sendGrid(gridRangePatch(range));
     gridSliding = false;
   }
 });
+
+// A Grid range's value as a stored patch. Opacity's slider is a 0..100 percent, but
+// the grid stores a 0..1 fraction; every other range stores its px value as-is.
+function gridRangePatch(range) {
+  const name = range.dataset.gridRange;
+  const value = Number(range.value);
+  return { [name]: name === 'opacity' ? value / 100 : value };
+}
 
 // Ranges stream live: update the readout in place, mark the panel as sliding (so
 // echoes don't rebuild it under the pointer), and coalesce the send. The stage's
@@ -969,8 +978,8 @@ inspectorEl.addEventListener('input', (e) => {
   gridSliding = true;
   const name = range.dataset.gridRange;
   const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
-  if (readout) readout.textContent = `${Math.round(Number(range.value))} px`;
-  scheduleGrid({ [name]: Number(range.value) });
+  if (readout) readout.textContent = `${Math.round(Number(range.value))} ${range.dataset.unit || 'px'}`;
+  scheduleGrid(gridRangePatch(range));
 });
 
 // --- overlays inspector -----------------------------------------------------
