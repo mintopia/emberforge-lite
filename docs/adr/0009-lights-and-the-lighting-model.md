@@ -37,8 +37,11 @@ are never darkened** — they are signals, and the azure/violet trust contract
 (Principle 3) must stay legible in a dark scene. **Text and Drawings are
 unaffected by default**, each instance carrying an opt-in "affected by
 lighting" flag. Fog sits above lighting and remains the final authority on
-hiding. The rejected alternative — darken everything for photographic
-cohesion — sacrificed signal legibility for atmosphere.
+hiding — which carries one implementation-forced corollary: an Object dragged
+*above* the Fog layer escapes darkening too (the lighting layer cannot reach
+over fog without darkening the fog itself), so a deliberate float-over-fog is
+also a float-over-darkness. The rejected alternative — darken everything for
+photographic cohesion — sacrificed signal legibility for atmosphere.
 
 Two display styles, one datum (the fog precedent, ADR-0003): the Viewer renders
 lighting at full strength (0% ambient is genuinely pitch dark); the DM View

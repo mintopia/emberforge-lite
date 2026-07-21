@@ -30,6 +30,8 @@
       import { textSvg } from "./text.js";
       import { drawingSvg } from "./drawing.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
+      import { partitionForLighting, lightingIdle } from "./light.js";
+      import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -96,9 +98,7 @@
           // Everything shares the background's viewBox, so it all crops to the
           // Camera identically. A shared Measurement renders with its grid effect
           // under its outline, exactly the markup the DM View draws.
-          const objectsSvg = (p.scene.objects ?? [])
-            .map((o) => {
-              if (o.type === "fog") return p.scene.fog ? fogImage(p.scene) : "";
+          const objSvg = (o) => {
               if (o.visible === false || o.shared !== true) return "";
               if (o.type === "overlay") {
                 // A persisted rotation spins the image about its centre — the
@@ -124,8 +124,25 @@
                 return drawingSvg(o);
               }
               return "";
-            })
-            .join("");
+          };
+          // The lighting split (ADR-0009): map content (background, grid,
+          // overlays, litBy Text/Drawings) sits in an isolated group under the
+          // multiply illumination image, so darkness stops at the group; the
+          // signals (Measurements, exempt Text/Drawings), fog, above-fog
+          // floaters and Pings paint after it at full strength. At full-white
+          // ambient the multiply is an identity, so the image is skipped and
+          // this renders exactly the pre-lighting stage.
+          const { lit, unlit, aboveFog } = partitionForLighting(p.scene.objects ?? []);
+          const lightSvg = lightingIdle(p.scene.lighting)
+            ? ""
+            : `<image href="${illuminationDataURL({
+                lighting: p.scene.lighting,
+                lights: (p.scene.objects ?? []).filter((o) => o.type === "light"),
+                grid,
+                background: p.scene.background,
+                style: LIGHT_VIEWER_STYLE,
+                onViewer: true,
+              })}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
           // it. It shows unless the DM has hidden it from the Viewer for this
@@ -142,9 +159,15 @@
           stageEl.innerHTML = `
             <div class="viewer-out">
               <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
-                <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
-                ${gridSvg}
-                ${objectsSvg}
+                <g style="isolation:isolate">
+                  <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
+                  ${gridSvg}
+                  ${lit.map(objSvg).join("")}
+                  ${lightSvg}
+                </g>
+                ${unlit.map(objSvg).join("")}
+                ${p.scene.fog ? fogImage(p.scene) : ""}
+                ${aboveFog.map(objSvg).join("")}
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;

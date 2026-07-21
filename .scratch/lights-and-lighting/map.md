@@ -62,3 +62,8 @@ Light). Occlusion (walls/doors) is explicitly future scope.
 - 01 resolved: light core + store landed (`public/light.js`, registry, `scene/set-lighting`,
   lazy `lighting` migration in `migrateSceneObjects` — pre-lighting saves read as level 1 white).
   Gradient contract: `lightGradientStops` → plateau to (1−falloff)·radius, linear fade to rim.
+- 02 resolved: compositor landed. Both windows paint [lit…, lighting, unlit…, fog, aboveFog…]
+  with `partitionForLighting` (shared core); lighting multiplies inside an isolated group;
+  `lightingIdle` skips everything at full-white ambient (upgrade guarantee verified).
+  One accepted nuance beyond the ADR text: Objects above the Fog layer escape darkening
+  (fog sits above lighting, so the lighting canvas cannot reach them without double-multiply).

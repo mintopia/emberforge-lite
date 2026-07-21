@@ -8,6 +8,8 @@ import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera
 import { normalizeGrid, gridPath, feetToPixels, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
+import { partitionForLighting, lightingIdle } from './light.js';
+import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
@@ -85,6 +87,9 @@ function sceneTexts(scene) {
 }
 function sceneDrawings(scene) {
   return sceneObjects(scene).filter((o) => o.type === 'drawing');
+}
+function sceneLights(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'light');
 }
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
@@ -221,6 +226,10 @@ let activeSwatch = null;
 // scene switch and is repainted in place as the DM paints (see the fog section).
 const fogBrush = { mode: 'reveal', size: 90, hardness: DEFAULT_HARDNESS }; // size in Scene px radius
 let dmFog = { sceneId: null, mask: null }; // the loaded mask for the presented Scene
+// View-local lighting preview: true shows the Scene's honest darkness (no DM
+// floor) — the "see it as the players will" toggle. Never persisted or synced
+// (ADR-0009); the control lands with the Ambient Light panel (ticket 03).
+let lightPreview = false;
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -467,15 +476,19 @@ function measurementLayerSvg(grid, scene, m) {
 // from the map — though it stays as a faded ghost while a tool that could
 // re-show it is open, so it can be re-found; DM-only overlays go semi-opaque
 // (Measurements recolour violet via their shared class instead).
+//
+// Lighting splits the below-fog stack (ADR-0009): map content (overlays, litBy
+// Text/Drawings) paints under the multiply lighting canvas and darkens;
+// signals (Measurements, exempt Text/Drawings) paint over it at full strength.
+// The relative z-order inside each half is preserved — the exemption is
+// exactly the "signals render above the lighting layer" trade recorded in the
+// ADR. At full-white ambient the multiply is an identity, so the canvas is
+// skipped and the stage renders exactly as it did before lighting existed.
 function objectStackLayers(scene, campaign) {
   const grid = normalizeGrid(scene.grid);
   const editing = isSelectTool();
   const reachable = isSelectTool() || isMeasureTool();
-  return sceneObjects(scene)
-    .map((o) => {
-      if (isFogLayer(o)) {
-        return scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
-      }
+  const layer = (o) => {
       if (o.type === 'text') {
         // Ghosts while a tool that can act on it is open — Select or its own
         // tool — mirroring the Measurement rule below.
@@ -502,8 +515,13 @@ function objectStackLayers(scene, campaign) {
         return measurementLayerSvg(grid, scene.background, o);
       }
       return '';
-    })
-    .join('');
+  };
+  const { lit, unlit, aboveFog } = partitionForLighting(sceneObjects(scene));
+  const lightCanvas = lightingIdle(scene.lighting)
+    ? ''
+    : '<canvas class="light-layer" data-light aria-hidden="true"></canvas>';
+  const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
+  return [...lit.map(layer), lightCanvas, ...unlit.map(layer), fogCanvas, ...aboveFog.map(layer)].join('');
 }
 
 // One Text's layer contents: the shared SVG markup tagged with the selection /
@@ -856,6 +874,7 @@ function renderStage() {
       </div>`;
     applyView();
     if (scene.fog) ensureDmFog(scene, campaign);
+    paintDmLight(scene);
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
@@ -3783,6 +3802,23 @@ let fogRepaintScheduled = false;
 // Ensure dmFog holds the mask for `scene` and draw it onto the stage canvas. The
 // mask reloads only when the Scene changes or its Scene Space (mask dims) does —
 // not on the DM's own saves, since the live mask already carries those strokes.
+// Repaint the stage's lighting canvas from the Scene's Ambient Light and
+// placed Lights. Synchronous — the buffer is pure numbers, no files to load —
+// so unlike fog there is no ensure/token dance. The canvas only exists when
+// lighting is non-idle (objectStackLayers skips it otherwise).
+function paintDmLight(scene) {
+  const canvas = stageEl.querySelector('[data-light]');
+  if (!canvas) return;
+  paintIllumination(canvas, {
+    lighting: scene.lighting,
+    lights: sceneLights(scene),
+    grid: scene.grid,
+    background: scene.background,
+    style: LIGHT_DM_STYLE,
+    fullStrength: lightPreview,
+  });
+}
+
 function ensureDmFog(scene, campaign) {
   // Fog undo history belongs to one Scene; drop it when the presented Scene changes.
   if (dmFog.sceneId !== scene.id) fogUndo = [];

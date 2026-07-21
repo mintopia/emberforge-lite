@@ -95,6 +95,57 @@ export function lightEmits(object, { onViewer = false } = {}) {
   return onViewer ? object.shared === true : true;
 }
 
+// A gated colour's channels, 0..255 — the numbers the illumination buffer is
+// filled and blended with. Junk reads as the default light colour (white).
+export function hexToRgb(color) {
+  const c = hex(color, DEFAULT_LIGHT_COLOR);
+  return {
+    r: parseInt(c.slice(1, 3), 16),
+    g: parseInt(c.slice(3, 5), 16),
+    b: parseInt(c.slice(5, 7), 16),
+  };
+}
+
+// How a Scene's stack splits around the lighting canvas — the exemption matrix
+// (ADR-0009), shared by both windows so the DM and the players always agree on
+// what darkens. Below the Fog layer: overlays (and any Text/Drawing opted in
+// via litBy) render under the lighting canvas and darken; Measurements and
+// exempt Text/Drawings render over it at full signal strength. Objects above
+// the Fog layer float over fog, and fog sits above lighting, so they escape
+// darkening entirely. Lights paint no stack pixels of their own — their glow
+// lives in the lighting buffer, and the DM-View marker is chrome, not content.
+// (The fog check is inlined rather than imported from objects.js, which
+// imports this module.)
+export function partitionForLighting(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const lit = [];
+  const unlit = [];
+  const aboveFog = [];
+  let afterFog = false;
+  for (const o of list) {
+    if (!o || typeof o !== 'object') continue;
+    if (o.type === 'fog' || o.id === 'fog') {
+      afterFog = true;
+      continue;
+    }
+    if (o.type === 'light') continue;
+    if (afterFog) aboveFog.push(o);
+    else if (o.type === 'overlay' || ((o.type === 'text' || o.type === 'drawing') && o.litBy === true)) lit.push(o);
+    else unlit.push(o);
+  }
+  return { lit, unlit, aboveFog };
+}
+
+// Is this Scene's lighting an identity? At full Level with a white Colour the
+// clamped-additive illumination is 1 everywhere — placed Lights have no
+// headroom to show in — and multiplying by 1 changes nothing, so both windows
+// skip the buffer entirely. This is also the upgrade guarantee: a pre-lighting
+// Scene reads as exactly this and renders pixel-identically (ADR-0009).
+export function lightingIdle(lighting) {
+  const amb = normalizeLighting(lighting);
+  return amb.level >= 1 && amb.color === '#ffffff';
+}
+
 // The radial gradient a light paints with, as fraction-of-radius stops with the
 // alpha the light's colour is drawn at. The plateau runs to (1 - falloff) of
 // the radius at full intensity, then fades linearly to nothing at the edge;

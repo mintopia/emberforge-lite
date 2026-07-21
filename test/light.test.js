@@ -13,6 +13,9 @@ import {
   lightRadiusPixels,
   lightEmits,
   lightGradientStops,
+  hexToRgb,
+  lightingIdle,
+  partitionForLighting,
   LIGHT_ANIMATIONS,
   DEFAULT_LIGHT_COLOR,
   DEFAULT_LIGHT_RADIUS_FT,
@@ -132,4 +135,51 @@ test('falloff shapes the plateau: soft default, hard edge at 0, centre-fade at 1
     { at: 0, alpha: 1 },
     { at: 1, alpha: 0 },
   ]);
+});
+
+// --- hexToRgb ---------------------------------------------------------------
+
+test('hexToRgb decodes through the gate; junk reads as white', () => {
+  assert.deepEqual(hexToRgb('#336699'), { r: 51, g: 102, b: 153 });
+  assert.deepEqual(hexToRgb('#FFAA00'), { r: 255, g: 170, b: 0 });
+  assert.deepEqual(hexToRgb('red'), { r: 255, g: 255, b: 255 });
+});
+
+// --- lightingIdle -----------------------------------------------------------
+
+test('full-white ambient is an identity — the buffer is skipped entirely', () => {
+  assert.equal(lightingIdle(undefined), true, 'a pre-lighting Scene renders unchanged');
+  assert.equal(lightingIdle({ level: 1, color: '#ffffff' }), true);
+  assert.equal(lightingIdle({ level: 0.99, color: '#ffffff' }), false);
+  assert.equal(lightingIdle({ level: 1, color: '#aaccff' }), false, 'a tinted Colour matters even at full Level');
+});
+
+// --- partitionForLighting ---------------------------------------------------
+
+test('the stack splits into lit / unlit / above-fog per the exemption matrix', () => {
+  const stack = [
+    { id: 'o1', type: 'overlay' },
+    { id: 't1', type: 'text', litBy: false },
+    { id: 't2', type: 'text', litBy: true },
+    { id: 'm1', type: 'measurement' },
+    { id: 'l1', type: 'light' },
+    { id: 'd1', type: 'drawing', litBy: true },
+    { id: 'fog', type: 'fog' },
+    { id: 'o2', type: 'overlay' },
+    { id: 'm2', type: 'measurement' },
+  ];
+  const { lit, unlit, aboveFog } = partitionForLighting(stack);
+  assert.deepEqual(lit.map((o) => o.id), ['o1', 't2', 'd1'], 'map content + opted-in Text/Drawing darken');
+  assert.deepEqual(unlit.map((o) => o.id), ['t1', 'm1'], 'signals render over the lighting canvas');
+  assert.deepEqual(aboveFog.map((o) => o.id), ['o2', 'm2'], 'floaters over fog escape darkening');
+  assert.ok(![...lit, ...unlit, ...aboveFog].some((o) => o.type === 'light'), 'a Light paints no stack pixels');
+});
+
+test('a stack with no Fog marker treats everything as below fog', () => {
+  const { lit, unlit, aboveFog } = partitionForLighting([
+    { id: 'o1', type: 'overlay' },
+    { id: 'm1', type: 'measurement' },
+  ]);
+  assert.deepEqual([lit.length, unlit.length, aboveFog.length], [1, 1, 0]);
+  assert.deepEqual(partitionForLighting(null), { lit: [], unlit: [], aboveFog: [] });
 });

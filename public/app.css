@@ -841,6 +841,9 @@ body {
      un-zoomed Scene sits fit-to-view; will-change keeps the scale smooth. */
   transform-origin: 50% 50%;
   will-change: transform;
+  /* The lighting canvas multiplies over the layers painted beneath it; isolate
+     so the blend stops at the Scene's edge and never darkens the app chrome. */
+  isolation: isolate;
 }
 
 .stage-bg {
@@ -1058,6 +1061,22 @@ body {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+/* The illumination buffer, multiplied over the map content painted beneath it
+   (ADR-0009): white leaves pixels untouched, the Ambient Colour tints, black
+   darkens. Signals (Measurements, exempt Text/Drawings, fog, pings, chrome)
+   paint after it in the stack, so they keep full strength. The buffer is
+   reduced-resolution; the browser's bilinear upscale is exactly the soft look
+   a light wants. */
+.light-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  border-radius: inherit;
 }
 
 /* Painting Fog: the whole map is the brush surface, so the Camera frame steps

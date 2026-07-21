@@ -1,7 +1,18 @@
 # 02 — Lighting layer rendering on DM stage and Viewer
 
 Type: task
-Status: open
+Status: resolved
+
+## Answer
+
+`light-canvas.js` paints the illumination buffer (ambient fill + additive
+radial gradients, 512-max reduced res); the stage multiplies it via CSS
+`mix-blend-mode` inside an isolated group. `partitionForLighting` (pure,
+shared) splits the stack lit / unlit / above-fog; both windows render
+[lit…, light, unlit…, fog, aboveFog…]. `lightingIdle` skips the buffer at
+full-white ambient — verified: idle scenes have no light canvas/image in
+either window. Screenshots: blue-night + orange torch confirmed on DM
+(floored) and Viewer (honest black), no console errors. 321 tests green.
 Blocked by: 01
 
 The illumination compositor — static (no animation yet).
