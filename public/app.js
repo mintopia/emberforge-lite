@@ -8,6 +8,7 @@ import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera
 import { normalizeGrid, gridPath, feetToPixels, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
+import { objectBounds, groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import {
@@ -17,6 +18,9 @@ import {
   measurementPixels,
   measurementCellsSvg,
   measurementAnchors,
+  normalizeRotation,
+  rotateAboutDeg,
+  squareLocalRect,
 } from './measure.js';
 import { normalizePing, pingSvg, PING_TTL_MS, PING_RING_FEET, DEFAULT_PING_COLOR } from './ping.js';
 
@@ -72,6 +76,38 @@ function findObject(id) {
 function objectLocked(id) {
   return findObject(id)?.locked === true;
 }
+// The unified selection's little vocabulary. Selection and the Camera pick are
+// exclusive: touching one drops the other, so the context section and handles
+// always describe exactly one thing.
+function clearSelection() {
+  selection.clear();
+  cameraSelected = false;
+}
+function selectOnly(id) {
+  selection.clear();
+  selection.add(id);
+  cameraSelected = false;
+}
+function toggleSelected(id) {
+  if (!selection.delete(id)) selection.add(id);
+  cameraSelected = false;
+}
+// The picked Objects in stack order — the working set every group action runs over.
+function selectedObjects() {
+  return sceneObjects(editingScene()?.scene).filter((o) => !isFogLayer(o) && selection.has(o.id));
+}
+// The one picked Object when the selection is exactly one — the gate for resize
+// handles, endpoint grips and the rotation grabber (single-object only).
+function singleSelected() {
+  const picked = selectedObjects();
+  return picked.length === 1 ? picked[0] : null;
+}
+// Drop ids that no longer exist (an Object deleted from another window, or a
+// Scene switch) so a stale selection can't outline nothing.
+function pruneSelection() {
+  const live = new Set(sceneObjects(editingScene()?.scene).map((o) => o.id));
+  for (const id of selection) if (!live.has(id)) selection.delete(id);
+}
 // A Measurement shape id as its display name ('ruler' → 'Ruler') — shape ids
 // double as the measure tools' ids, so this serves both.
 function shapeLabel(shape) {
@@ -97,10 +133,16 @@ let cameraHidden = false;
 let cameraSelected = false;
 // The object-list accordion's fold, restored across the inspector's re-renders.
 let objectListOpen = true;
-let selectedOverlayId = null; // the overlay being placed on the stage, or null
-let selectedMeasureId = null; // the Measurement picked with the Select tool, or null
-let ovDrag = null; // in-flight Overlay move/scale gesture, or null when idle
-let measureMove = null; // in-flight Measurement move (Select tool), or null when idle
+// The unified selection (ticket 03): the ids of the picked Objects. One id is
+// the classic single pick; several (shift-click, marquee) act as a group —
+// moved, deleted and re-flagged together, with resize gated to a single pick.
+// Mutually exclusive with cameraSelected (the Camera isn't in the stack and
+// can't join a group).
+const selection = new Set();
+let objDrag = null; // in-flight group move / single-overlay scale, or null when idle
+let marquee = null; // in-flight marquee drag on empty canvas, or null when idle
+let rotDrag = null; // in-flight rotation-grabber drag, or null when idle
+let measureMove = null; // in-flight Measurement move/grip drag (Select tool), or null when idle
 // Measurements are persisted Objects in the Scene's stack now (ADR-0007) — the
 // server owns the list like everything else. Only the draw/move gestures live
 // here. `measureTool` is the view-local choice — shape, and DM-only vs shared —
@@ -242,7 +284,7 @@ function reconcileEditing() {
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
   editingSceneId = sceneId;
-  selectedOverlayId = null;
+  clearSelection();
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
   render();
@@ -306,6 +348,7 @@ function cameraFrame(cam, scene) {
 
 function render() {
   reconcileEditing();
+  pruneSelection();
   syncPingScene();
   renderPresentStatus();
   renderToolbar();
@@ -348,7 +391,7 @@ function gridLayer(grid, scene) {
 // describe a different shape.
 function measurementLayerContent(grid, scene, m) {
   const highlight = m.highlight && m.visible !== false ? measurementCellsSvg(grid, scene, m) : '';
-  const extra = (m.id === selectedMeasureId ? ' is-selected' : '') + (m.visible === false ? ' is-hidden' : '');
+  const extra = (selection.has(m.id) ? ' is-selected' : '') + (m.visible === false ? ' is-hidden' : '');
   const svg = measurementSvg(grid, m);
   return highlight + (extra ? svg.replace('<g class="measure', `<g class="measure${extra}`) : svg);
 }
@@ -381,7 +424,8 @@ function objectStackLayers(scene, campaign) {
       if (o.type === 'overlay') {
         if (!o.visible && !editing) return '';
         const p = rectPercents(o, scene.background);
-        const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
+        const spin = o.rotation ? `;transform:rotate(${o.rotation}deg)` : '';
+        const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}`;
         return `<img class="stage-overlay${o.visible ? '' : ' is-hidden'}${o.shared ? '' : ' is-dm-only'}" data-overlay="${o.id}"
                   src="${bgUrl(campaign.id, scene.id, o.file)}" style="${style}"
                   draggable="false" alt="" aria-hidden="true" />`;
@@ -432,15 +476,18 @@ function pingItemsSvg() {
 // spec story 13).
 function overlayEditLayer(scene) {
   const handleNames = ['nw', 'ne', 'sw', 'se', 'e', 'w', 'n', 's'];
+  const single = singleSelected();
   return sceneOverlays(scene)
     .map((o) => {
       const locked = o.locked;
-      const selected = o.id === selectedOverlayId && !locked;
+      const selected = selection.has(o.id);
       const p = rectPercents(o, scene.background);
-      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}`;
-      // A locked Overlay shows no handles and its frame ignores drags (guarded in
-      // the pointerdown handler) — pinned in place (ticket criterion 6).
-      const handles = selected
+      const spin = o.rotation ? `;transform:rotate(${o.rotation}deg)` : '';
+      const style = `left:${p.left};top:${p.top};width:${p.width};height:${p.height}${spin}`;
+      // Resize handles only when this overlay is the whole selection (resize is
+      // single-object only). A locked Overlay shows no handles and its frame is
+      // pointer-inert (CSS), so clicks pass through to what's beneath (ticket 03).
+      const handles = selected && single?.id === o.id && !locked
         ? handleNames.map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`).join('')
         : '';
       return `<div class="overlay-frame${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${locked ? ' is-locked' : ''}"
@@ -455,8 +502,10 @@ function overlayEditLayer(scene) {
 // outline still marks the selection). Positioned as percentages of Scene Space
 // like the Camera/Overlay handles, counter-scaled in CSS.
 function measureHandleLayer(scene) {
-  const m = sceneMeasurements(scene).find((x) => x.id === selectedMeasureId);
-  if (!m || m.locked) return '';
+  // Endpoint grips only when the Measurement is the whole selection (resize is
+  // single-object only), and never on a locked one (handles inert until unlocked).
+  const m = singleSelected();
+  if (m?.type !== 'measurement' || m.locked) return '';
   const bg = scene.background;
   // The grips sit on the shape itself (the square's far corner, not its raw end).
   const anchors = measurementAnchors(m);
@@ -464,6 +513,49 @@ function measureHandleLayer(scene) {
     `<span class="handle" data-measure-handle="${which}"
         style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"></span>`;
   return `<div class="measure-handles">${grip(anchors.origin, 'origin')}${grip(anchors.end, 'end')}</div>`;
+}
+
+// The selection chrome above everything: the combined outline a multi-selection
+// wears, and the rotation arm on a single unlocked pick (every Object rotates
+// except the Camera — ticket 03). The layer itself is click-through; only the
+// arm's grabber takes the pointer.
+function selectionLayer(scene) {
+  const picked = selectedObjects();
+  if (!picked.length) return '';
+  const bg = scene.background;
+  const bounds = groupBounds(picked);
+  if (!bounds) return '';
+  const p = rectPercents(bounds, bg);
+  const outline =
+    picked.length > 1
+      ? `<div class="group-outline" style="left:${p.left};top:${p.top};width:${p.width};height:${p.height}"></div>`
+      : '';
+  const single = picked.length === 1 ? picked[0] : null;
+  const arm = single && !single.locked ? rotationArm(single, bg) : '';
+  if (!outline && !arm) return '';
+  return `<div class="selection-layer">${outline}${arm}</div>`;
+}
+
+// The rotation arm: a circular grabber linked by a stem to the Object's centre
+// of rotation, living in the Object's own rotated frame so it turns with the
+// shape. Overlays and squares carry the arm on their unrotated rect with the
+// same rotate-about-centre transform the renderer paints; end-swung shapes
+// (ruler/cone/circle) pin it at the origin — their centre of rotation — turned
+// to the origin→end angle.
+function rotationArm(o, bg) {
+  const grip = `<span class="handle handle--rotate" data-rotate-grip
+      title="Drag to rotate — hold Shift to snap to 45°"></span>`;
+  const stem = '<span class="rotate-stem"></span>';
+  if (o.type === 'overlay' || o.shape === 'square') {
+    const rect =
+      o.type === 'overlay' ? { x: o.x, y: o.y, w: o.w, h: o.h } : (({ x, y, side }) => ({ x, y, w: side, h: side }))(squareLocalRect(o));
+    const p = rectPercents(rect, bg);
+    return `<div class="rotate-arm" data-rotate-arm
+        style="left:${p.left};top:${p.top};width:${p.width};height:${p.height};transform:rotate(${o.rotation}deg)">${stem}${grip}</div>`;
+  }
+  const deg = (Math.atan2(o.end.y - o.origin.y, o.end.x - o.origin.x) * 180) / Math.PI;
+  return `<div class="rotate-arm rotate-arm--point" data-rotate-arm
+      style="left:${(o.origin.x / bg.w) * 100}%;top:${(o.origin.y / bg.h) * 100}%;transform:rotate(${deg}deg)">${stem}${grip}</div>`;
 }
 
 function renderPresentStatus() {
@@ -479,7 +571,7 @@ function renderStage() {
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || ovDrag || fogDrag || measureDrag || measureMove || panDrag) return;
+  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag) return;
 
   const editing = editingScene();
   if (!editing) {
@@ -521,6 +613,7 @@ function renderStage() {
           ${cameraFrame(cam, scene.background)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? measureHandleLayer(scene) : ''}
+          ${editingOverlays ? selectionLayer(scene) : ''}
         </div>
       </div>`;
     applyView();
@@ -624,11 +717,12 @@ function contextSection(scene, campaign) {
   if (isMeasureTool()) return measureBody(scene);
   if (activeTool === 'ping') return pingBody(scene);
   if (isSelectTool()) {
-    if (sceneOverlays(scene).some((o) => o.id === selectedOverlayId)) {
-      return overlaySelectionBody(scene, campaign);
-    }
-    if (sceneMeasurements(scene).some((m) => m.id === selectedMeasureId)) {
-      return measureSelectionBody(scene);
+    // One Object → its config; several → the group panel (shared controls for a
+    // same-type pick, the common axes for a mixed one) — ticket 03.
+    const picked = selectedObjects();
+    if (picked.length > 1) return multiSelectionBody(picked);
+    if (picked.length === 1) {
+      return picked[0].type === 'overlay' ? overlaySelectionBody(scene, campaign) : measureSelectionBody(scene);
     }
   }
   return '';
@@ -652,8 +746,8 @@ function objectSwitch(field, id, on, main, sub) {
 // and delete. Placement happens on the map (drag the frame, scale its handles);
 // lock and z-order live on its object-list row like every other Object.
 function overlaySelectionBody(scene, campaign) {
-  const o = sceneOverlays(scene).find((x) => x.id === selectedOverlayId);
-  if (!o) return '';
+  const o = singleSelected();
+  if (o?.type !== 'overlay') return '';
   return `
     <div class="inspector-body">
       <div class="sel-focus">
@@ -741,7 +835,7 @@ function objectRowHtml({ entry }, scene, campaign) {
       </div>`;
   }
   const o = entry;
-  const selected = o.id === selectedOverlayId || o.id === selectedMeasureId;
+  const selected = selection.has(o.id);
   const glyph =
     o.type === 'overlay'
       ? `<span class="obj-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, o.file)}')"></span>`
@@ -789,8 +883,8 @@ function wireObjectListReorder() {
 // repaints the panel like any other Scene edit.
 function measureSelectionBody(scene) {
   const grid = normalizeGrid(scene.grid);
-  const m = sceneMeasurements(scene).find((x) => x.id === selectedMeasureId);
-  if (!m) return '';
+  const m = singleSelected();
+  if (m?.type !== 'measurement') return '';
   const feet = Math.round(measurementFeet(grid, m));
   const hidden = m.visible === false;
   return `
@@ -818,6 +912,102 @@ function measureSelectionBody(scene) {
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${m.id}">Delete measurement</button>
     </div>`;
 }
+
+// The group panel for a multi-selection: the common axes every Object shares
+// (show/hide, share/unshare, lock/unlock, reorder, delete) applied to the whole
+// pick, plus the shared per-type controls when every member is the same type
+// (the Measurements' grid effect). Each button reads the group's current state
+// ("Hide all" when all are shown, "Show all" otherwise) so one press converges
+// the group rather than toggling members apart.
+function multiSelectionBody(picked) {
+  const types = new Set(picked.map((o) => o.type));
+  const sameType = types.size === 1 ? [...types][0] : null;
+  const label = sameType
+    ? `${picked.length} ${sameType === 'overlay' ? 'overlays' : 'measurements'}`
+    : `${picked.length} objects`;
+  const allVisible = picked.every((o) => o.visible !== false);
+  const allShared = picked.every((o) => o.shared);
+  const allLocked = picked.every((o) => o.locked);
+  const measures = sameType === 'measurement';
+  const allHighlight = measures && picked.every((o) => o.highlight);
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${label}</span>
+        <span class="chip sel-chip">Group</span>
+      </div>
+      <p class="insp-sub">Drag any of them on the map to move the group. Shift-click adds or removes one; resize needs a single pick.</p>
+      <div class="multi-actions" role="group" aria-label="Group actions">
+        <button class="btn btn--ghost btn--sm" data-multi="visible" data-value="${!allVisible}">${allVisible ? 'Hide all' : 'Show all'}</button>
+        <button class="btn btn--ghost btn--sm" data-multi="shared" data-value="${!allShared}">${allShared ? 'Make DM-only' : 'Share all'}</button>
+        <button class="btn btn--ghost btn--sm" data-multi="locked" data-value="${!allLocked}">${allLocked ? 'Unlock all' : 'Lock all'}</button>
+        <button class="btn btn--ghost btn--sm" data-multi="front">Bring to front</button>
+        <button class="btn btn--ghost btn--sm" data-multi="back">Send to back</button>
+      </div>
+      ${
+        measures
+          ? `<label class="field field--row switch-field">
+               <span class="field-label">Grid effect <span class="muted">— fill the cells they cover</span></span>
+               <span class="switch">
+                 <input type="checkbox"${allHighlight ? ' checked' : ''} data-multi-highlight />
+                 <span class="switch-track"><span class="switch-thumb"></span></span>
+               </span>
+             </label>`
+          : ''
+      }
+      <button class="btn btn--ghost sel-delete" data-multi="delete">Delete ${picked.length} objects</button>
+    </div>`;
+}
+
+// Move the whole selection to the front or back of the stack, keeping its
+// members' relative order. To the front: walk members bottom-up, each to the top
+// slot, so earlier sends settle beneath later ones; to the back, the mirror.
+// "Front" is the top of the whole stack — above the Fog marker, so the group
+// floats over fog on the Viewer (ADR-0008 makes that the DM's call to undo).
+function reorderSelection(where) {
+  const objects = sceneObjects(editingScene()?.scene);
+  const members = objects.filter((o) => !isFogLayer(o) && selection.has(o.id));
+  const ordered = where === 'front' ? members : members.slice().reverse();
+  for (const o of ordered) {
+    sendObject({ type: 'object/reorder', objectId: o.id, toIndex: where === 'front' ? objects.length - 1 : 0 });
+  }
+}
+
+// The group panel's actions: one message per member, skipping members already in
+// the target state so the flips converge without needless broadcasts.
+inspectorEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-multi]');
+  if (!btn) return;
+  const action = btn.dataset.multi;
+  const picked = selectedObjects();
+  if (!picked.length) return;
+  if (action === 'delete') {
+    for (const o of picked) {
+      selection.delete(o.id);
+      sendObject({ type: 'object/remove', objectId: o.id });
+    }
+  } else if (action === 'front' || action === 'back') {
+    reorderSelection(action);
+  } else {
+    const value = btn.dataset.value === 'true';
+    const msg = { visible: 'object/set-visible', shared: 'object/set-shared', locked: 'object/set-lock' }[action];
+    for (const o of picked) {
+      const current = action === 'visible' ? o.visible !== false : action === 'shared' ? o.shared === true : o.locked === true;
+      if (current !== value) sendObject({ type: msg, objectId: o.id, [action]: value });
+    }
+  }
+});
+
+// The group panel's grid-effect switch: every Measurement in the pick follows it.
+inspectorEl.addEventListener('change', (e) => {
+  const el = e.target.closest('[data-multi-highlight]');
+  if (!el) return;
+  for (const o of selectedObjects()) {
+    if (o.type === 'measurement' && o.highlight !== el.checked) {
+      sendObject({ type: 'object/update', objectId: o.id, patch: { highlight: el.checked } });
+    }
+  }
+});
 
 // The end point that resizes a Measurement to a target size in the Grid's scale
 // units, keeping its origin and direction — the inspector's editable Size sends
@@ -1084,11 +1274,7 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     // Tool and selection are mutually exclusive (DESIGN.md): opening a
     // creation/brush tool drops any picked Object (and the Camera), so the
     // context section shows exactly one thing.
-    if (!isSelectTool()) {
-      selectedOverlayId = null;
-      selectedMeasureId = null;
-      cameraSelected = false;
-    }
+    if (!isSelectTool()) clearSelection();
     render();
   }
   if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
@@ -1566,8 +1752,7 @@ inspectorEl.addEventListener('click', (e) => {
   const del = e.target.closest('[data-action="object-delete"]');
   if (del) {
     const id = del.dataset.id;
-    if (selectedOverlayId === id) selectedOverlayId = null;
-    if (selectedMeasureId === id) selectedMeasureId = null;
+    selection.delete(id);
     sendObject({ type: 'object/remove', objectId: id });
     return;
   }
@@ -1579,15 +1764,10 @@ inspectorEl.addEventListener('click', (e) => {
   }
   const lock = e.target.closest('[data-obj-lock]');
   if (lock) {
+    // Locking keeps the selection — a locked Object stays selectable (via its
+    // row) with its handles inert until unlocked (ticket 03).
     const id = lock.dataset.objLock;
-    const nextLocked = !objectLocked(id);
-    if (nextLocked) {
-      // Locking drops the selection (and with it any handles) whatever the type;
-      // the row stays the way back in.
-      if (selectedOverlayId === id) selectedOverlayId = null;
-      if (selectedMeasureId === id) selectedMeasureId = null;
-    }
-    sendObject({ type: 'object/set-lock', objectId: id, locked: nextLocked });
+    sendObject({ type: 'object/set-lock', objectId: id, locked: !objectLocked(id) });
     return;
   }
   const share = e.target.closest('[data-obj-share]');
@@ -1612,29 +1792,29 @@ inspectorEl.addEventListener('click', (e) => {
     return;
   }
   const row = e.target.closest('[data-obj-select]');
-  if (row) selectObjectRow(row.dataset.objSelect);
+  if (row) selectObjectRow(row.dataset.objSelect, e.shiftKey);
 });
 
 // Selecting from the list lands on the neutral pointer with that Object picked
 // (tool and selection are mutually exclusive) — and it's the one way a locked
 // Object can still be selected (its canvas frame ignores the pointer).
-function selectObjectRow(id) {
+// Shift-click adds/removes the row from a multi-selection, like on the canvas.
+function selectObjectRow(id, additive = false) {
   const o = findObject(id);
   if (!o) return;
   activeTool = 'select';
-  selectedOverlayId = o.type === 'overlay' ? id : null;
-  selectedMeasureId = o.type === 'measurement' ? id : null;
-  cameraSelected = false;
+  if (additive) toggleSelected(id);
+  else selectOnly(id);
   render();
 }
 
 // Selecting the Camera — from its pinned row here, or by grabbing the frame on
-// the canvas: highlights both, and the frame grows its resize handles.
+// the canvas: highlights both, and the frame grows its resize handles. The
+// Camera never joins a group (it isn't an Object), so this is always exclusive.
 function selectCamera() {
   activeTool = 'select';
+  clearSelection();
   cameraSelected = true;
-  selectedOverlayId = null;
-  selectedMeasureId = null;
   render();
 }
 
@@ -1648,7 +1828,7 @@ inspectorEl.addEventListener('keydown', (e) => {
     selectCamera();
   } else if (t.matches?.('[data-obj-select]')) {
     e.preventDefault();
-    selectObjectRow(t.dataset.objSelect);
+    selectObjectRow(t.dataset.objSelect, e.shiftKey);
   }
 });
 
@@ -1949,10 +2129,9 @@ stageEl.addEventListener('pointerdown', (e) => {
   // Grabbing the frame makes the Camera the selection: its resize handles appear
   // and the pinned list row highlights. Re-find the live frame after the rebuild
   // so the same gesture keeps panning it.
-  if (!cameraSelected || selectedOverlayId || selectedMeasureId) {
+  if (!cameraSelected || selection.size) {
+    clearSelection();
     cameraSelected = true;
-    selectedOverlayId = null;
-    selectedMeasureId = null;
     renderStage();
     renderInspector();
   }
@@ -2094,14 +2273,15 @@ function isPanGesture(e) {
 }
 
 // Whether this pointerdown should start a stage pan. Beyond middle-/Space-drag, a
-// plain left-drag on empty map pans when the Grid tool is active (it has no map
-// gesture of its own) and the press didn't land on the Camera frame or a control —
-// the most discoverable way to pan on a trackpad.
+// plain left-drag on empty map pans when the Config tool is active (it has no map
+// gesture of its own) and the press didn't land on the Camera frame or a control.
+// Under Select, a plain empty-canvas drag is the marquee now (ticket 03) — pan
+// stays on Space/middle-drag there.
 function wantsPan(e) {
   if (isPanGesture(e)) return true;
   return (
     e.button === 0 &&
-    (activeTool === 'select' || activeTool === 'config') &&
+    activeTool === 'config' &&
     !e.target.closest('.camera, .overlay-frame, .measure-handles, [data-measure-id], .tool-bar, .stage-badge, [data-action], button, input, a, label')
   );
 }
@@ -2134,19 +2314,6 @@ window.addEventListener('keyup', (e) => {
 // Middle-drag or Space+drag pans the stage.
 stageEl.addEventListener('pointerdown', (e) => {
   if (!wantsPan(e) || !stageEl.querySelector('[data-canvas]')) return;
-  // Pressing empty map in the Select state clears the current pick (click-to-
-  // deselect): the context section empties and any handles drop.
-  if (
-    activeTool === 'select' &&
-    !isPanGesture(e) &&
-    (selectedOverlayId || selectedMeasureId || cameraSelected)
-  ) {
-    selectedOverlayId = null;
-    selectedMeasureId = null;
-    cameraSelected = false;
-    renderStage();
-    renderInspector();
-  }
   e.preventDefault();
   panDrag = { startX: e.clientX, startY: e.clientY, panX: view.panX, panY: view.panY };
   stageEl.classList.add('is-panning');
@@ -2250,100 +2417,383 @@ function setLibraryCollapsed(collapsedNext) {
 document.getElementById('library-collapse')?.addEventListener('click', () => setLibraryCollapsed(true));
 document.getElementById('library-expand')?.addEventListener('click', () => setLibraryCollapsed(false));
 
-// --- overlay placement ------------------------------------------------------
+// --- the Select tool: pick, group move, scale, marquee, rotate ---------------
 
-// With the Select tool active, the DM moves an overlay by dragging its frame body
-// and scales it by dragging a handle — the same screen→Scene-Space idiom as the
-// Camera, run through the shared overlays core so images keep their aspect. Each
-// gesture streams `object/update` to the server (the source of truth); the frame
-// and its image move in place during the drag (renderStage bows out while ovDrag
-// is set) so the element under the pointer is never rebuilt. This surface only
-// exists in edit mode, so overlays can never be repositioned during play.
+// One pointerdown routes every Select-tool press that isn't the Camera or a
+// dedicated grip (ticket 03). A press on an Object picks it (shift-click toggles
+// it in a multi-selection) and drags the whole selection together; a resize
+// handle (single pick only) scales that overlay; a press on empty canvas clears
+// the pick and opens the marquee. Locked Objects never get here: a locked
+// overlay frame is pointer-inert (CSS) and measureAtPoint skips locked shapes,
+// so the press falls through to the topmost unlocked thing beneath.
+// Every gesture streams `object/update` to the server (the source of truth);
+// elements move in place during the drag (renderStage bows out while objDrag /
+// marquee / rotDrag is set) so the node under the pointer is never rebuilt.
 
-let ovSendScheduled = false; // rAF-coalesced send, at most one per frame
+let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
-  if (!isSelectTool() || isPanGesture(e)) return;
-  const frameEl = e.target.closest('.overlay-frame');
-  if (!frameEl || !stageEl.contains(frameEl)) return;
-  const overlayId = frameEl.dataset.overlay;
-  if (objectLocked(overlayId)) return; // pinned in place (persisted lock)
-  const presented = editingScene();
-  const scene = presented?.scene;
-  if (!scene?.background) return;
-  const ov = sceneOverlays(scene).find((o) => o.id === overlayId);
-  if (!ov) return;
-
-  // A handle is only present on the already-selected overlay; clicking any other
-  // overlay first selects it (which rebuilds the frame with handles), then this
-  // same gesture moves it. Re-find the live frame/image after any rebuild.
-  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
-  selectedMeasureId = null; // picking an overlay drops any other selection
-  cameraSelected = false;
-  if (selectedOverlayId !== overlayId) {
-    selectedOverlayId = overlayId;
-    renderStage();
-    renderInspector(); // reflect the new selection in the panel and list
+  if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.measure-handles, [data-rotate-grip], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+    return; // those surfaces run their own gestures
   }
-  const sel = (cls) => stageEl.querySelector(`${cls}[data-overlay="${cssId(overlayId)}"]`);
-  const canvas = stageEl.querySelector('.scene-canvas').getBoundingClientRect();
-  ovDrag = {
-    sceneId: scene.id,
-    scene: scene.background, // Scene Space bounding the overlay's %-placement
-    overlayId,
-    handle,
-    startX: e.clientX,
-    startY: e.clientY,
-    startRect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
-    rect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
-    canvas,
-    frame: sel('.overlay-frame'),
-    img: sel('.stage-overlay'),
-  };
+  // A press on the Camera frame belongs to its own handler — except on its body
+  // over a Measurement, which the Camera yields to (it paints over the shape).
+  if (e.target.closest('.camera') && (e.target.closest('.handle') || !measureAtPoint(e.clientX, e.clientY))) {
+    return;
+  }
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const editing = editingScene();
+  const scene = editing?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface picks
+  }
+
+  // What did the press land on? An overlay's edit frame wins (it's the topmost
+  // chrome); otherwise the topmost unlocked Measurement under the point.
+  const frameEl = e.target.closest('.overlay-frame');
+  const handle = e.target.closest('.handle')?.dataset.handle ?? null;
+  const hit = frameEl ? findObject(frameEl.dataset.overlay) : measureAtPoint(e.clientX, e.clientY);
+
+  if (!hit) {
+    beginMarquee(e, scene);
+    return;
+  }
+  if (hit.locked) return; // belt-and-braces: locked never picks, never marquees
   e.preventDefault();
-  ovDrag.frame?.setPointerCapture?.(e.pointerId);
-  window.addEventListener('pointermove', onOvMove);
-  window.addEventListener('pointerup', onOvUp, { once: true });
+  if (e.shiftKey) {
+    // Shift-click adds/removes from the group; no drag starts, so a slip of the
+    // hand can't scatter the pick.
+    toggleSelected(hit.id);
+    render();
+    return;
+  }
+  if (handle && hit.type === 'overlay' && singleSelected()?.id === hit.id) {
+    beginOverlayScale(e, rect, scene, hit, handle);
+    return;
+  }
+  if (!selection.has(hit.id) || cameraSelected) {
+    selectOnly(hit.id);
+    renderStage();
+    renderInspector(); // reflect the new pick in the panel and list
+  }
+  beginGroupMove(e, scene);
 });
 
-function onOvMove(e) {
-  if (!ovDrag) return;
-  const dx = ((e.clientX - ovDrag.startX) / ovDrag.canvas.width) * ovDrag.scene.w;
-  const dy = ((e.clientY - ovDrag.startY) / ovDrag.canvas.height) * ovDrag.scene.h;
-  ovDrag.rect = ovDrag.handle
-    ? scaleOverlay(ovDrag.startRect, ovDrag.handle, dx, dy)
-    : moveOverlay(ovDrag.startRect, dx, dy);
-  paintOverlay(ovDrag);
-  scheduleOvSend();
+// Scale the single selected overlay from a handle, through the shared overlays
+// core so images keep their aspect. A rotated overlay measures the drag in its
+// own (unrotated) frame, so the handles pull the way they point on screen.
+function beginOverlayScale(e, rect, scene, ov, handle) {
+  const sel = (cls) => stageEl.querySelector(`${cls}[data-overlay="${cssId(ov.id)}"]`);
+  objDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    canvas: rect,
+    handle,
+    rotation: ov.rotation ?? 0,
+    startX: e.clientX,
+    startY: e.clientY,
+    items: [
+      {
+        id: ov.id,
+        type: 'overlay',
+        startRect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
+        rect: { x: ov.x, y: ov.y, w: ov.w, h: ov.h },
+        frame: sel('.overlay-frame'),
+        img: sel('.stage-overlay'),
+      },
+    ],
+  };
+  objDrag.items[0].frame?.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onObjMove);
+  window.addEventListener('pointerup', onObjUp, { once: true });
 }
 
-function onOvUp() {
-  window.removeEventListener('pointermove', onOvMove);
-  if (ovDrag) sendOverlayRect(ovDrag); // flush the final rect before releasing
-  ovDrag = null;
+// Drag the whole selection together: every unlocked member translates by the
+// same Scene-Space delta (group move — resize stays single-object).
+function beginGroupMove(e, scene) {
+  const movable = selectedObjects().filter((o) => !o.locked);
+  if (!movable.length) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);
+  objDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    canvas: canvas.getBoundingClientRect(),
+    handle: null,
+    startX: e.clientX,
+    startY: e.clientY,
+    items: movable.map((o) =>
+      o.type === 'overlay'
+        ? {
+            id: o.id,
+            type: 'overlay',
+            startRect: { x: o.x, y: o.y, w: o.w, h: o.h },
+            rect: { x: o.x, y: o.y, w: o.w, h: o.h },
+            frame: sel('.overlay-frame', o.id),
+            img: sel('.stage-overlay', o.id),
+          }
+        : {
+            id: o.id,
+            type: 'measurement',
+            m: { ...o },
+            startOrigin: { ...o.origin },
+            startEnd: { ...o.end },
+          },
+    ),
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onObjMove);
+  window.addEventListener('pointerup', onObjUp, { once: true });
+}
+
+function onObjMove(e) {
+  const d = objDrag;
+  if (!d) return;
+  const dx = ((e.clientX - d.startX) / d.canvas.width) * d.scene.w;
+  const dy = ((e.clientY - d.startY) / d.canvas.height) * d.scene.h;
+  if (d.handle) {
+    const item = d.items[0];
+    // A rotated overlay's handles sit rotated on screen; measuring the drag in
+    // the overlay's own frame keeps each handle pulling the way it points.
+    const local = d.rotation ? rotateAboutDeg({ x: dx, y: dy }, { x: 0, y: 0 }, -d.rotation) : { x: dx, y: dy };
+    item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
+    paintObjItem(item);
+  } else {
+    for (const item of d.items) {
+      if (item.type === 'overlay') {
+        item.rect = moveOverlay(item.startRect, dx, dy);
+      } else {
+        item.m = {
+          ...item.m,
+          origin: { x: item.startOrigin.x + dx, y: item.startOrigin.y + dy },
+          end: { x: item.startEnd.x + dx, y: item.startEnd.y + dy },
+        };
+      }
+      paintObjItem(item);
+    }
+  }
+  scheduleObjSend();
+}
+
+function onObjUp() {
+  window.removeEventListener('pointermove', onObjMove);
+  if (objDrag) sendObjDrag(); // flush the final geometry before releasing
+  objDrag = null;
   render(); // rebuild from the (soon-to-be-echoed) authoritative state
 }
 
-// Move the frame and its image together in place — no re-render, so the dragged
-// element stays alive under the pointer.
-function paintOverlay(drag) {
-  const p = rectPercents(drag.rect, drag.scene);
-  if (drag.frame) Object.assign(drag.frame.style, p);
-  if (drag.img) Object.assign(drag.img.style, p);
+// Move each dragged element in place — no re-render, so the node under the
+// pointer stays alive. Assigning left/top/width/height leaves an overlay's
+// rotation transform untouched.
+function paintObjItem(item) {
+  if (item.type === 'overlay') {
+    const p = rectPercents(item.rect, objDrag.scene);
+    if (item.frame) Object.assign(item.frame.style, p);
+    if (item.img) Object.assign(item.img.style, p);
+  } else {
+    paintMeasureObject(item.id, item.m);
+  }
 }
 
-function scheduleOvSend() {
-  if (ovSendScheduled) return;
-  ovSendScheduled = true;
+function scheduleObjSend() {
+  if (objSendScheduled) return;
+  objSendScheduled = true;
   requestAnimationFrame(() => {
-    ovSendScheduled = false;
-    if (ovDrag) sendOverlayRect(ovDrag);
+    objSendScheduled = false;
+    if (objDrag) sendObjDrag();
   });
 }
 
-function sendOverlayRect(drag) {
-  sync.send({ type: 'object/update', id: drag.sceneId, objectId: drag.overlayId, patch: drag.rect });
+function sendObjDrag() {
+  for (const item of objDrag.items) {
+    const patch = item.type === 'overlay' ? item.rect : { origin: item.m.origin, end: item.m.end };
+    sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
+  }
 }
+
+// --- marquee -----------------------------------------------------------------
+
+// A plain drag on empty canvas rubber-bands a marquee; release selects every
+// visible, unlocked Object whose real shape it touches (the selection core runs
+// the same geometry the map paints). The press itself clears the current pick,
+// so a no-drag click is exactly the old click-to-deselect.
+function beginMarquee(e, scene) {
+  e.preventDefault();
+  if (selection.size || cameraSelected) {
+    clearSelection();
+    renderStage();
+    renderInspector();
+  }
+  const canvas = stageEl.querySelector('.scene-canvas'); // re-find after the rebuild
+  if (!canvas) return;
+  marquee = {
+    canvas,
+    rect: canvas.getBoundingClientRect(),
+    scene: scene.background,
+    startX: e.clientX,
+    startY: e.clientY,
+    box: null,
+    el: null,
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onMarqueeMove);
+  window.addEventListener('pointerup', onMarqueeUp, { once: true });
+}
+
+function onMarqueeMove(e) {
+  const d = marquee;
+  if (!d) return;
+  const a = scenePoint(d.rect, d.scene, d.startX, d.startY);
+  const b = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  d.box = {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    w: Math.abs(b.x - a.x),
+    h: Math.abs(b.y - a.y),
+  };
+  if (!d.el) {
+    d.el = document.createElement('div');
+    d.el.className = 'marquee';
+    d.canvas.appendChild(d.el);
+  }
+  Object.assign(d.el.style, rectPercents(d.box, d.scene));
+}
+
+function onMarqueeUp(e) {
+  window.removeEventListener('pointermove', onMarqueeMove);
+  const d = marquee;
+  marquee = null;
+  if (!d) return;
+  d.el?.remove();
+  // A real drag (a few screen px) selects; anything less was the deselect click.
+  if (d.box && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 3) {
+    clearSelection();
+    for (const id of marqueeHits(sceneObjects(editingScene()?.scene), d.box)) selection.add(id);
+  }
+  render();
+}
+
+// --- rotation ----------------------------------------------------------------
+
+// The grabber above a single selection spins the Object (every type but the
+// Camera — ticket 03). Overlays and squares write their persisted `rotation`
+// (about the centre); ruler/cone/circle swing `end` about `origin`, so their
+// angle lives where it always did. Shift snaps to 45° increments.
+let rotSendScheduled = false;
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isSelectTool() || isPanGesture(e)) return;
+  const grip = e.target.closest('[data-rotate-grip]');
+  if (!grip) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  const o = singleSelected();
+  if (!canvas || !scene?.background || !o || o.locked) return;
+  const rect = canvas.getBoundingClientRect();
+  const swingEnd = o.type === 'measurement' && o.shape !== 'square';
+  const b = objectBounds(o);
+  const pivot = swingEnd ? { ...o.origin } : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  rotDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    rect,
+    id: o.id,
+    type: o.type,
+    swingEnd,
+    pivot,
+    startAngle: (Math.atan2(at.y - pivot.y, at.x - pivot.x) * 180) / Math.PI,
+    startRotation: o.rotation ?? 0,
+    startOrigin: o.origin ? { ...o.origin } : null,
+    startEnd: o.end ? { ...o.end } : null,
+    m: o.type === 'measurement' ? { ...o } : null,
+    patch: null,
+  };
+  e.preventDefault();
+  grip.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onRotMove);
+  window.addEventListener('pointerup', onRotUp, { once: true });
+});
+
+function onRotMove(e) {
+  const d = rotDrag;
+  if (!d) return;
+  const at = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  const delta = (Math.atan2(at.y - d.pivot.y, at.x - d.pivot.x) * 180) / Math.PI - d.startAngle;
+  let armAngle;
+  if (d.swingEnd) {
+    const vx = d.startEnd.x - d.startOrigin.x;
+    const vy = d.startEnd.y - d.startOrigin.y;
+    let angle = (Math.atan2(vy, vx) * 180) / Math.PI + delta;
+    if (e.shiftKey) angle = snapAngleDeg(angle);
+    const len = Math.hypot(vx, vy);
+    const rad = (angle * Math.PI) / 180;
+    const end = { x: d.startOrigin.x + len * Math.cos(rad), y: d.startOrigin.y + len * Math.sin(rad) };
+    d.m = { ...d.m, end };
+    d.patch = { end };
+    armAngle = angle;
+    paintMeasureObject(d.id, d.m);
+  } else {
+    const rotation = e.shiftKey ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
+    d.patch = { rotation };
+    armAngle = rotation;
+    if (d.type === 'overlay') {
+      const spin = rotation ? `rotate(${rotation}deg)` : '';
+      const frame = stageEl.querySelector(`.overlay-frame[data-overlay="${cssId(d.id)}"]`);
+      const img = stageEl.querySelector(`.stage-overlay[data-overlay="${cssId(d.id)}"]`);
+      if (frame) frame.style.transform = spin;
+      if (img) img.style.transform = spin;
+    } else {
+      d.m = { ...d.m, rotation };
+      paintMeasureObject(d.id, d.m);
+    }
+  }
+  // The arm turns with the shape, so the grabber orbits the centre live.
+  const arm = stageEl.querySelector('[data-rotate-arm]');
+  if (arm) arm.style.transform = `rotate(${armAngle}deg)`;
+  scheduleRotSend();
+}
+
+function scheduleRotSend() {
+  if (rotSendScheduled) return;
+  rotSendScheduled = true;
+  requestAnimationFrame(() => {
+    rotSendScheduled = false;
+    if (rotDrag?.patch) {
+      sync.send({ type: 'object/update', id: rotDrag.sceneId, objectId: rotDrag.id, patch: rotDrag.patch });
+    }
+  });
+}
+
+function onRotUp() {
+  window.removeEventListener('pointermove', onRotMove);
+  if (rotDrag?.patch) {
+    sync.send({ type: 'object/update', id: rotDrag.sceneId, objectId: rotDrag.id, patch: rotDrag.patch });
+  }
+  rotDrag = null;
+  render();
+}
+
+// Delete/Backspace removes the whole selection (the bulk delete that replaced
+// "Clear all measurements"); Escape just drops the pick. Ignored while typing.
+window.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  if ((e.key === 'Delete' || e.key === 'Backspace') && isSelectTool() && selection.size) {
+    e.preventDefault();
+    for (const o of selectedObjects()) {
+      selection.delete(o.id);
+      sendObject({ type: 'object/remove', objectId: o.id });
+    }
+  } else if (e.key === 'Escape' && (selection.size || cameraSelected)) {
+    clearSelection();
+    render();
+  }
+});
 
 // Escape an id for use inside a CSS attribute selector (server ids are UUIDs, but
 // CSS.escape keeps the query robust regardless).
@@ -2614,27 +3064,26 @@ function paintMeasureObject(id, m) {
   );
 }
 
-// The Measurement (if any) directly under the pointer. Uses elementsFromPoint so a
-// Measurement beneath the Camera frame is still found (the frame paints over it).
+// The topmost unlocked Measurement directly under the pointer. Uses
+// elementsFromPoint so a Measurement beneath the Camera frame is still found
+// (the frame paints over it); locked ones pass the click through to the next
+// shape beneath — they're pickable only via their list row (ticket 03).
 function measureAtPoint(clientX, clientY) {
-  const g = document
-    .elementsFromPoint(clientX, clientY)
-    .map((el) => el.closest?.('[data-measure-id]'))
-    .find(Boolean);
-  const id = g?.dataset.measureId;
-  return id ? sceneMeasurements(editingScene()?.scene).find((m) => m.id === id) : null;
+  const scene = editingScene()?.scene;
+  for (const el of document.elementsFromPoint(clientX, clientY)) {
+    const id = el.closest?.('[data-measure-id]')?.dataset.measureId;
+    if (!id) continue;
+    const m = sceneMeasurements(scene).find((x) => x.id === id);
+    if (m && !m.locked) return m;
+  }
+  return null;
 }
 
-// Select tool: click a Measurement to select it, drag to move it. Overlays and the
-// Camera sit above Measurements, so their own handlers take a click on them; this
-// only fires for a Measurement (found via elementsFromPoint so one under the Camera
-// still selects). Moving translates its origin and end together, streaming
-// object/update like an Overlay drag; a locked one only selects.
 let measureSendScheduled = false; // rAF-coalesced send, at most one per frame
 
-// Drag a Measurement's endpoint grip: the dragged point follows the pointer
-// absolutely (the other stays anchored), streaming object/update through the
-// same rAF-coalesced channel as a whole-shape move.
+// Drag a Measurement's endpoint grip (only present on a single unlocked pick):
+// the dragged point follows the pointer absolutely (the other stays anchored),
+// streaming object/update through the same rAF-coalesced channel as a move.
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e)) return;
   const grip = e.target.closest('[data-measure-handle]');
@@ -2642,8 +3091,12 @@ stageEl.addEventListener('pointerdown', (e) => {
   const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
   if (!canvas || !scene?.background) return;
-  const m = sceneMeasurements(scene).find((x) => x.id === selectedMeasureId);
-  if (!m || m.locked) return;
+  const m = singleSelected();
+  if (m?.type !== 'measurement' || m.locked) return;
+  // A rotated square paints its grips spun about its centre; unrotating the
+  // pointer by the same spin keeps the dragged corner under the cursor. The
+  // centre is the midpoint of the two (diagonal) anchors.
+  const anchors = measurementAnchors(m);
   measureMove = {
     id: m.id,
     sceneId: scene.id,
@@ -2654,6 +3107,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     end: { ...m.end },
     point: grip.dataset.measureHandle, // 'origin' | 'end'
     grip,
+    centre: { x: (anchors.origin.x + anchors.end.x) / 2, y: (anchors.origin.y + anchors.end.y) / 2 },
   };
   e.preventDefault();
   canvas.setPointerCapture?.(e.pointerId);
@@ -2661,61 +3115,19 @@ stageEl.addEventListener('pointerdown', (e) => {
   window.addEventListener('pointerup', onMeasureMoveUp, { once: true });
 });
 
-stageEl.addEventListener('pointerdown', (e) => {
-  if (activeTool !== 'select' || isPanGesture(e)) return;
-  if (e.target.closest('.overlay-frame, .handle')) return; // overlays/handles win
-  const canvas = stageEl.querySelector('.scene-canvas');
-  if (!canvas || !stageEl.contains(canvas)) return;
-  const scene = editingScene()?.scene;
-  if (!scene?.background) return;
-  const m = measureAtPoint(e.clientX, e.clientY);
-  if (!m) return;
-
-  selectedMeasureId = m.id;
-  selectedOverlayId = null;
-  cameraSelected = false;
-  if (!m.locked) {
-    const rect = canvas.getBoundingClientRect();
-    measureMove = {
-      id: m.id,
-      sceneId: scene.id,
-      m: { ...m },
-      scene: scene.background,
-      rect,
-      startX: e.clientX,
-      startY: e.clientY,
-      origin: { ...m.origin },
-      end: { ...m.end },
-    };
-    canvas.setPointerCapture?.(e.pointerId);
-    window.addEventListener('pointermove', onMeasureMoveDrag);
-    window.addEventListener('pointerup', onMeasureMoveUp, { once: true });
-  }
-  e.preventDefault();
-  renderInspector(); // show the selection panel
-  paintMeasureObject(m.id, m); // highlight the pick
-});
-
 function onMeasureMoveDrag(e) {
   const d = measureMove;
   if (!d) return;
-  if (d.point) {
-    // An endpoint grip: that point tracks the pointer, the other stays put.
-    const p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-    d.m = { ...d.m, [d.point]: p };
-    if (d.grip) {
-      d.grip.style.left = `${(p.x / d.scene.w) * 100}%`;
-      d.grip.style.top = `${(p.y / d.scene.h) * 100}%`;
-    }
-  } else {
-    const dx = ((e.clientX - d.startX) / d.rect.width) * d.scene.w;
-    const dy = ((e.clientY - d.startY) / d.rect.height) * d.scene.h;
-    d.m = {
-      ...d.m,
-      origin: { x: d.origin.x + dx, y: d.origin.y + dy },
-      end: { x: d.end.x + dx, y: d.end.y + dy },
-    };
+  // An endpoint grip: that point tracks the pointer, the other stays put.
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (d.grip) {
+    d.grip.style.left = `${(p.x / d.scene.w) * 100}%`;
+    d.grip.style.top = `${(p.y / d.scene.h) * 100}%`;
   }
+  if (d.m.shape === 'square' && d.m.rotation) {
+    p = rotateAboutDeg(p, d.centre, -d.m.rotation);
+  }
+  d.m = { ...d.m, [d.point]: p };
   paintMeasureObject(d.id, d.m);
   scheduleMeasureSend();
 }

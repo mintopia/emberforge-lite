@@ -1,0 +1,103 @@
+// Seam A — the pure selection core: object bounds (rotation-aware), the combined
+// bounds of a multi-selection, the marquee's hit list, and the rotation snap
+// (ticket 03: unified selection & handles).
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { rotateAboutDeg } from '../public/measure.js';
+import { fogLayer } from '../public/objects.js';
+import {
+  snapAngleDeg,
+  overlayCorners,
+  objectBounds,
+  groupBounds,
+  marqueeHits,
+} from '../public/selection.js';
+
+const close = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b}`);
+
+function overlay(extra = {}) {
+  return { id: 'o1', type: 'overlay', file: 'a.png', x: 10, y: 20, w: 100, h: 50, rotation: 0, ...extra };
+}
+function ruler(extra = {}) {
+  return { id: 'm1', type: 'measurement', shape: 'ruler', origin: { x: 0, y: 0 }, end: { x: 100, y: 100 }, ...extra };
+}
+
+// --- rotateAboutDeg / snapAngleDeg -------------------------------------------
+
+test('rotateAboutDeg spins a point clockwise (screen coords) about a pivot', () => {
+  const p = rotateAboutDeg({ x: 10, y: 0 }, { x: 0, y: 0 }, 90);
+  close(p.x, 0);
+  close(p.y, 10, 1e-9); // y-down: +90° sends +x to +y
+});
+
+test('snapAngleDeg snaps to 45° increments, normalized to [0, 360)', () => {
+  assert.equal(snapAngleDeg(47), 45);
+  assert.equal(snapAngleDeg(68), 90);
+  assert.equal(snapAngleDeg(-10), 0);
+  assert.equal(snapAngleDeg(350), 0);
+  assert.equal(snapAngleDeg(202.5 + 1), 225);
+});
+
+// --- objectBounds ------------------------------------------------------------
+
+test('an unrotated overlay bounds are its rect; corners rotate with the object', () => {
+  assert.deepEqual(objectBounds(overlay()), { x: 10, y: 20, w: 100, h: 50 });
+  const corners = overlayCorners(overlay({ rotation: 90 }));
+  // 90° about the centre (60, 45): the 100×50 rect becomes 50×100.
+  const b = objectBounds(overlay({ rotation: 90 }));
+  close(b.x, 35);
+  close(b.y, -5);
+  close(b.w, 50);
+  close(b.h, 100);
+  assert.equal(corners.length, 4);
+});
+
+test('a measurement bounds come from its region (circle radius, square spin)', () => {
+  const circle = { id: 'c', type: 'measurement', shape: 'circle', origin: { x: 50, y: 50 }, end: { x: 80, y: 50 } };
+  assert.deepEqual(objectBounds(circle), { x: 20, y: 20, w: 60, h: 60 });
+  // A 10-side square spun 45° about its centre (5,5) spans the diagonal.
+  const square = { id: 's', type: 'measurement', shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 45 };
+  const b = objectBounds(square);
+  const half = Math.sqrt(50);
+  close(b.x, 5 - half, 1e-6);
+  close(b.w, 2 * half, 1e-6);
+});
+
+test('groupBounds is the union; an empty selection has none', () => {
+  const bounds = groupBounds([overlay(), ruler()]);
+  assert.deepEqual(bounds, { x: 0, y: 0, w: 110, h: 100 });
+  assert.equal(groupBounds([]), null);
+});
+
+// --- marqueeHits -------------------------------------------------------------
+
+test('the marquee picks intersecting Objects, skipping Fog, locked and hidden', () => {
+  const objects = [
+    overlay(),
+    fogLayer(),
+    overlay({ id: 'o2', x: 500, y: 500 }), // out of reach
+    overlay({ id: 'o3', locked: true }), // locked never marquee-selects
+    overlay({ id: 'o4', visible: false }), // hidden never marquee-selects
+    ruler(),
+  ];
+  assert.deepEqual(marqueeHits(objects, { x: 0, y: 0, w: 60, h: 60 }), ['o1', 'm1']);
+});
+
+test('the marquee tests real shape geometry, not bounding boxes', () => {
+  // The ruler runs the diagonal; this marquee sits inside its bbox but off the line.
+  assert.deepEqual(marqueeHits([ruler()], { x: 60, y: 0, w: 20, h: 20 }), []);
+  // A rotated square: the marquee overlaps the unrotated corner, now vacated.
+  const square = { id: 's', type: 'measurement', shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 45 };
+  assert.deepEqual(marqueeHits([square], { x: 0, y: 0, w: 0.5, h: 0.5 }), []);
+  assert.deepEqual(marqueeHits([square], { x: 4.5, y: -2, w: 1, h: 1 }), ['s']);
+});
+
+test('the marquee tests a rotated overlay by its spun corners', () => {
+  // 100×50 at (10,20) spun 90°: occupies x 35..85, y -5..95; the old left edge
+  // band (x ≤ 30) is vacated.
+  const o = overlay({ rotation: 90 });
+  assert.deepEqual(marqueeHits([o], { x: 10, y: 20, w: 15, h: 15 }), []);
+  assert.deepEqual(marqueeHits([o], { x: 40, y: 0, w: 10, h: 10 }), ['o1']);
+});

@@ -63,6 +63,11 @@ export function normalizeOverlay(overlay) {
     // time; defaults off. Persisted like `visible` (a Scene property, not a view
     // preference), so a locked prop stays locked across reloads and windows.
     locked: o.locked === true,
+    // The overlay's persisted spin about its centre, in degrees, wrapped into
+    // [0, 360) — junk reads as no spin (ticket 03 / ADR-0007). Both renderers
+    // paint it as a rotate about the rect's centre, so x/y/w/h stay the
+    // unrotated placement.
+    rotation: Number.isFinite(o.rotation) ? ((o.rotation % 360) + 360) % 360 : 0,
   };
 }
 

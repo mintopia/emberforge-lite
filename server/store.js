@@ -431,7 +431,9 @@ export class Store {
         const current = normalizeObject(objects[oi]);
         const merged = { ...current };
         if (current.type === 'overlay') {
-          for (const k of ['x', 'y', 'w', 'h']) {
+          // `rotation` is the spin about the rect's centre (ticket 03); x/y/w/h
+          // stay the unrotated placement.
+          for (const k of ['x', 'y', 'w', 'h', 'rotation']) {
             if (Number.isFinite(patch[k])) merged[k] = patch[k];
           }
         } else if (current.type === 'measurement') {
@@ -440,6 +442,7 @@ export class Store {
             if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) merged[k] = { x: p.x, y: p.y };
           }
           if (typeof patch.highlight === 'boolean') merged.highlight = patch.highlight;
+          if (Number.isFinite(patch.rotation)) merged.rotation = patch.rotation;
           // The same zero-size gate as object/add: a patch (say, Size set to 0)
           // must not collapse the shape into an invisible, unpickable Object.
           if (measurementPixels(merged) <= 0) return null;

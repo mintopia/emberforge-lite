@@ -44,6 +44,7 @@ test('an overlay Object keeps its geometry and gains the common axes', () => {
     y: 20,
     w: 300,
     h: 200,
+    rotation: 0,
   });
 });
 
@@ -67,7 +68,16 @@ test('a measurement Object keeps shape geometry and its highlight flag', () => {
     origin: { x: 1, y: 2 },
     end: { x: 31, y: 2 },
     highlight: true,
+    rotation: 0,
   });
+});
+
+test('an Object keeps its persisted rotation through the gate (ticket 03)', () => {
+  assert.equal(normalizeObject({ type: 'overlay', file: 'x.png', rotation: 30 }).rotation, 30);
+  assert.equal(
+    normalizeObject({ type: 'measurement', shape: 'square', rotation: -45 }).rotation,
+    315,
+  );
 });
 
 test('the common axes default: visible on, shared off, unlocked', () => {

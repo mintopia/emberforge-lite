@@ -42,15 +42,35 @@ function round(x) {
   return Math.round(x * 100) / 100;
 }
 
+// A persisted rotation in degrees, wrapped into [0, 360). Junk reads as no
+// spin. Exported so the selection core and the DM View share the one wrap.
+export function normalizeRotation(r) {
+  return Number.isFinite(r) ? ((r % 360) + 360) % 360 : 0;
+}
+
+// Rotate `p` about `pivot` by `deg` degrees, clockwise in screen coordinates
+// (y-down) — the same sense as CSS rotate() and SVG rotate(deg cx cy), so a
+// point pushed through this lands exactly where those transforms paint it.
+// Exported for the selection core and the DM View's rotation gestures.
+export function rotateAboutDeg(p, pivot, deg) {
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = p.x - pivot.x;
+  const dy = p.y - pivot.y;
+  return { x: pivot.x + dx * cos - dy * sin, y: pivot.y + dx * sin + dy * cos };
+}
+
 // Coerce any inbound Measurement into a valid shape. The single gate every drawn
 // or relayed Measurement passes through, so a stray client message can never yield
 // an unknown shape or NaN geometry. Unknown shapes fall back to a ruler; `shared`
 // defaults off (a Measurement is DM-only unless the DM chose to share it).
 export function normalizeMeasurement(m) {
   const o = m && typeof m === 'object' ? m : {};
+  const shape = SHAPES.includes(o.shape) ? o.shape : 'ruler';
   return {
     id: o.id,
-    shape: SHAPES.includes(o.shape) ? o.shape : 'ruler',
+    shape,
     origin: point(o.origin),
     end: point(o.end),
     shared: o.shared === true,
@@ -59,6 +79,11 @@ export function normalizeMeasurement(m) {
     // takes its show/hide and grid effect to the Viewer.
     visible: o.visible !== false,
     highlight: o.highlight === true,
+    // The square's persisted spin about its centre, in degrees (ticket 03 /
+    // ADR-0007). The other shapes rotate by swinging `end` about `origin`
+    // instead — their angle already lives in that vector — so the gate zeroes
+    // the field for them rather than storing a second, ignored angle.
+    rotation: shape === 'square' ? normalizeRotation(o.rotation) : 0,
   };
 }
 
@@ -76,21 +101,53 @@ function squareRect(m) {
   };
 }
 
+// The square's centre — the pivot its persisted rotation spins about.
+function squareCentre(s) {
+  const { x, y, side } = squareRect(s);
+  return { x: x + side / 2, y: y + side / 2 };
+}
+
+// The square's unrotated rect (its local frame), for edit chrome that must
+// turn with the shape — the DM View's rotation arm sits in this rect and
+// carries the same rotate-about-centre transform the renderer paints.
+export function squareLocalRect(m) {
+  return squareRect(normalizeMeasurement(m));
+}
+
+// The square's four corners in paint order, spun about its centre when rotated —
+// the quad the marquee and grid-highlight hit tests run against.
+function squareCorners(s) {
+  const { x, y, side } = squareRect(s);
+  const pts = [
+    [x, y],
+    [x + side, y],
+    [x + side, y + side],
+    [x, y + side],
+  ];
+  if (!s.rotation) return pts;
+  const c = squareCentre(s);
+  return pts.map(([px, py]) => {
+    const p = rotateAboutDeg({ x: px, y: py }, c, s.rotation);
+    return [p.x, p.y];
+  });
+}
+
 // The two on-shape anchor points a selection's endpoint grips sit on: the origin,
 // and the shape's visual far point. For ruler/cone/circle the raw `end` already
 // lies on the shape; the square's side rubber-bands to the larger drag axis, so
-// its far point is the rendered opposite corner, not the raw end.
+// its far point is the rendered opposite corner, not the raw end — and both
+// anchors spin with a rotated square so the grips sit on what's painted.
 export function measurementAnchors(m) {
   const s = normalizeMeasurement(m);
   if (s.shape !== 'square') return { origin: s.origin, end: s.end };
   const { x, y, side } = squareRect(s);
-  return {
-    origin: s.origin,
-    end: {
-      x: s.end.x >= s.origin.x ? x + side : x,
-      y: s.end.y >= s.origin.y ? y + side : y,
-    },
+  const far = {
+    x: s.end.x >= s.origin.x ? x + side : x,
+    y: s.end.y >= s.origin.y ? y + side : y,
   };
+  if (!s.rotation) return { origin: s.origin, end: far };
+  const c = squareCentre(s);
+  return { origin: rotateAboutDeg(s.origin, c, s.rotation), end: rotateAboutDeg(far, c, s.rotation) };
 }
 
 // The straight-line size of a Measurement in Scene-Space pixels, before scale —
@@ -145,7 +202,11 @@ export function measurementShapeSvg(m) {
   }
   if (shape === 'square') {
     const r = squareRect(s);
-    return `<rect x="${round(r.x)}" y="${round(r.y)}" width="${round(r.side)}" height="${round(r.side)}" />`;
+    // A persisted spin renders as an SVG rotate about the centre — the same
+    // transform the region/anchors math mirrors, so paint and hit-test agree.
+    const c = squareCentre(s);
+    const rot = s.rotation ? ` transform="rotate(${round(s.rotation)} ${round(c.x)} ${round(c.y)})"` : '';
+    return `<rect x="${round(r.x)}" y="${round(r.y)}" width="${round(r.side)}" height="${round(r.side)}"${rot} />`;
   }
   // cone: apex at origin, base centred at origin + dir·L with full width == L, so
   // the two base corners sit ±L/2 along the perpendicular — the D&D 5e cone whose
@@ -172,7 +233,8 @@ function coneVerts(s) {
 
 // A Measurement's covered region as a plain geometric description (with a bounding
 // box), so a caller can test which Grid cells it touches without re-deriving each
-// shape's math. Kinds: 'seg' (ruler), 'tri' (cone), 'circle', 'rect' (square).
+// shape's math. Kinds: 'seg' (ruler), 'tri' (cone), 'circle', 'rect' (square),
+// 'quad' (a rotated square — its four spun corners in paint order).
 export function measurementRegion(m) {
   const s = normalizeMeasurement(m);
   const { shape, origin: o, end: e } = s;
@@ -182,7 +244,13 @@ export function measurementRegion(m) {
   }
   if (shape === 'square') {
     const r = squareRect(s);
-    return { kind: 'rect', x: r.x, y: r.y, w: r.side, h: r.side, bbox: [r.x, r.y, r.x + r.side, r.y + r.side] };
+    if (!s.rotation) {
+      return { kind: 'rect', x: r.x, y: r.y, w: r.side, h: r.side, bbox: [r.x, r.y, r.x + r.side, r.y + r.side] };
+    }
+    const pts = squareCorners(s);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return { kind: 'quad', pts, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
   }
   if (shape === 'cone') {
     const pts = coneVerts(s);
@@ -371,7 +439,23 @@ function distToSeg(px, py, ax, ay, bx, by) {
   const cy = ay + t * dy;
   return Math.hypot(px - cx, py - cy);
 }
-function regionHitsRect(region, rx, ry, rw, rh) {
+// A quad splits into two triangles along a diagonal, so every quad test rides
+// the triangle predicates.
+function quadTris(pts) {
+  return [
+    [pts[0], pts[1], pts[2]],
+    [pts[0], pts[2], pts[3]],
+  ];
+}
+function triCircleHit(t, cx, cy, rad) {
+  if (pointInTri(cx, cy, t)) return true;
+  const edges = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
+  return edges.some(([a, b]) => distToSeg(cx, cy, a[0], a[1], b[0], b[1]) <= rad);
+}
+// Does the region overlap an axis-aligned rect? Exported for the selection core:
+// the marquee runs each Object's region through this, so a drag selects by real
+// shape geometry, not bounding boxes.
+export function regionHitsRect(region, rx, ry, rw, rh) {
   switch (region.kind) {
     case 'circle':
       return circleRectHit(region.cx, region.cy, region.r, rx, ry, rw, rh);
@@ -379,6 +463,8 @@ function regionHitsRect(region, rx, ry, rw, rh) {
       return region.x < rx + rw && region.x + region.w > rx && region.y < ry + rh && region.y + region.h > ry;
     case 'tri':
       return triRectHit(region.pts, rx, ry, rw, rh);
+    case 'quad':
+      return quadTris(region.pts).some((t) => triRectHit(t, rx, ry, rw, rh));
     default:
       return segRectHit(region.ax, region.ay, region.bx, region.by, rx, ry, rw, rh);
   }
@@ -390,12 +476,10 @@ function regionHitsCircle(region, cx, cy, rad) {
       return Math.hypot(region.cx - cx, region.cy - cy) <= region.r + rad;
     case 'rect':
       return circleRectHit(cx, cy, rad, region.x, region.y, region.w, region.h);
-    case 'tri': {
-      if (pointInTri(cx, cy, region.pts)) return true;
-      const t = region.pts;
-      const edges = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
-      return edges.some(([a, b]) => distToSeg(cx, cy, a[0], a[1], b[0], b[1]) <= rad);
-    }
+    case 'tri':
+      return triCircleHit(region.pts, cx, cy, rad);
+    case 'quad':
+      return quadTris(region.pts).some((t) => triCircleHit(t, cx, cy, rad));
     default:
       return distToSeg(cx, cy, region.ax, region.ay, region.bx, region.by) <= rad;
   }

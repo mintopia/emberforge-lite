@@ -20,6 +20,9 @@ import {
   measurementSvg,
   measurementRegion,
   measurementAnchors,
+  regionHitsRect,
+  rotateAboutDeg,
+  squareLocalRect,
 } from '../public/measure.js';
 
 // A 70 px / 5 ft square grid → 14 px per foot: the scale the shapes below read
@@ -218,4 +221,69 @@ test('a square’s far anchor is its rendered corner, not the raw end', () => {
   // Dragged into the opposite quadrant: the corner follows the drag's direction.
   const back = { shape: 'square', origin: { x: 100, y: 100 }, end: { x: 40, y: 90 } };
   assert.deepEqual(measurementAnchors(back).end, { x: 40, y: 40 });
+});
+
+// --- rotation (ticket 03) ----------------------------------------------------
+
+const close = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b}`);
+
+test('rotation defaults to 0, wraps mod 360, and shrugs off junk', () => {
+  assert.equal(normalizeMeasurement({ shape: 'square' }).rotation, 0);
+  assert.equal(normalizeMeasurement({ shape: 'square', rotation: 450 }).rotation, 90);
+  assert.equal(normalizeMeasurement({ shape: 'square', rotation: -90 }).rotation, 270);
+  assert.equal(normalizeMeasurement({ shape: 'square', rotation: 'spin' }).rotation, 0);
+});
+
+test('rotation only sticks to squares — end-swing shapes zero it', () => {
+  // Ruler/cone/circle rotate by swinging `end` about `origin` (ADR-0007); the
+  // gate enforces the invariant rather than storing a second, ignored angle.
+  assert.equal(normalizeMeasurement({ shape: 'ruler', rotation: 90 }).rotation, 0);
+  assert.equal(normalizeMeasurement({ shape: 'cone', rotation: 45 }).rotation, 0);
+  assert.equal(normalizeMeasurement({ shape: 'circle', rotation: 45 }).rotation, 0);
+});
+
+test('squareLocalRect is the unrotated local frame, whatever the spin', () => {
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 100, y: 30 }, rotation: 45 };
+  assert.deepEqual(squareLocalRect(m), { x: 0, y: 0, side: 100 });
+});
+
+test('a rotated square renders with an SVG rotate about its centre', () => {
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 45 };
+  assert.match(measurementShapeSvg(m), /transform="rotate\(45 5 5\)"/);
+  // Unrotated squares keep their plain rect (no transform attribute).
+  assert.doesNotMatch(measurementShapeSvg({ ...m, rotation: 0 }), /transform/);
+});
+
+test('a rotated square’s region is its spun quad; unrotated stays a rect', () => {
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 45 };
+  const region = measurementRegion(m);
+  assert.equal(region.kind, 'quad');
+  assert.equal(region.pts.length, 4);
+  const half = Math.sqrt(50); // half the diagonal
+  close(region.bbox[0], 5 - half, 1e-6);
+  close(region.bbox[2], 5 + half, 1e-6);
+  assert.equal(measurementRegion({ ...m, rotation: 0 }).kind, 'rect');
+});
+
+test('regionHitsRect treats the spun quad exactly (the vacated corner misses)', () => {
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 45 };
+  const region = measurementRegion(m);
+  assert.ok(!regionHitsRect(region, 0, 0, 0.5, 0.5), 'the old corner is outside the diamond');
+  assert.ok(regionHitsRect(region, 4.5, -2, 1, 1), 'the new top tip is inside');
+});
+
+test('a rotated square’s anchors spin with it about the centre', () => {
+  const m = { shape: 'square', origin: { x: 0, y: 0 }, end: { x: 10, y: 10 }, rotation: 90 };
+  const a = measurementAnchors(m);
+  close(a.origin.x, 10);
+  close(a.origin.y, 0);
+  close(a.end.x, 0);
+  close(a.end.y, 10);
+});
+
+test('rotateAboutDeg composes back to identity', () => {
+  const p = { x: 3, y: 7 };
+  const spun = rotateAboutDeg(rotateAboutDeg(p, { x: 1, y: 1 }, 123), { x: 1, y: 1 }, -123);
+  close(spun.x, 3);
+  close(spun.y, 7);
 });

@@ -43,11 +43,11 @@ export function isFogLayer(entry) {
 const GEOMETRY = {
   overlay(o) {
     const g = normalizeOverlay(o);
-    return { file: g.file, mime: g.mime, x: g.x, y: g.y, w: g.w, h: g.h };
+    return { file: g.file, mime: g.mime, x: g.x, y: g.y, w: g.w, h: g.h, rotation: g.rotation };
   },
   measurement(o) {
     const g = normalizeMeasurement(o);
-    return { shape: g.shape, origin: g.origin, end: g.end, highlight: g.highlight };
+    return { shape: g.shape, origin: g.origin, end: g.end, highlight: g.highlight, rotation: g.rotation };
   },
 };
 

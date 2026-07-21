@@ -1,0 +1,91 @@
+// The pure selection core (Seam A). No DOM, no network, no disk — just the
+// geometry a unified selection needs (ticket 03): where an Object sits on the
+// map (rotation-aware bounds), the combined bounds a multi-selection outlines,
+// which Objects a marquee drag picks up, and the 45° snap the rotation grabber
+// applies while Shift is held.
+//
+// Shared by the DM View only for now, but it lives behind the same Seam-A
+// contract (ADR-0005) as the shape cores it leans on: each Object's real
+// geometry comes from its own core (measurementRegion, the overlay rect), so a
+// marquee can never select by a different shape than the map paints.
+
+import { isFogLayer } from './objects.js';
+import { measurementRegion, normalizeRotation, regionHitsRect, rotateAboutDeg } from './measure.js';
+
+// Snap an angle to the nearest `step`-degree increment, wrapped into [0, 360) —
+// what Shift does to the rotation grabber.
+export function snapAngleDeg(deg, step = 45) {
+  return normalizeRotation(Math.round(deg / step) * step);
+}
+
+// An overlay's four corners in paint order, spun about its centre when rotated —
+// x/y/w/h stay the unrotated placement (the renderers rotate about the centre).
+export function overlayCorners(o) {
+  const pts = [
+    [o.x, o.y],
+    [o.x + o.w, o.y],
+    [o.x + o.w, o.y + o.h],
+    [o.x, o.y + o.h],
+  ];
+  if (!o.rotation) return pts;
+  const c = { x: o.x + o.w / 2, y: o.y + o.h / 2 };
+  return pts.map(([x, y]) => {
+    const p = rotateAboutDeg({ x, y }, c, o.rotation);
+    return [p.x, p.y];
+  });
+}
+
+// An Object's covered region in the shape cores' vocabulary (kind + bbox), so
+// the marquee tests real geometry: a measurement through its own region, an
+// overlay as its (possibly spun) rect.
+function objectRegion(o) {
+  if (o.type === 'measurement') return measurementRegion(o);
+  if (!o.rotation) {
+    return { kind: 'rect', x: o.x, y: o.y, w: o.w, h: o.h, bbox: [o.x, o.y, o.x + o.w, o.y + o.h] };
+  }
+  const pts = overlayCorners(o);
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  return { kind: 'quad', pts, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+}
+
+// An Object's axis-aligned bounds in Scene Space — what a selection outline
+// wraps. Rotation is folded in (a spun rect's bounds are its corners' extent).
+export function objectBounds(o) {
+  const [x0, y0, x1, y1] = objectRegion(o).bbox;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+// The combined bounds of a multi-selection — the one outline a group shows —
+// or null when there's nothing to wrap.
+export function groupBounds(objects) {
+  let box = null;
+  for (const o of objects ?? []) {
+    const b = objectBounds(o);
+    box = box
+      ? {
+          x: Math.min(box.x, b.x),
+          y: Math.min(box.y, b.y),
+          x1: Math.max(box.x1, b.x + b.w),
+          y1: Math.max(box.y1, b.y + b.h),
+        }
+      : { x: b.x, y: b.y, x1: b.x + b.w, y1: b.y + b.h };
+  }
+  return box ? { x: box.x, y: box.y, w: box.x1 - box.x, h: box.y1 - box.y } : null;
+}
+
+// The ids a marquee rect selects, in stack order: every visible, unlocked
+// Object whose real shape intersects the rect. Fog is a layer, not an Object;
+// locked Objects are only reachable via their list row (ticket 03); hidden ones
+// are ghosts a marquee shouldn't scoop up.
+export function marqueeHits(objects, rect) {
+  return (objects ?? [])
+    .filter(
+      (o) =>
+        !isFogLayer(o) &&
+        o.visible !== false &&
+        o.locked !== true &&
+        regionHitsRect(objectRegion(o), rect.x, rect.y, rect.w, rect.h),
+    )
+    .map((o) => o.id);
+}

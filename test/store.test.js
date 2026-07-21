@@ -614,6 +614,20 @@ test('updating a measurement moves its points and flips its highlight', () => {
   );
 });
 
+test('updating rotation persists for overlays and measurements, normalized (ticket 03)', () => {
+  const store = storeWithBackground();
+  const ovId = objectsOf(addOverlay(store, 'id2'))[0].id;
+  const spun = store.apply({ type: 'object/update', id: 'id2', objectId: ovId, patch: { rotation: 450 } });
+  assert.equal(objectsOf(spun).find((o) => o.id === ovId).rotation, 90, 'wrapped mod 360');
+
+  const mId = objectsOf(addMeasurement(store, 'id2', { shape: 'square' })).at(-1).id;
+  const mSpun = store.apply({ type: 'object/update', id: 'id2', objectId: mId, patch: { rotation: -45 } });
+  assert.equal(objectsOf(mSpun).find((o) => o.id === mId).rotation, 315);
+
+  // Junk rotation is dropped from the patch; alone it changes nothing.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: ovId, patch: { rotation: 'x' } }), null);
+});
+
 test('toggling Object visibility flips it; re-toggling to the same value is a no-op', () => {
   const store = storeWithBackground();
   const added = addOverlay(store, 'id2');

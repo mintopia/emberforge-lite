@@ -99,7 +99,12 @@
               if (o.type === "fog") return p.scene.fog ? fogImage(p.scene) : "";
               if (o.visible === false || o.shared !== true) return "";
               if (o.type === "overlay") {
-                return `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none" />`;
+                // A persisted rotation spins the image about its centre — the
+                // same transform the DM View paints (ADR-0007).
+                const spin = o.rotation
+                  ? ` transform="rotate(${o.rotation} ${o.x + o.w / 2} ${o.y + o.h / 2})"`
+                  : "";
+                return `<image href="${asset(o.file)}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none"${spin} />`;
               }
               if (o.type === "measurement") {
                 const hl = o.highlight ? measurementCellsSvg(grid, { w, h }, o) : "";

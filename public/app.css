@@ -1516,9 +1516,74 @@ body {
 .overlay-frame .handle.n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
 .overlay-frame .handle.s { left: 50%; bottom: 0; transform: translate(-50%, 50%); cursor: ns-resize; }
 
-/* Endpoint grips on the selected Measurement: round (a point, not an edge),
-   counter-scaled like the Camera/Overlay handles. The layer itself is
-   click-through; only the grips take the pointer. */
+/* The marquee: the rubber-band rect a plain drag draws on empty canvas to scoop
+   up a multi-selection. Counter-scaled hairline like the other edit chrome. */
+.marquee {
+  position: absolute;
+  border: calc(1px / var(--zoom, 1)) dashed var(--ember-bright);
+  background: var(--ember-tint);
+  pointer-events: none;
+}
+
+/* The selection chrome above everything: the combined outline a multi-selection
+   wears and the rotation grabber above a single pick. The layer is
+   click-through; only the grabber takes the pointer. */
+.selection-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.group-outline {
+  position: absolute;
+  border: calc(1.5px / var(--zoom, 1)) dashed var(--ember-bright);
+  border-radius: calc(2px / var(--zoom, 1));
+  box-shadow: 0 0 12px var(--ember-glow) inset;
+}
+/* The rotation arm: a container in the Object's own (unrotated) local frame
+   carrying the renderer's rotate transform, so its stem and grabber turn with
+   the shape. For end-swung shapes it's a zero-size frame pinned at the origin
+   (their centre of rotation), so left:50%/bottom:50% degenerate to the pivot
+   itself and one rule set serves both. */
+.rotate-arm {
+  position: absolute;
+  pointer-events: none;
+}
+/* The stem: a hairline linking the centre of rotation to the grabber. */
+.rotate-arm .rotate-stem {
+  position: absolute;
+  left: 50%;
+  bottom: 50%;
+  top: calc(-24px / var(--zoom, 1));
+  width: calc(1.5px / var(--zoom, 1));
+  transform: translateX(-50%);
+  background: var(--ember-bright);
+}
+/* The grabber: circular (it turns), unlike the square resize handles. */
+.rotate-arm .handle--rotate {
+  position: absolute;
+  left: 50%;
+  top: calc(-24px / var(--zoom, 1));
+  width: calc(14px / var(--zoom, 1));
+  height: calc(14px / var(--zoom, 1));
+  background: var(--bg);
+  border: calc(2px / var(--zoom, 1)) solid var(--ember-bright);
+  border-radius: var(--r-full);
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+
+/* The group panel's action buttons wrap into rows. */
+.multi-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Endpoint grips on the selected Measurement, counter-scaled like the
+   Camera/Overlay handles. The layer itself is click-through; only the grips
+   take the pointer. */
 .measure-handles {
   position: absolute;
   inset: 0;
@@ -1530,7 +1595,8 @@ body {
   height: calc(12px / var(--zoom, 1));
   background: var(--ember-bright);
   border: calc(2px / var(--zoom, 1)) solid var(--bg);
-  border-radius: var(--r-full);
+  /* Square like every resize handle — round is reserved for the rotation grabber. */
+  border-radius: calc(2px / var(--zoom, 1));
   transform: translate(-50%, -50%);
   pointer-events: auto;
   cursor: move;
@@ -2140,11 +2206,14 @@ body.viewer {
   font-size: 11px;
 }
 
-/* A locked Overlay frame in edit mode: dashed, non-interactive, no handles. */
+/* A locked Overlay frame in edit mode: dashed, no handles, and pointer-inert —
+   clicks pass through to the topmost unlocked Object beneath (ticket 03); the
+   list row is the one way to pick it. */
 .overlay-frame.is-locked {
   cursor: default;
   border-style: dashed;
   opacity: 0.7;
+  pointer-events: none;
 }
 
 /* The Fog brush ring: a fixed-position circle centred on the cursor, sized to the

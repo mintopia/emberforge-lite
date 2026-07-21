@@ -98,3 +98,10 @@ test('scaling cannot collapse the overlay below the minimum', () => {
   const next = scaleOverlay(rect, 'se', -1000, 0);
   assert.ok(next.w >= 24 && next.h >= 12, 'clamped to a minimum, aspect held');
 });
+
+test('rotation defaults to 0, wraps mod 360, and shrugs off junk (ticket 03)', () => {
+  assert.equal(normalizeOverlay({ file: 'a.png' }).rotation, 0);
+  assert.equal(normalizeOverlay({ file: 'a.png', rotation: 450 }).rotation, 90);
+  assert.equal(normalizeOverlay({ file: 'a.png', rotation: -90 }).rotation, 270);
+  assert.equal(normalizeOverlay({ file: 'a.png', rotation: 'spin' }).rotation, 0);
+});

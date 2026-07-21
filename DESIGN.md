@@ -157,12 +157,21 @@ Semantic, never arbitrary: `--z-canvas 0` → `controls 10` → `panel 20` →
   two-part panel: a **context section** on top + an **object-list accordion**
   below. Tool and selection are mutually exclusive, so the context section shows
   exactly one thing — the active creation/brush tool's settings, or the selected
-  Object's config, or nothing (neutral pointer, no selection). The object list is
+  Object's config (one Object → its panel; a multi-selection → the group panel:
+  shared per-type controls for a same-type pick, the common axes for a mixed
+  one), or nothing (neutral pointer, no selection). The object list is
   the vector-tool layer list: one draggable row per Object (plus the pinned
   Camera row at top and the Fog row in place), each with an eye (visible), a
   padlock (locked), and the azure/violet shared signal. Selected Objects get a
-  clear outline + drag/resize handles on the canvas; Locked Objects are pickable
-  only from their row.
+  clear outline + drag/resize handles on the canvas (resize is single-pick
+  only; a group wears one combined dashed outline and moves together);
+  shift-click adds/removes a pick and an empty-canvas drag is the marquee (pan
+  is Space/middle-drag under Select). A single pick grows a **rotation arm** —
+  a circular grabber linked by a stem to the Object's centre of rotation,
+  turning with the shape (resize handles stay square; round is reserved for
+  the grabber) — every Object rotates except the Camera; Shift snaps to 45°.
+  Locked Objects are pickable only from their row, clicks on the
+  canvas pass through them, and their handles stay inert until unlocked.
 - **The stage is a stack of layers** in Scene Space, bottom to top: map →
   Objects-below-fog → **fog** → Objects-above-fog → grid → ephemeral pings →
   camera frame. The Object band (Overlays, Text, Drawings, Measurements) is one
