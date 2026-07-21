@@ -715,10 +715,10 @@ body {
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit) {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit) {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit)
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit)
   .camera:not(.is-locked) {
   cursor: move;
 }
