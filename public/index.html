@@ -51,36 +51,39 @@
       <!-- Slim tab to re-open the library once it's folded away. -->
       <button class="library-expand" id="library-expand" title="Show the library" aria-label="Show the library">»</button>
 
-      <!-- Stage: the Scene under edit, with the Camera frame and Grid overlaid.
-           The editing Scene may differ from the one On Air. A status bar spans the
-           bottom with the cursor position and zoom controls. -->
-      <main class="stage">
-        <!-- Docked tool bar across the top of the stage: the tool switcher plus the
-             On-air state. Rendered from state; hidden when no Scene is open. -->
+      <!-- Workspace: the toolbar spans the full width above the stage AND the
+           inspector; below it sit the stage (left) and the inspector (right). -->
+      <div class="workspace">
+        <!-- Docked tool bar across the top: Go Live at the far left, the tools in
+             the middle, Config at the far right. Rendered from state; hidden when no
+             Scene is open. -->
         <div class="toolbar-dock" id="toolbar" hidden><!-- rendered from state --></div>
-        <div class="stage-inner" id="stage"><!-- rendered from state --></div>
-        <div class="statusbar" id="statusbar" hidden>
-          <span class="sb-item sb-pos" title="Cursor position in Scene Space">
-            <span class="sb-ico" aria-hidden="true">✛</span>
-            <span class="mono" id="sb-pos">—</span>
-            <span class="sb-unit">px</span>
-          </span>
-          <span class="spacer"></span>
-          <span class="sb-item sb-zoom" role="group" aria-label="Zoom">
-            <button class="sb-btn" id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
-            <button class="sb-btn mono" id="zoom-pct" title="Reset zoom to fit" aria-label="Zoom level; click to fit">100%</button>
-            <button class="sb-btn" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
-            <button class="sb-btn sb-fit" id="zoom-fit" title="Fit the Scene to the view" aria-label="Fit">Fit</button>
-          </span>
+        <div class="workspace-body">
+          <!-- Stage: the Scene under edit, with the Camera frame and Grid overlaid.
+               A status bar spans the bottom with the cursor position and zoom. -->
+          <main class="stage">
+            <div class="stage-inner" id="stage"><!-- rendered from state --></div>
+            <div class="statusbar" id="statusbar" hidden>
+              <span class="sb-item sb-pos" title="Cursor position in Scene Space">
+                <span class="sb-ico" aria-hidden="true">✛</span>
+                <span class="mono" id="sb-pos">—</span>
+                <span class="sb-unit">px</span>
+              </span>
+              <span class="spacer"></span>
+              <span class="sb-item sb-zoom" role="group" aria-label="Zoom">
+                <button class="sb-btn" id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+                <button class="sb-btn mono" id="zoom-pct" title="Reset zoom to fit" aria-label="Zoom level; click to fit">100%</button>
+                <button class="sb-btn" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+                <button class="sb-btn sb-fit" id="zoom-fit" title="Fit the Scene to the view" aria-label="Fit">Fit</button>
+              </span>
+            </div>
+          </main>
+
+          <!-- Inspector: the panel set for the active tool (no header — the toolbar
+               above names the tool). Sections fold; content fills the rail. -->
+          <aside class="inspector" id="inspector" data-tool="config"><!-- rendered from state --></aside>
         </div>
-      </main>
-
-      <!-- Inspector: a pinned Scene header over a Grid / Overlays / tool-options
-           accordion. Each section folds; the whole rail collapses (below). -->
-      <aside class="inspector" id="inspector" data-tool="select"><!-- rendered from state --></aside>
-
-      <!-- Slim tab to re-open the inspector once it's folded away. -->
-      <button class="inspector-expand" id="inspector-expand" title="Show the inspector" aria-label="Show the inspector">«</button>
+      </div>
     </div>
 
     <!-- Themed confirm dialog for destructive actions (replaces OS confirm()).

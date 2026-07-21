@@ -52,7 +52,6 @@ function overlayLocked(id) {
 }
 
 let libraryCollapsed = false; // the Campaign/Scene rail folded away for more stage
-let inspectorCollapsed = false; // the inspector rail folded away for more stage
 const inspectorClosed = new Set(); // inspector accordion sections the DM folded (view-only)
 let camDrag = null; // in-flight Camera pan/resize gesture, or null when idle
 let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the panel
@@ -523,34 +522,17 @@ function renderScene(scene, campaign) {
 // The inspector is gated by the active tool. 'Config' shows the scene-settings
 // panels (Background, Grid, Camera); 'Select' shows the Overlays list + selection;
 // the Fog / Measure tools show their options; Ping has nothing to configure.
-const INSPECTOR_TITLE = {
-  config: 'Scene',
-  select: 'Overlays',
-  'fog-reveal': 'Fog brush',
-  'fog-hide': 'Fog brush',
-  ruler: 'Measurement',
-  cone: 'Measurement',
-  circle: 'Measurement',
-  square: 'Measurement',
-  ping: 'Ping',
-};
-
 function renderInspector() {
   if (gridSliding) return;
   inspectorEl.dataset.tool = activeTool;
-  // A slim head bar naming the current panel set, with the rail's collapse control.
-  const head = `
-    <div class="panel-head insp-head">
-      <h2>${INSPECTOR_TITLE[activeTool] ?? 'Inspector'}</h2>
-      <button class="btn btn--ghost btn--icon" data-action="inspector-collapse"
-              title="Collapse the inspector" aria-label="Collapse the inspector">»</button>
-    </div>`;
+  // No header: the toolbar above the inspector already names the active tool. The
+  // inspector is just the panel set for that tool, filling the rail.
   const editing = editingScene();
   if (!editing) {
-    inspectorEl.innerHTML = `${head}<p class="empty">Pick a Scene in the library to edit it.</p>`;
+    inspectorEl.innerHTML = `<p class="empty">Pick a Scene in the library to edit it.</p>`;
     return;
   }
-  inspectorEl.innerHTML = head + inspectorBody(editing.scene, editing.campaign);
+  inspectorEl.innerHTML = inspectorBody(editing.scene, editing.campaign);
 }
 
 // The inspector's contents for the active tool.
@@ -607,7 +589,6 @@ function overlayCountBadge(scene) {
 // canvas selection should pull its section forward (ticket criterion 7).
 function focusInspectorSection(id) {
   inspectorClosed.delete(id);
-  if (inspectorCollapsed) setInspectorCollapsed(false);
   renderInspector();
   inspectorEl.querySelector(`.insp-section[data-section="${id}"]`)?.scrollIntoView({
     block: 'nearest',
@@ -769,28 +750,35 @@ const isMeasureTool = () => toolGroup(activeTool) === 'measure';
 // The tool palette (DESIGN.md §Layout): a WAI-ARIA tablist docked across the top of
 // the stage. The active tool carries aria-selected and is the only one in the tab
 // order; Arrow/Home/End move between them (see the toolbar keydown handler).
-function toolbar() {
-  const btn = (t) =>
-    `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
+function toolButton(t) {
+  return `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
        data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
        title="${t.label} (${t.key})" aria-label="${t.label}"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
-  // A hairline separator between tool groups (select | fog | measure | ping).
-  const items = TOOLS.map((t, i) => {
-    const sep = i > 0 && TOOLS[i - 1].group !== t.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
-    return sep + btn(t);
-  }).join('');
+}
+
+// The centre tool cluster: every tool except Config (which is pinned to the far
+// right of the bar). A hairline separates the groups (select | fog | measure | ping).
+function toolbar() {
+  const tools = TOOLS.filter((t) => t.id !== 'config');
+  const items = tools
+    .map((t, i) => {
+      const sep = i > 0 && tools[i - 1].group !== t.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
+      return sep + toolButton(t);
+    })
+    .join('');
   return `<div class="tool-bar" role="tablist" aria-label="Tools">${items}</div>`;
 }
 
 // The On-air state shown at the right of the docked toolbar: a live chip when the
 // edited Scene is what players see, or the explicit Put-on-air hand-off otherwise
 // (switching Scenes no longer presents them — ticket criterion 1).
+// The Go-Live control at the far left of the toolbar. Both states share one fixed
+// footprint so the bar doesn't reflow when a Scene goes on air: a live indicator
+// when it's presented, the Go-Live button otherwise.
 function stageBadge(scene) {
   return scene.id === state.presentedSceneId
-    ? `<span class="stage-badge chip chip--live"><span class="dot dot--pulse"></span> On air</span>`
-    : `<span class="stage-badge stage-badge--off">
-         <button class="btn btn--primary btn--sm" data-action="go-live" data-id="${scene.id}">Put on air</button>
-       </span>`;
+    ? `<span class="stage-badge stage-badge--live"><span class="dot dot--pulse"></span>Live</span>`
+    : `<button class="stage-badge stage-badge--go" data-action="go-live" data-id="${scene.id}">Go Live</button>`;
 }
 
 // Render the docked toolbar: the tool tabs and the On-air badge. Hidden when no
@@ -798,8 +786,10 @@ function stageBadge(scene) {
 function renderToolbar() {
   const editing = editingScene();
   toolbarEl.hidden = !editing;
+  // Go Live (far left) · the tool cluster · Config (far right).
+  const config = TOOLS.find((t) => t.id === 'config');
   toolbarEl.innerHTML = editing
-    ? `${toolbar()}<span class="toolbar-spacer"></span>${stageBadge(editing.scene)}`
+    ? `${stageBadge(editing.scene)}<span class="toolbar-spacer"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
     : '';
 }
 
@@ -1723,17 +1713,6 @@ function setLibraryCollapsed(collapsedNext) {
 }
 document.getElementById('library-collapse')?.addEventListener('click', () => setLibraryCollapsed(true));
 document.getElementById('library-expand')?.addEventListener('click', () => setLibraryCollapsed(false));
-
-// Fold the inspector rail away for more stage; a slim tab brings it back (mirrors
-// the library). View-local, like the other DM-window preferences.
-function setInspectorCollapsed(next) {
-  inspectorCollapsed = next;
-  document.querySelector('.app')?.classList.toggle('inspector-collapsed', inspectorCollapsed);
-}
-inspectorEl.addEventListener('click', (e) => {
-  if (e.target.closest('[data-action="inspector-collapse"]')) setInspectorCollapsed(true);
-});
-document.getElementById('inspector-expand')?.addEventListener('click', () => setInspectorCollapsed(false));
 
 // Remember which accordion sections the DM folds so a re-render keeps them shut
 // (like the campaign folds). Fired on the capture phase — <details> toggle doesn't

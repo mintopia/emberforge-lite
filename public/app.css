@@ -359,22 +359,35 @@ body {
 
 .app {
   display: grid;
-  /* Rails flex within a range so the stage keeps room on smaller laptops; the
-     stage is minmax(0, 1fr) so its content can't blow the track out and push a
-     rail off-screen. A ~1200px breakpoint tightens the rails further. */
-  grid-template-columns:
-    minmax(240px, 300px)
-    minmax(0, 1fr)
-    minmax(288px, 340px);
+  /* Two columns: the library rail and the workspace (toolbar + stage + inspector).
+     The library flexes within a range; the workspace is minmax(0, 1fr) so its
+     content can't blow the track out. A ~1200px breakpoint tightens the rails. */
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
   height: calc(100vh - 52px);
+}
+
+/* Workspace: the toolbar spans the full width across the top, the stage and the
+   inspector share the row beneath it. */
+.workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(288px, 340px);
 }
 
 @media (max-width: 1200px) {
   .app {
-    grid-template-columns:
-      minmax(200px, 240px)
-      minmax(0, 1fr)
-      minmax(260px, 300px);
+    grid-template-columns: minmax(200px, 240px) minmax(0, 1fr);
+  }
+  .workspace-body {
+    grid-template-columns: minmax(0, 1fr) minmax(260px, 300px);
   }
 }
 
@@ -1771,16 +1784,45 @@ body.viewer {
 
 /* --- DM View improvements --------------------------------------------------- */
 
-/* The On-air badge, docked at the right end of the toolbar: live status, or the
-   hand-off that puts the edited Scene on air. */
+/* The Go-Live control at the far left of the toolbar. Both states share one fixed
+   footprint so the bar never reflows when the Scene goes on air. */
 .stage-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--sp-2);
   flex: none;
-}
-.stage-badge--off {
+  box-sizing: border-box;
+  min-width: 96px;
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
   font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+/* Off air: the ember hand-off button. */
+.stage-badge--go {
+  color: var(--ember-ink);
+  background: var(--ember);
+  border-color: var(--ember);
+  cursor: pointer;
+}
+.stage-badge--go:hover {
+  filter: brightness(1.08);
+}
+.stage-badge--go:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+/* On air: the live indicator, same size as the button. */
+.stage-badge--live {
+  color: var(--live);
+  background: var(--live-tint);
 }
 
 /* Status bar: cursor position (left) and zoom controls (right). */
@@ -1863,10 +1905,9 @@ body.viewer {
   display: none;
 }
 /* Collapsed: the library is out of flow (display:none) and the re-open tab is
-   absolutely positioned, so only the stage + inspector remain in the grid — two
-   tracks, not three, or the stage would land on the zero-width column. */
+   absolutely positioned, so only the workspace remains — a single track. */
 .app.library-collapsed {
-  grid-template-columns: minmax(0, 1fr) minmax(288px, 340px);
+  grid-template-columns: minmax(0, 1fr);
 }
 .app.library-collapsed .library {
   display: none;
@@ -2029,10 +2070,6 @@ body.viewer {
 
 /* --- Inspector accordion ---------------------------------------------------- */
 
-.insp-head {
-  border-bottom: 1px solid var(--border);
-}
-
 .insp-sections {
   display: flex;
   flex-direction: column;
@@ -2125,45 +2162,6 @@ body.viewer {
   color: var(--danger);
 }
 
-/* --- Inspector collapse ----------------------------------------------------- */
-
-.inspector-expand {
-  display: none;
-}
-/* Collapsed: the inspector is out of flow and the re-open tab is absolutely
-   positioned on the right edge, so only the library + stage remain in the grid. */
-.app.inspector-collapsed {
-  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
-}
-.app.inspector-collapsed .inspector {
-  display: none;
-}
-/* Both rails folded: the stage takes the whole width. */
-.app.library-collapsed.inspector-collapsed {
-  grid-template-columns: minmax(0, 1fr);
-}
-.app.inspector-collapsed .inspector-expand {
-  position: absolute;
-  right: 0;
-  top: calc(52px + var(--sp-3));
-  z-index: var(--z-controls);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 40px;
-  padding: 0;
-  color: var(--ink-muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-right: none;
-  border-radius: var(--r-md) 0 0 var(--r-md);
-  cursor: pointer;
-}
-.app.inspector-collapsed .inspector-expand:hover {
-  color: var(--ink);
-  background: var(--surface-3);
-}
 
 /* --- Prompt modal ----------------------------------------------------------- */
 
