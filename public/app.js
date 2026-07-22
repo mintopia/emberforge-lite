@@ -37,6 +37,7 @@ import {
 } from './drawing.js';
 import {
   wallSvg,
+  wallSegments,
   blockingSegments,
   nearestOpenEnd,
   nearestWallVertex,
@@ -51,7 +52,7 @@ import {
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from './wall.js';
-import { normalizeDoor, doorSvg } from './door.js';
+import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -828,12 +829,30 @@ function doorPreviewLayer(bg) {
 function doorPreviewContent(bg) {
   const d = doorDraw;
   const h = doorHover;
-  if (!d && !h?.snap) return '';
+  const convert = doorConvertSegment();
+  if (!d && !h?.snap && !convert) return '';
   const path = d?.b ? `<path d="M ${d.a.x} ${d.a.y} L ${d.b.x} ${d.b.y}" />` : '';
+  // The hovered wall segment lit up in door amber — the "click converts
+  // *this*" affordance (ticket 06), resolved live from the Scene so an echo's
+  // re-render mid-hover repaints the truth, not a stale segment.
+  const highlight = convert
+    ? `<path class="door-convert" d="M ${convert.a.x} ${convert.a.y} L ${convert.b.x} ${convert.b.y}" />`
+    : '';
   const ring = h?.snap
     ? `<span class="wall-snap-ring" style="left:${(h.snap.x / bg.w) * 100}%;top:${(h.snap.y / bg.h) * 100}%"></span>`
     : '';
-  return `<svg class="wall-layer door-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${path}</svg>${ring}`;
+  return `<svg class="wall-layer door-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${highlight}${path}</svg>${ring}`;
+}
+
+// The hovered conversion target as a live segment, or null — re-resolved from
+// the Scene per paint (never cached geometry): a wall reshaped under the
+// hover by an echo drops or moves the highlight honestly.
+function doorConvertSegment() {
+  if (!doorConvert) return null;
+  const scene = editingScene()?.scene;
+  const wall = scene && sceneWalls(scene).find((o) => o.id === doorConvert.id);
+  if (!wall || wall.locked || wall.visible === false) return null;
+  return wallSegments(wall)[doorConvert.segIndex] ?? null;
 }
 
 // Vertex grips for the single picked Wall (ticket 04) — the Google Maps
@@ -930,9 +949,10 @@ function selectionLayer(scene) {
   // A Light never rotates (a point has no spin) — its chrome is the marker
   // layer's ring instead, so it takes no rotation arm. A Wall never rotates
   // at all (user decision, ticket 04): its orientation is its points, and
-  // reshaping happens vertex by vertex — so no gizmo either.
+  // reshaping happens vertex by vertex — so no gizmo either. A Door is the
+  // same ruling (and rotationPivot would read an origin it doesn't have).
   const arm =
-    single && !single.locked && single.type !== 'light' && single.type !== 'wall'
+    single && !single.locked && single.type !== 'light' && single.type !== 'wall' && single.type !== 'door'
       ? rotationArm(single, bg)
       : '';
   if (!outline && !arm) return '';
@@ -2050,6 +2070,7 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     wallHover = null;
     doorDraw = null; // an in-progress door drag cancels too (ticket 05)
     doorHover = null;
+    doorConvert = null; // the conversion highlight dies with the tool (ticket 06)
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
@@ -6091,6 +6112,13 @@ function onWallEditUp() {
 // chip): a single click only selects, so a misclick can never swing a door.
 let doorDraw = null; // { sceneId, a, b } while a Door is being press-dragged
 let doorHover = null; // { p, snap } — the resolved cursor, for the snap ring
+// The wall segment the Door tool is hovering ({ id, segIndex }, ticket 06) —
+// the one a click would convert to a Door in place. The highlight is the
+// "click converts *this*" affordance, so it must be legible before commit;
+// while it's live the placement snap ring rests (the hover means convert,
+// not place). Locked walls never set it: their hit strokes are unarmed under
+// this tool's CSS, and conversion is an edit locking refuses.
+let doorConvert = null;
 
 function paintDoorPreview() {
   const layer = stageEl.querySelector('[data-door-preview]');
@@ -6099,7 +6127,9 @@ function paintDoorPreview() {
 }
 
 // The snap ring follows the bare pointer — no button held (the wall-hover
-// idiom). Mid-drag the window move handler paints instead.
+// idiom). Mid-drag the window move handler paints instead. Over a wall's line
+// the hover means convert (ticket 06): the pressed segment lights up and the
+// placement ring rests — one pointer, one promise at a time.
 stageEl.addEventListener('pointermove', (e) => {
   if (!isDoorTool() || doorDraw) return;
   const canvas = stageEl.querySelector('.scene-canvas');
@@ -6108,9 +6138,23 @@ stageEl.addEventListener('pointermove', (e) => {
   const rect = canvas.getBoundingClientRect();
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
-  doorHover = inside ? resolveWallPoint(e, rect, scene) : null;
+  doorConvert = inside ? doorConvertTarget(e, rect, scene) : null;
+  doorHover = inside && !doorConvert ? resolveWallPoint(e, rect, scene) : null;
   paintDoorPreview();
 });
+
+// The wall segment this pointer event is on, as a conversion target
+// ({ id, segIndex }), or null. Rides the armed hit stroke (CSS arms it under
+// this tool for unlocked walls only, so a locked wall never even hovers),
+// then resolves which segment was touched exactly like the line-press pick.
+function doorConvertTarget(e, rect, scene) {
+  const lineEl = e.target.closest?.('[data-wall-id]');
+  const wall = lineEl && sceneWalls(scene).find((o) => o.id === lineEl.dataset.wallId);
+  if (!wall || wall.locked) return null;
+  const at = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const segIndex = wallHitSegment(wall, at, (WALL_PICK_PX * scene.background.w) / rect.width);
+  return segIndex >= 0 ? { id: wall.id, segIndex } : null;
+}
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isDoorTool() || isPanGesture(e) || e.button !== 0) return;
@@ -6143,6 +6187,38 @@ stageEl.addEventListener('pointerdown', (e) => {
       renderInspector();
     }
     beginDoorLinePress(e, door);
+    return;
+  }
+  // A press on a wall's line converts the touched segment to a Door in place
+  // (ticket 06) — on the press itself, like the double-press toggle: there is
+  // no drag to wait out, a wall line under this tool means exactly this. The
+  // wall half is ordered update-then-add on the socket (the fuse rule), the
+  // Door added last so its echo lands on the already-split wall; born Closed,
+  // so lighting is unchanged at the moment of conversion. Locked walls never
+  // reach here — their hit strokes are unarmed under this tool's CSS.
+  const wallEl = e.target.closest('[data-wall-id]');
+  const wall = wallEl && sceneWalls(scene).find((o) => o.id === wallEl.dataset.wallId);
+  if (wall && !wall.locked) {
+    const target = doorConvertTarget(e, rect, scene);
+    const plan = target && segmentToDoorPlan(wall, target.segIndex);
+    doorConvert = null;
+    doorHover = null;
+    paintDoorPreview();
+    if (plan) {
+      if (plan.wall.op === 'remove') {
+        sendObject({ type: 'object/remove', objectId: wall.id });
+      } else {
+        sendObject({
+          type: 'object/update',
+          objectId: wall.id,
+          patch: { points: plan.wall.op === 'split' ? plan.wall.keep : plan.wall.points, closed: false },
+        });
+        if (plan.wall.op === 'split') {
+          sendObject({ type: 'object/add', object: { type: 'wall', points: plan.wall.add, closed: false } });
+        }
+      }
+      sendObject({ type: 'object/add', object: { type: 'door', points: plan.door.points } });
+    }
     return;
   }
   if (selection.size) {

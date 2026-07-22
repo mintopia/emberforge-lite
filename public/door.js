@@ -14,7 +14,7 @@
 //   { points: [{x,y}, {x,y}], open }
 // in Scene-Space pixels. Born Closed: a placed door seals its gap immediately.
 
-import { wallPathD } from './wall.js';
+import { wallPathD, wallSegments, normalizeWall, removeWallSegment } from './wall.js';
 
 export const DOOR_POINTS = 2; // one segment exactly — a Door is a gap-plug, not a chain
 
@@ -41,6 +41,35 @@ export function normalizeDoor(d) {
     .map((p) => ({ x: round(p.x), y: round(p.y) }));
   if (points.length < DOOR_POINTS) points = [];
   return { id: o.id, points, open: o.open === true };
+}
+
+// The meaning of clicking a wall segment with the Door tool (ticket 06): the
+// segment's two endpoints become a Door in place, and the Wall splits around
+// it. Returned as a plan, the fuseDraw/removeWallSegment idiom:
+//   null                                    — bad index: nothing converts
+//   { door: { points }, wall: <wall plan> } — the Door to add, plus what the
+//     conversion does to the Wall:
+//       { op: 'remove' }                    — a 2-point wall's only segment
+//                                             converted: no wall remains
+//       { op: 'update', points, closed }    — a loop opened at the doorway, or
+//                                             an open chain trimmed at an end
+//       { op: 'split', keep, add }          — an interior segment converted:
+//                                             the original keeps the head
+//                                             chain, the tail is a new wall
+// The wall half is removeWallSegment's plan verbatim (ticket 08's machinery —
+// the doorway IS a segment removal, geometrically), except the sole-segment
+// case: removal refuses it (a Wall dies by its list row), conversion means it
+// (the Door replaces the wall outright). The Door is born Closed by the
+// store's gate, so lighting cannot change at the moment of conversion.
+// Locked walls are the caller's refusal — locking is a gesture guard, and
+// this core owns geometry only.
+export function segmentToDoorPlan(w, segIndex) {
+  const s = normalizeWall(w);
+  const segments = wallSegments(s);
+  if (!Number.isInteger(segIndex) || segIndex < 0 || segIndex >= segments.length) return null;
+  const door = { points: [{ ...segments[segIndex].a }, { ...segments[segIndex].b }] };
+  if (!s.closed && segments.length === 1) return { door, wall: { op: 'remove' } };
+  return { door, wall: removeWallSegment(s, segIndex) };
 }
 
 // The Door as an SVG group in Scene Space — one segment, DM View only (players

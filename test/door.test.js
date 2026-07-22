@@ -9,8 +9,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { normalizeDoor, doorSvg, DOOR_POINTS } from '../public/door.js';
-import { blockingSegments, wallVertices, nearestWallVertex } from '../public/wall.js';
+import { normalizeDoor, doorSvg, segmentToDoorPlan, DOOR_POINTS } from '../public/door.js';
+import { blockingSegments, wallVertices, nearestWallVertex, fuseDraw } from '../public/wall.js';
 
 const SEG = [
   { x: 10, y: 20 },
@@ -106,4 +106,85 @@ test('nearestWallVertex reaches a Door end like any wall corner', () => {
   const objects = [{ id: 'd1', type: 'door', points: SEG }];
   const v = nearestWallVertex({ x: 112, y: 21 }, objects, 5);
   assert.deepEqual({ x: v.x, y: v.y }, { x: 110, y: 20 });
+});
+
+// --- segment-to-door conversion (ticket 06) ----------------------------------
+
+// A closed 100×100 room and a 4-point open chain, the two shapes every
+// conversion case walks.
+const RECT = [
+  { x: 0, y: 0 },
+  { x: 100, y: 0 },
+  { x: 100, y: 100 },
+  { x: 0, y: 100 },
+];
+
+test('converting an edge of a closed rectangle yields one open 4-point chain plus that edge as the Door', () => {
+  const plan = segmentToDoorPlan({ points: RECT, closed: true }, 1);
+  assert.deepEqual(plan.door.points, [RECT[1], RECT[2]]);
+  assert.equal(plan.wall.op, 'update');
+  assert.equal(plan.wall.closed, false);
+  // The loop minus that edge: all four corners survive, rewound to walk from
+  // the cut's far side round to its near side.
+  assert.deepEqual(plan.wall.points, [RECT[2], RECT[3], RECT[0], RECT[1]]);
+});
+
+test('conversion leaves the blocking geometry identical — lighting cannot change until the Door opens', () => {
+  const wall = { id: 'w1', type: 'wall', points: RECT, closed: true };
+  const before = blockingSegments([wall]);
+  const plan = segmentToDoorPlan(wall, 1);
+  const after = blockingSegments([
+    { id: 'w1', type: 'wall', points: plan.wall.points, closed: false },
+    { id: 'd1', type: 'door', points: plan.door.points }, // born Closed
+  ]);
+  const key = (s) => [s.a, s.b].map((p) => `${p.x},${p.y}`).sort().join('|');
+  assert.deepEqual(after.map(key).sort(), before.map(key).sort());
+});
+
+test('mid-segment conversion of an open chain splits it — the head keeps the original identity', () => {
+  const chain = [RECT[0], RECT[1], RECT[2], RECT[3]];
+  const plan = segmentToDoorPlan({ points: chain, closed: false }, 1);
+  assert.deepEqual(plan.door.points, [RECT[1], RECT[2]]);
+  assert.equal(plan.wall.op, 'split');
+  assert.deepEqual(plan.wall.keep, [RECT[0], RECT[1]]); // the piece with the original first point
+  assert.deepEqual(plan.wall.add, [RECT[2], RECT[3]]);
+});
+
+test('end-segment conversion just shortens the chain', () => {
+  const chain = [RECT[0], RECT[1], RECT[2]];
+  const first = segmentToDoorPlan({ points: chain, closed: false }, 0);
+  assert.equal(first.wall.op, 'update');
+  assert.deepEqual(first.wall.points, [RECT[1], RECT[2]]);
+  const last = segmentToDoorPlan({ points: chain, closed: false }, 1);
+  assert.equal(last.wall.op, 'update');
+  assert.deepEqual(last.wall.points, [RECT[0], RECT[1]]);
+});
+
+test("a 2-point wall's only segment converting removes the wall — only the Door remains", () => {
+  const plan = segmentToDoorPlan({ points: SEG, closed: false }, 0);
+  assert.deepEqual(plan.door.points, SEG);
+  assert.deepEqual(plan.wall, { op: 'remove' });
+});
+
+test('a bad segment index converts nothing', () => {
+  for (const idx of [-1, 4, 1.5, 'edge', null]) {
+    assert.equal(segmentToDoorPlan({ points: RECT, closed: true }, idx), null);
+  }
+});
+
+test('round trip: convert, delete the Door, bridge the gap — one fused, closed Wall again', () => {
+  const wall = { id: 'w1', type: 'wall', points: RECT, closed: true };
+  const plan = segmentToDoorPlan(wall, 1);
+  // Apply the conversion, then delete the Door (the gap stays — accepted).
+  const opened = { id: 'w1', type: 'wall', points: plan.wall.points, closed: false };
+  // Bridge the gap with the Wall tool: a 2-point trace across the doorway,
+  // ends snapped onto the opened chain's two open ends.
+  const bridge = [RECT[2], RECT[1]];
+  const fuse = fuseDraw(bridge, [opened]);
+  assert.equal(fuse.op, 'update');
+  assert.equal(fuse.id, 'w1');
+  assert.equal(fuse.closed, true);
+  // The room is whole again: the same four corners, one closed loop.
+  const key = (p) => `${p.x},${p.y}`;
+  assert.deepEqual(fuse.points.map(key).sort(), RECT.map(key).sort());
 });

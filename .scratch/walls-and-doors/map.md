@@ -149,6 +149,19 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   chip sends the identical patch. A locked Door still opens via the chip
   (locking pins geometry, not the hinge — user-confirmed, 2026-07-22). Free-standing placement only —
   segment conversion is 06's half of the tool.
+- 06 resolved: the Door tool's other half — click a wall segment, get a Door
+  in place. `door.js` grew `segmentToDoorPlan(w, segIndex)`: the segment's
+  endpoints become the Door, the wall half is `removeWallSegment`'s plan
+  verbatim except the sole-segment case (removal refuses it; conversion
+  returns `{ op: 'remove' }` — the Door replaces the 2-point wall outright).
+  Under the Door tool the wall hit strokes arm (`:not(.is-locked)` — the
+  missing hover highlight IS the lock refusing), hover lights the touched
+  segment amber (`door-convert` in the preview layer, re-resolved from the
+  Scene per paint), and the press converts: wall update-then-add, Door added
+  last, born Closed so blocking geometry is identical at the moment of
+  conversion (tested). Also fixed: selecting a Door crashed `selectionLayer`
+  — ticket 05 forgot to exclude `door` from the rotation arm and
+  `rotationPivot` read `o.origin` (Doors never rotate, the Wall ruling).
 - 09 resolved: the trace snap cascade is open end → **any wall vertex** →
   Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked
   walls offer their vertices, hidden none). Landing on a vertex welds exact

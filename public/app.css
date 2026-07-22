@@ -2377,6 +2377,26 @@ body.viewer {
   cursor: move;
 }
 
+/* Under the Door tool a wall's line is a conversion target (ticket 06): its
+   hit stroke arms so hovering can light the touched segment and a click can
+   turn it into a Door in place. Pointer, not move — the click converts, it
+   never drags. Locked walls stay unarmed: conversion is an edit, and the
+   missing highlight IS the refusal showing. */
+.scene-canvas.is-door-edit .wall-object:not(.is-locked) path.wall-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+/* The hovered segment lit in door amber over the wall's own line — the
+   "click converts *this*" affordance, legible before commit. Solid (the
+   draft dash means not-yet-structure; this segment already is). */
+.door-draft path.door-convert {
+  stroke: var(--door-bright);
+  stroke-width: calc(5 / var(--zoom, 1));
+  stroke-dasharray: none;
+  filter: drop-shadow(0 0 calc(6px / var(--zoom, 1)) var(--door));
+}
+
 /* Placing a Door: the map is the draw surface — crosshair, Camera steps aside
    (the wall-trace idiom). */
 .scene-canvas.is-door-edit {

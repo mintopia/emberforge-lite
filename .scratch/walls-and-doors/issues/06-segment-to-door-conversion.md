@@ -1,7 +1,7 @@
 # 06 — Segment-to-Door conversion: click a wall segment, get a Door
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 
 With the Door tool, the DM hovers a wall of a closed room — the segment
 lights up — and one click turns it into a Door in place: the room now has a
@@ -31,11 +31,38 @@ tool.
 
 Done when:
 
-- [ ] Converting an edge of a closed rectangle yields one open 4-point chain
+- [x] Converting an edge of a closed rectangle yields one open 4-point chain
       plus a Closed Door; the room's lighting is unchanged until the Door
       opens
-- [ ] Mid-segment conversion of an open chain yields two Walls with correct
+- [x] Mid-segment conversion of an open chain yields two Walls with correct
       identity survival; end-segment and 2-point-wall cases behave as above
-- [ ] Locked walls: no highlight, no conversion
-- [ ] Delete the Door, bridge the gap with the Wall tool → one fused Wall
+- [x] Locked walls: no highlight, no conversion
+- [x] Delete the Door, bridge the gap with the Wall tool → one fused Wall
       again; split core covered by `node --test`
+
+## Answer
+
+The pure half is `segmentToDoorPlan(w, segIndex)` in `door.js`: the touched
+segment's endpoints become the Door, and the wall half is
+`removeWallSegment`'s plan verbatim (the doorway IS a segment removal,
+ticket 08's machinery) — except the sole-segment case, where removal refuses
+but conversion means it: `{ op: 'remove' }`, the Door replaces the wall
+outright. 8 new tests, including blocking-geometry-identical-at-conversion
+and the convert → delete → bridge → fuse round trip.
+
+Glue: under the Door tool the wall hit strokes arm via CSS
+(`:not(.is-locked)`, cursor `pointer` — so a locked wall can't even hover),
+the tool's pointermove resolves the touched segment (`doorConvertTarget`,
+the WALL_PICK_PX pick) into a `door-convert` highlight painted in the door
+preview layer (re-resolved live per paint, so an echo mid-hover repaints the
+truth), and the press converts on the spot — wall update-then-add on the
+socket, Door added last, born Closed so lighting cannot change.
+
+Verified against a sandbox on :4599 with playwright-cli: rectangle → rewound
+open chain + Closed Door; interior segment → split with the original id on
+the head; 2-point wall → door only; locked → no highlight, pointer-events
+none, click converts nothing; delete-door + bridge re-fused into the old id.
+Also fixed en passant: selecting a Door under the Select tool crashed
+`selectionLayer` (ticket 05 missed excluding `door` from the rotation arm,
+and `rotationPivot` read an `origin` a Door doesn't have) — Doors never
+rotate, same ruling as Walls.
