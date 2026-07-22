@@ -11,9 +11,11 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, normalize } from 'node:path';
 import { WebSocketServer } from 'ws';
+import AdmZip from 'adm-zip';
 
 import { Store } from './store.js';
 import { createPersistence, createAssetStore } from './persistence.js';
+import { buildEnvelope, collectAssetRefs, safeDownloadName } from './transfer.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
@@ -239,6 +241,11 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     if (mf && req.method === 'PUT') {
       return uploadFog(req, res, decodeURIComponent(mf[1]));
     }
+    // GET /api/campaigns/:id/export — download a campaign + its assets as a zip.
+    const mx = pathname.match(/^\/api\/campaigns\/([^/]+)\/export$/);
+    if (mx && req.method === 'GET') {
+      return exportCampaign(req, res, decodeURIComponent(mx[1]));
+    }
     sendJson(res, 404, { error: 'not found' });
   }
 
@@ -390,6 +397,37 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
 
     commit(nextState);
     sendJson(res, 200, { ok: true, fog: locateSceneInState(nextState, sceneId).scene.fog });
+  }
+
+  // Bundle a campaign and every asset its scenes reference into a single zip and
+  // send it as a download. Read-only: it reflects exactly what's saved on disk
+  // right now, so a descriptor pointing at a since-deleted file is skipped, not a
+  // 500. The archive format (envelope + scenes/<id>/<file> layout) lives in
+  // transfer.js so export here and import later agree on one shape.
+  async function exportCampaign(req, res, campaignId) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    const campaign = store.getState().campaigns.find((c) => c.id === campaignId);
+    if (!campaign) return sendJson(res, 404, { error: 'unknown campaign' });
+
+    const zip = new AdmZip();
+    // The envelope wraps the campaign subtree verbatim; pretty JSON so an unzipped
+    // archive is hand-readable (ADR-0001's plain-on-disk spirit carries to exports).
+    const envelope = buildEnvelope(campaign, new Date().toISOString());
+    zip.addFile('campaign.json', Buffer.from(JSON.stringify(envelope, null, 2), 'utf8'));
+
+    for (const ref of collectAssetRefs(campaign)) {
+      const bytes = await assets.read(campaign.id, ref.sceneId, ref.file);
+      if (bytes) zip.addFile(`scenes/${ref.sceneId}/${ref.file}`, bytes);
+    }
+
+    const filename = `${safeDownloadName(campaign.name)}.emberforge.zip`;
+    res
+      .writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+      })
+      .end(zip.toBuffer());
   }
 
   async function serveAsset(req, res) {

@@ -86,6 +86,20 @@ export function createAssetStore(dir) {
     await writeFile(join(folder, seg(filename)), bytes);
   }
 
+  // Read an asset's bytes back for export — the one place the server reads a
+  // Scene file into memory rather than streaming it from disk to the socket.
+  // Returns null (not a throw) when the file isn't there: an export reflects
+  // what's currently on disk, so a descriptor pointing at a since-deleted file
+  // is simply skipped, never a 500.
+  async function read(campaignId, sceneId, filename) {
+    try {
+      return await readFile(join(sceneDir(campaignId, sceneId), seg(filename)));
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+  }
+
   async function remove(campaignId, sceneId, filename) {
     try {
       await unlink(join(sceneDir(campaignId, sceneId), seg(filename)));
@@ -116,7 +130,7 @@ export function createAssetStore(dir) {
     return full;
   }
 
-  return { base, sceneDir, save, remove, copyScene, resolve };
+  return { base, sceneDir, save, read, remove, copyScene, resolve };
 }
 
 // Collapse a path segment to something that can't traverse the tree: no

@@ -1613,6 +1613,7 @@ function renderCampaign(campaign) {
         <span class="campaign-name">${esc(campaign.name)}</span>
         <span class="count">${campaign.scenes.length}</span>
         <span class="row-actions">
+          <button class="btn btn--ghost btn--icon" data-action="campaign-export" data-id="${campaign.id}" title="Export campaign" aria-label="Export campaign ${esc(campaign.name)}">${ICON_DOWNLOAD}</button>
           <button class="btn btn--ghost btn--icon" data-action="campaign-rename" data-id="${campaign.id}" title="Rename campaign" aria-label="Rename campaign">${ICON_EDIT}</button>
           <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">${ICON_TRASH}</button>
         </span>
@@ -2803,6 +2804,8 @@ const ICON_COPY =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const ICON_TRASH =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
+const ICON_DOWNLOAD =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
@@ -4403,6 +4406,15 @@ inspectorEl.addEventListener('input', (e) => {
 
 // --- interaction -----------------------------------------------------------
 
+// Pull the server-suggested filename out of a Content-Disposition header
+// (`attachment; filename="…"`); fall back to `<name>.emberforge.zip` when the
+// header is absent or unparseable, so the download always has a sensible name.
+function downloadName(disposition, name) {
+  const match = /filename="([^"]+)"/.exec(disposition ?? '');
+  if (match) return match[1];
+  return `${name ?? 'campaign'}.emberforge.zip`;
+}
+
 // One delegated click handler for the whole library. Buttons carry a
 // data-action; a click on a scene row (but not its buttons) presents it.
 libraryEl.addEventListener('click', async (e) => {
@@ -4423,6 +4435,32 @@ libraryEl.addEventListener('click', async (e) => {
         confirmLabel: 'Create',
       });
       if (name) sync.send({ type: 'scene/create', campaignId: campaign, name });
+      break;
+    }
+    case 'campaign-export': {
+      // A plain browser download: fetch the zip the server built, then hand it to
+      // the browser via a throwaway <a download>. Read-only — nothing modal, no
+      // options (ticket 01). The server names the file; we fall back to the
+      // campaign name if the header is missing.
+      const c = state.campaigns.find((x) => x.id === id);
+      try {
+        const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
+        if (!res.ok) {
+          console.error('Campaign export failed:', res.status);
+          break;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = downloadName(res.headers.get('Content-Disposition'), c?.name);
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        console.error('Campaign export failed:', err);
+      }
       break;
     }
     case 'campaign-rename': {

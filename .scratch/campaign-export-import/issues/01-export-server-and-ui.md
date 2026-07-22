@@ -1,7 +1,7 @@
 # Export: zip endpoint + download action on the campaign row
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Export and Import of a campaign and all its
 scenes and configuration."

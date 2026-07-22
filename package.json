@@ -12,6 +12,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "adm-zip": "^0.6.0",
     "ws": "^8.18.0"
   }
 }
