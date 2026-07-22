@@ -5,7 +5,7 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
@@ -2186,18 +2186,9 @@ toolbarEl.addEventListener('click', (e) => {
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
 
-toolbarEl.addEventListener('keydown', (e) => {
-  if (!e.target.closest('[data-tool-tab]')) return;
-  let idx = TOOL_ORDER.indexOf(activeTool); // always ≥0 — Select is a real tab
-  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') idx = idx === -1 ? 0 : (idx + 1) % TOOL_ORDER.length;
-  else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft')
-    idx = idx === -1 ? TOOL_ORDER.length - 1 : (idx - 1 + TOOL_ORDER.length) % TOOL_ORDER.length;
-  else if (e.key === 'Home') idx = 0;
-  else if (e.key === 'End') idx = TOOL_ORDER.length - 1;
-  else return;
-  e.preventDefault();
-  setActiveTool(TOOL_ORDER[idx], { focusTab: true });
-});
+// Arrow/Home/End no longer navigate the toolbar (ticket 02: arrows nudge the
+// selected object instead). Tools remain clickable and keep their letter keys.
+toolbarEl.addEventListener('keydown', (_e) => {});
 
 // Letter hotkeys switch tools (Figma/Excalidraw idiom), each tool's `key` in
 // TOOLS. Ignored while typing, while a modifier is held (so Ctrl-Z etc. are
@@ -4667,6 +4658,53 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key === 'Escape' && (selection.size || cameraSelected)) {
     clearSelection();
     render();
+  }
+});
+
+// Arrow keys nudge the selection (ticket 02). Works only under the Select tool
+// when Objects are selected (not a Camera pick — the Camera has its own pan).
+// Walls and Doors sit out of translation per the standing ruling; in a mixed
+// selection only unlocked non-Wall/Door members move.
+// Step: snap on (snapMode XOR shiftKey) → one snap lattice unit (cell ×
+// fraction); snap off → 1 Scene-Space pixel. The same Shift-inverts rule as
+// dragging, reading `snapMode` and `snapFraction` directly.
+window.addEventListener('keydown', (e) => {
+  if (!isSelectTool() || !selection.size) return;
+  const key = e.key;
+  if (key !== 'ArrowUp' && key !== 'ArrowDown' && key !== 'ArrowLeft' && key !== 'ArrowRight') return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  e.preventDefault();
+
+  const scene = editingScene();
+  if (!scene?.scene.background) return;
+  const grid = normalizeGrid(scene.scene.grid);
+  const step = nudgeStep(grid, snapMode, e.shiftKey, snapFraction);
+  const dx = key === 'ArrowLeft' ? -step : key === 'ArrowRight' ? step : 0;
+  const dy = key === 'ArrowUp'   ? -step : key === 'ArrowDown'  ? step : 0;
+
+  // Same eligibility rule as beginGroupMove: skip locked, Wall, Door members.
+  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
+  if (!movable.length) return;
+
+  for (const o of movable) {
+    let patch;
+    if (o.type === 'overlay') {
+      patch = { x: o.x + dx, y: o.y + dy, w: o.w, h: o.h };
+    } else if (o.type === 'text') {
+      patch = { x: o.x + dx, y: o.y + dy };
+    } else if (o.type === 'drawing') {
+      patch = { strokes: translateDrawing(o, dx, dy).strokes, thickness: o.thickness };
+    } else if (o.type === 'light') {
+      patch = { x: o.x + dx, y: o.y + dy };
+    } else {
+      // measurement
+      patch = {
+        origin: { x: o.origin.x + dx, y: o.origin.y + dy },
+        end:    { x: o.end.x    + dx, y: o.end.y    + dy },
+      };
+    }
+    sendObject({ type: 'object/update', objectId: o.id, patch });
   }
 });
 

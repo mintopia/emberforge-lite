@@ -86,3 +86,7 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   went mode-aware (`gridSnapHint()`) so they never claim the wrong thing Shift does.
   Default off. Measurement *creation* never snapped historically and still doesn't
   (not in the ticket's covered-gesture list).
+- **02 arrow-key-nudge**: `nudgeStep(grid, snapMode, shiftKey, fraction)` pure fn in
+  `grid.js` (14 tests); global keydown handler in app.js nudges unlocked non-Wall/Door
+  selected objects. Toolbar Arrow/Home/End tab-nav removed (letter shortcuts kept).
+  Step: snap active → cell × fraction; snap off → 1 Scene-Space px. Shift inverts.

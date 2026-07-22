@@ -140,6 +140,20 @@ export function snapActive(snapMode, shiftKey) {
   return Boolean(snapMode) !== Boolean(shiftKey);
 }
 
+// The Scene-Space pixel step an arrow-key nudge should move. When snap is
+// active (snapMode XOR shiftKey) the step is one snap lattice unit — the
+// statusbar fraction of a cell; otherwise it is 1 Scene-Space pixel. Callers
+// pass the raw snapMode flag and shiftKey so the Shift-inverts rule from
+// dragging applies identically here.
+export function nudgeStep(grid, snapMode, shiftKey, fraction = 0.5) {
+  const g = normalizeGrid(grid);
+  if (!snapActive(snapMode, shiftKey)) return 1;
+  // Hex grids snap to centres; the lattice step is one full cell along the
+  // denser axis (edge-adjacent centres are one `cell` apart).
+  if (g.type === 'hex') return g.cell;
+  return g.cell * snapFractionOf(fraction);
+}
+
 // The legal snap fractions, coarse to fine. Junk coerces to the ½ default so
 // a bad caller degrades to the historic behaviour, never to a zero step.
 export const SNAP_FRACTIONS = [1, 0.5, 0.25, 0.125];
