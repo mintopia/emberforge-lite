@@ -157,6 +157,11 @@ test('an Off or Hidden Light lights nothing', () => {
   assert.equal(litRegions([light({ visible: false })], GRID, BG).length, 0);
 });
 
+test('a DM-only Light does not count as lit for Vision — only Shared does', () => {
+  assert.equal(litRegions([light({ shared: false })], GRID, BG).length, 0);
+  assert.equal(litRegions([light({ shared: true })], GRID, BG).length, 1);
+});
+
 test('a Token embedded light is a lit region too', () => {
   const objects = [token({ light: { radius: 20, lit: true } })];
   const regions = litRegions(objects, GRID, BG);

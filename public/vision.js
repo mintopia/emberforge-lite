@@ -100,7 +100,10 @@ export function litRegions(objects, grid, background) {
   const key = segments.length ? segmentsKey(segments) : '';
   const regions = [];
   for (const emitter of lightEmitters(objects)) {
-    if (!lightEmits(emitter)) continue; // Off or Hidden emits no light, lights nothing
+    // onViewer: a DM-only Light is a prep aid players can't see — it must not
+    // count as lit for Vision (user ruling 2026-07-22). Token lights project
+    // as shared and always count.
+    if (!lightEmits(emitter, { onViewer: true })) continue;
     const radius = lightRadiusPixels(grid, emitter);
     if (!(radius > 0)) continue;
     const poly = segments.length
