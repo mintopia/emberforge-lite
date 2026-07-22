@@ -162,6 +162,15 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   conversion (tested). Also fixed: selecting a Door crashed `selectionLayer`
   — ticket 05 forgot to exclude `door` from the rotation arm and
   `rotationPivot` read `o.origin` (Doors never rotate, the Wall ruling).
+- 07 resolved: the `▤ Walls` status-bar toggle (beside Work light, the
+  darkness-preview idiom): view-local `wallLines`, never persisted or synced.
+  `wallLinesShown()` — `wallLines || isWallTool() || isDoorTool()` — is the
+  one arbiter for the stage class and the button, so the Wall/Door tools
+  force lines on and leaving restores the choice. Off = `no-wall-lines` on
+  the canvas; one CSS rule `display:none`s `.wall-layer` + `.wall-grips`,
+  which also drops the hit strokes out of hit-testing (hidden lines swallow
+  no clicks). Occlusion untouched; the button hides on wall-less Scenes and
+  rests disabled while a tool forces lines.
 - 09 resolved: the trace snap cascade is open end → **any wall vertex** →
   Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked
   walls offer their vertices, hidden none). Landing on a vertex welds exact

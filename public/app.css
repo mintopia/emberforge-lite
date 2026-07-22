@@ -2204,6 +2204,17 @@ body.viewer {
   pointer-events: none;
 }
 
+/* The view-local "show wall lines" toggle, off (ticket 07): every Wall and
+   Door line and grip leaves the DM View while occlusion stays exactly as it
+   was — the map as atmosphere. display:none also drops the fat hit strokes
+   out of hit-testing, so hidden lines can never swallow a click meant for an
+   Object beneath them. The Wall and Door tools never wear this class:
+   wallLinesShown() forces lines on while they're active. */
+.scene-canvas.no-wall-lines .wall-layer,
+.scene-canvas.no-wall-lines .wall-grips {
+  display: none;
+}
+
 /* A Wall's segment chain: a crisp structural line in the dedicated wall hue
    (never azure/DM violet — walls have no shared axis to signal). Stroke width
    holds on screen at any zoom, the Measurement trick; a closed loop stays an

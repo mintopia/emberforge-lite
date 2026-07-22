@@ -271,6 +271,14 @@ let lightPreview = false;
 // The Fog and Light tools peek through while active (CSS), so the DM never
 // paints fog or rigs lights into an invisible layer.
 let workLight = false;
+// View-local wall lines (ticket 07): false hides every Wall and Door line,
+// marker and grip on this view — the finished dungeon as atmosphere, orange
+// chrome gone. Occlusion is untouched (walls block light either way, and the
+// Viewer never showed lines at all); never persisted or synced, the darkness-
+// preview rule. The Wall and Door tools force lines back on while active —
+// editing invisible geometry is a trap — and leaving the tool restores this
+// choice (wallLinesShown() is the one place that arbitration lives).
+let wallLines = true;
 // View-local snap size: the lattice Shift-drags land on, as a fraction of a
 // grid cell (status-bar choice; ½ is the historic default, ¼ and ⅛ serve
 // fiddly wall tracing). Square grids only — hex snap stays centres.
@@ -1092,7 +1100,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${workLight ? ' is-work-light' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${workLight ? ' is-work-light' : ''}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -2006,6 +2014,11 @@ const isWallTool = () => activeTool === 'wall';
 // The Door tool: press-drag-release a free-standing Door across a gap
 // (ticket 05); it picks its own kind, the Light-tool rule.
 const isDoorTool = () => activeTool === 'door';
+// Whether Wall/Door chrome paints right now (ticket 07): the DM's view-local
+// choice, except the Wall and Door tools force lines on while active —
+// editing invisible geometry is a trap. The one arbiter for the stage class
+// and the status-bar button, so they can never disagree.
+const wallLinesShown = () => wallLines || isWallTool() || isDoorTool();
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -3633,6 +3646,7 @@ const sbZoomEl = document.getElementById('zoom-pct');
 const gridToggleEl = document.getElementById('grid-toggle');
 const lightPreviewEl = document.getElementById('light-preview');
 const workLightEl = document.getElementById('work-light');
+const wallLinesEl = document.getElementById('wall-lines');
 const snapSizeEl = document.getElementById('snap-size');
 const fogCursorEl = document.getElementById('fog-cursor');
 
@@ -3822,6 +3836,17 @@ function renderStatusbar() {
     workLightEl.setAttribute('aria-pressed', String(workLight));
     workLightEl.classList.toggle('is-on', workLight);
   }
+  // The wall-lines toggle (ticket 07): only meaningful when the Scene has
+  // Wall or Door chrome to hide (the darkness-preview rule). While the Wall
+  // or Door tool forces lines on, the button rests — pressing it would
+  // appear to do nothing; the stored choice waits for the tool to close.
+  if (wallLinesEl) {
+    const scene = editingScene()?.scene;
+    wallLinesEl.hidden = !sceneObjects(scene).some((o) => o.type === 'wall' || o.type === 'door');
+    wallLinesEl.setAttribute('aria-pressed', String(wallLines));
+    wallLinesEl.classList.toggle('is-on', wallLines);
+    wallLinesEl.disabled = isWallTool() || isDoorTool();
+  }
   for (const b of snapSizeEl?.querySelectorAll('.sb-snap-opt') ?? []) {
     const on = Number(b.dataset.snap) === snapFraction;
     b.setAttribute('aria-pressed', String(on));
@@ -3846,6 +3871,15 @@ lightPreviewEl?.addEventListener('click', () => {
   if (!scene?.background) return;
   lightPreview = !lightPreview;
   paintDmLight(scene);
+  renderStatusbar();
+});
+
+// The wall-lines toggle: view-local, never persisted or synced (the darkness-
+// preview rule) — the stage class flips and the chrome hides or returns.
+// Occlusion never repaints here: hiding lines changes nothing about light.
+wallLinesEl?.addEventListener('click', () => {
+  wallLines = !wallLines;
+  renderStage();
   renderStatusbar();
 });
 
