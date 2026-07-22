@@ -181,6 +181,12 @@
       // a newer snapshot's render supersede an older one still decoding, so
       // frames can never land out of order.
       let renderSeq = 0;
+      // The stage markup last written (volatile hrefs blank) — the rebuild
+      // gate: same shape ⇒ the DOM stands and only hrefs move.
+      let stageShape = null;
+      // The last frame the animation loop painted, to seed a rebuilt light
+      // image without regressing to the base frame.
+      let loopLightUrl = null;
 
       async function render(state) {
         const p = presented(state);
@@ -288,13 +294,19 @@
               }),
             };
           }
+          // The three volatile layers render with EMPTY hrefs in the markup:
+          // the stage shape below is compared across renders, and a shape
+          // that only differs in a lighting or fog frame must not tear the
+          // whole SVG down — the hrefs are assigned in place after the
+          // shape settles, so a light/fog update touches exactly one
+          // attribute on a live element instead of rebuilding every layer.
           const lightSvg = idle
             ? ""
-            : `<image id="viewer-light" href="${lightUrl.url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
+            : `<image id="viewer-light" href="" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
           const desatSvg =
             idle || !dvRegions.length
               ? ""
-              : `<image id="viewer-desat" href="${desatUrl.url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:saturation" />`;
+              : `<image id="viewer-desat" href="" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:saturation" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
           // it. It shows unless the DM has hidden it from the Viewer for this
@@ -316,7 +328,7 @@
           const rotClass = rot ? ` rot-${rot}` : "";
           const fogUrl = p.scene.fog ? fogHref(p.scene, visMask) : null;
           const fogSvg = fogUrl
-            ? `<image id="viewer-fog" href="${fogUrl}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`
+            ? `<image id="viewer-fog" href="" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`
             : "";
           // Hold the swap until every image layer is decoded (see decodeImages)
           // — the old frame stays up, never a blank one. A newer render that
@@ -324,9 +336,15 @@
           const seq = ++renderSeq;
           await decodeImages([asset(file), idle ? null : lightUrl.url, dvRegions.length && !idle ? desatUrl.url : null, fogUrl]);
           if (seq !== renderSeq) return;
-          stageEl.innerHTML = `
+          // Rebuild the stage only when its SHAPE changed (an Object moved,
+          // the Camera cut, a layer appeared). A pure light/fog update keeps
+          // the whole DOM and lands as href assignments on the live images
+          // below — replacing every element per snapshot re-rasterised all
+          // layers at once, and any of them missing the frame read as the
+          // screen flickering.
+          const shape = `
             <div class="viewer-out">
-              <svg class="viewer-layer${rotClass}" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
+              <svg class="viewer-layer${rotClass}" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Presented scene">
                 <g style="isolation:isolate">
                   <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
                   ${gridSvg}
@@ -340,12 +358,45 @@
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
             </div>`;
+          if (shape !== stageShape) {
+            stageEl.innerHTML = shape;
+            stageShape = shape;
+          }
+          // The Camera crop is volatile like the hrefs (it streams during a
+          // DM pan): assigned in place, so a pan never tears the stage down.
+          const layerEl = stageEl.querySelector(".viewer-layer");
+          const vb = cameraViewBox(cam);
+          if (layerEl && layerEl.getAttribute("viewBox") !== vb) layerEl.setAttribute("viewBox", vb);
+          // Sync the loop's lifecycle before assigning hrefs: whether it owns
+          // the light image depends on whether it is (still) running.
+          ensureLightLoop();
+          // The animation loop owns the light image while it runs — a state
+          // render must never pop an animated glow back to its memoised base
+          // frame (that pop was the residual flicker on light/fog updates).
+          // A just-rebuilt image (empty href) is seeded with the loop's last
+          // frame so even a rebuild never regresses the clock; the next tick
+          // (≤42 ms) paints the new state through it.
+          const lightEl = document.getElementById("viewer-light");
+          if (lightEl) {
+            const current = lightEl.getAttribute("href");
+            if (lightTimer != null) {
+              if (!current) lightEl.setAttribute("href", loopLightUrl ?? lightUrl.url);
+            } else if (current !== lightUrl.url) {
+              lightEl.setAttribute("href", lightUrl.url);
+            }
+          }
+          const desatEl = document.getElementById("viewer-desat");
+          if (desatEl && desatEl.getAttribute("href") !== desatUrl.url) desatEl.setAttribute("href", desatUrl.url);
+          const fogEl = document.getElementById("viewer-fog");
+          if (fogEl && fogUrl && fogEl.getAttribute("href") !== fogUrl) fogEl.setAttribute("href", fogUrl);
           if (p.scene.fog) syncFogMask(p.scene, p.campaign);
         } else if (p) {
           // Presented but not yet given a background.
           stageEl.innerHTML = `<div class="viewer-note viewer-empty">Preparing ${esc(p.scene.name)}…</div>`;
+          stageShape = null;
         } else {
           stageEl.innerHTML = `<div class="viewer-note viewer-empty">Waiting for the DM…</div>`;
+          stageShape = null;
         }
         ensureLightLoop();
       }
@@ -399,6 +450,7 @@
           // URL onto the live image can blank the glow for a frame — at the
           // flicker cadence that reads as the whole screen strobing.
           await decodeImages([url]);
+          loopLightUrl = url;
           if (document.getElementById("viewer-light") === img) img.setAttribute("href", url);
         }, 42);
       }
