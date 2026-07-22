@@ -20,6 +20,10 @@ _Avoid_: viewport, frame, window
 A named collection of Scenes belonging to one game. The top level of the library; each Campaign owns its Scenes and their image files on disk.
 _Avoid_: game, project, folder
 
+**Campaign Export**:
+A single portable file (`<CampaignName>.emberforge.zip`) that captures one Campaign completely — its name and its Scenes in order, with every Scene's settings, Objects, images, and Fog (Explored history included, since it lives in the Fog mask). It carries nothing the Campaign doesn't own: the colour palette and the Presented Scene stay behind. Importing one always creates a Campaign with fresh identity; when its name matches an existing Campaign the DM chooses **Keep Both** (it arrives as "Name (2)") or **Replace** (the old Campaign is removed only after the new one has fully landed — and if it held the Presented Scene, the Viewer goes blank). Import is all-or-nothing: a damaged or foreign file changes nothing.
+_Avoid_: backup, save file, archive, bundle
+
 **Scene**:
 A single prepared map belonging to a Campaign: one background image, a grid, and an ordered stack of Objects (Overlays, Text, Drawings, Measurements) interleaved with the Fog layer. The unit the DM creates, edits, and presents.
 _Avoid_: map, board, level
