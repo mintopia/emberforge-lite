@@ -1610,8 +1610,18 @@ select.text-font {
 .obj-row--group.is-hidden .obj-name {
   opacity: 0.45;
 }
+/* The chevron occupies exactly the child indent (--sp-4) and no more: a
+   fixed-width, zero-horizontal-padding slot, with the flex gaps on either side
+   pulled back out. Without this the .btn--icon padding plus two row gaps shoved
+   the folder's glyph and name deeper than its own children sit — the folder row
+   read as nested under its contents. Now the folder glyph lands at the same x a
+   child glyph does. */
 .obj-collapse {
   flex: none;
+  width: var(--sp-4);
+  padding-inline: 0;
+  margin-inline: calc(-1 * var(--sp-2));
+  text-align: center;
   color: var(--ink-faint);
 }
 .obj-collapse:hover {
@@ -3349,13 +3359,25 @@ body.viewer {
   background: var(--ember-tint);
 }
 
-/* The work light: prep-bench mode for the DM View — no Fog tint, flat white
-   light. Pure CSS: the lighting layer is a multiply buffer, so not painting
-   it at all IS uniform white. The Fog and Light tools peek through while
-   active — you never paint fog or rig lights into an invisible layer — and
-   the Viewer never sees any of this (view-local state, never synced). */
-.scene-canvas.is-work-light:not(.is-fog-edit) [data-fog],
-.scene-canvas.is-work-light:not(.is-light-edit) [data-light] {
+/* Fog display off (fix 06, 2026-07-22 — the statusbar Fog toggle): hide the Fog
+   layer's tint so the DM preps against the bare map. Pure CSS, view-local; the
+   Fog tool peeks the layer through while active so you never paint into an
+   invisible layer. Fog display and lighting are independent — this touches only
+   the Fog layer, never the light buffer. The Viewer always renders fog solid
+   black, whatever this is (never synced). Fog off + lighting off is the old
+   Work Light look. */
+.scene-canvas.is-fog-off:not(.is-fog-edit) [data-fog] {
+  display: none;
+}
+
+/* Lighting off (fix 06, 2026-07-22): the DM View's default is uniform white
+   light — the lighting buffer is hidden so the whole map reads at native
+   brightness, while the Fog tint stays (it has its own toggle above). The DM
+   sees the full map plus where fog lies. Applied whenever neither the Apply
+   Lighting toggle nor a selected Light asks for the real lighting. The Light
+   tool peeks the buffer through while active so you never rig lights blind.
+   Never touches the Viewer (view-local class, never synced). */
+.scene-canvas.is-lighting-off:not(.is-light-edit) [data-light] {
   display: none;
 }
 

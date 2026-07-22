@@ -31,7 +31,7 @@ function fakeStorage(initial = {}) {
 
 // A fully-populated, non-default live state for round-trip tests.
 const LIVE = {
-  workLight: true,
+  fog: false,
   lightPreview: true,
   wallLines: false,
   snapMode: true,
@@ -44,7 +44,7 @@ const LIVE = {
 // --- DEFAULT_VIEW_STATE ---
 
 test('DEFAULT_VIEW_STATE matches today’s boot values', () => {
-  assert.equal(DEFAULT_VIEW_STATE.workLight, false);
+  assert.equal(DEFAULT_VIEW_STATE.fog, true);
   assert.equal(DEFAULT_VIEW_STATE.lightPreview, false);
   assert.equal(DEFAULT_VIEW_STATE.wallLines, true);
   assert.equal(DEFAULT_VIEW_STATE.snapMode, false);
@@ -59,7 +59,7 @@ test('DEFAULT_VIEW_STATE matches today’s boot values', () => {
 test('serializeViewState turns live fields into a plain JSON-safe object', () => {
   const s = serializeViewState(LIVE);
   assert.deepEqual(s, {
-    workLight: true,
+    fog: false,
     lightPreview: true,
     wallLines: false,
     snapMode: true,
@@ -80,7 +80,7 @@ test('serializeViewState output survives JSON round-trip (no Sets left)', () => 
 
 test('deserializeViewState fills defaults for an empty object', () => {
   const d = deserializeViewState({});
-  assert.equal(d.workLight, false);
+  assert.equal(d.fog, true);
   assert.equal(d.wallLines, true);
   assert.equal(d.snapMode, false);
   assert.equal(d.snapFraction, 0.5);
@@ -93,7 +93,7 @@ test('deserializeViewState fills defaults for an empty object', () => {
 
 test('deserializeViewState round-trips serialized state back to live shape', () => {
   const d = deserializeViewState(serializeViewState(LIVE));
-  assert.equal(d.workLight, true);
+  assert.equal(d.fog, false);
   assert.equal(d.wallLines, false);
   assert.equal(d.snapMode, true);
   assert.equal(d.snapFraction, 0.25);
@@ -104,17 +104,31 @@ test('deserializeViewState round-trips serialized state back to live shape', () 
 
 test('deserializeViewState coerces booleans and ignores wrong-typed junk', () => {
   const d = deserializeViewState({
-    workLight: 'yes', // truthy string → true
+    fog: 0, // falsy → false
     wallLines: 0, // falsy → false
     snapMode: 1, // truthy → true
     collapsedGroups: 'nope', // not an array → empty Set
     activeTypeFilters: null, // not an array → empty Set
   });
-  assert.equal(d.workLight, true);
+  assert.equal(d.fog, false);
   assert.equal(d.wallLines, false);
   assert.equal(d.snapMode, true);
   assert.equal(d.collapsedGroups.size, 0);
   assert.equal(d.activeTypeFilters.size, 0);
+});
+
+// Legacy migration (fix 06): saved state predating the Fog toggle carries a
+// `workLight` bit and no `fog`. Old work light hid the fog, so a stored
+// `workLight:true` maps to fog OFF, and `workLight:false` (or absent) to fog on
+// — the default. A present `fog` always wins over a stale `workLight`.
+test('deserializeViewState migrates a legacy workLight bit to fog (inverted)', () => {
+  assert.equal(deserializeViewState({ workLight: true }).fog, false);
+  assert.equal(deserializeViewState({ workLight: false }).fog, true);
+  // truthy/falsy legacy values coerce the same way
+  assert.equal(deserializeViewState({ workLight: 'yes' }).fog, false);
+  // a present fog bit wins over a stale workLight
+  assert.equal(deserializeViewState({ fog: true, workLight: true }).fog, true);
+  assert.equal(deserializeViewState({ fog: false, workLight: false }).fog, false);
 });
 
 test('deserializeViewState rejects an out-of-range snapFraction, falling to default', () => {

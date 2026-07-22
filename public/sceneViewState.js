@@ -3,10 +3,12 @@
 // a versioned localStorage store keyed by scene id.
 //
 // What's remembered per Scene (all DM-View chrome, never synced, never written
-// into the scene document — ADR-0012): the work light, darkness preview, wall
-// lines, Snap-to-Grid toggle + snap-size fraction, the DM's editor pan/zoom, the
-// Group collapse state, and the object-list type filter. Grid config is already
-// per-Scene in the scene doc and is deliberately not touched here.
+// into the scene document — ADR-0012): the Fog display toggle, Apply Lighting
+// toggle, wall lines, Snap-to-Grid toggle + snap-size fraction, the DM's editor
+// pan/zoom, the Group collapse state, and the object-list type filter. Grid
+// config is already per-Scene in the scene doc and is deliberately not touched
+// here. (The `fog` bit replaced the old `workLight` bit in fix 06 — see the
+// migration in deserializeViewState.)
 //
 // The store takes a Storage-shaped object (getItem/setItem/removeItem) rather
 // than reaching for window.localStorage itself, so it is DOM-free and testable
@@ -28,7 +30,7 @@ const SNAP_FRACTIONS = [0.5, 0.25, 0.125];
 // Today's boot values — the defaults when a Scene has no stored state. Kept in
 // one place so app.js and the tests agree on "a fresh view".
 export const DEFAULT_VIEW_STATE = Object.freeze({
-  workLight: false,
+  fog: true,
   lightPreview: false,
   wallLines: true,
   snapMode: false,
@@ -44,7 +46,7 @@ export function serializeViewState(live) {
   const s = live ?? {};
   const v = s.view ?? {};
   return {
-    workLight: !!s.workLight,
+    fog: !!s.fog,
     lightPreview: !!s.lightPreview,
     wallLines: !!s.wallLines,
     snapMode: !!s.snapMode,
@@ -76,7 +78,10 @@ export function deserializeViewState(stored) {
   const v = s.view && typeof s.view === 'object' ? s.view : {};
   const snap = SNAP_FRACTIONS.includes(s.snapFraction) ? s.snapFraction : DEFAULT_VIEW_STATE.snapFraction;
   return {
-    workLight: !!s.workLight,
+    // Fog display defaults on. A present `fog` bit wins; otherwise migrate a
+    // legacy `workLight` bit — the old work light hid the fog, so `fog` is its
+    // inverse. With neither present, fall back to the default (on). (fix 06)
+    fog: 'fog' in s ? !!s.fog : 'workLight' in s ? !s.workLight : DEFAULT_VIEW_STATE.fog,
     lightPreview: !!s.lightPreview,
     // wallLines defaults true, so only an explicit stored value flips it off.
     wallLines: 'wallLines' in s ? !!s.wallLines : DEFAULT_VIEW_STATE.wallLines,

@@ -219,6 +219,23 @@ function singleSelected() {
   const picked = selectedObjects();
   return picked.length === 1 ? picked[0] : null;
 }
+// True when any picked Object is a Light. A selected Light makes the DM View
+// render the Scene's real lighting (fix 06/2026-07-22) so the DM can judge the
+// light it's aiming — a transient, never-persisted override on top of the
+// Apply Lighting toggle.
+function lightSelected() {
+  return selectedObjects().some((o) => o.type === 'light');
+}
+// Does the DM View render the Scene's real lighting right now? Two triggers:
+// the persisted Apply Lighting toggle (`lightPreview`, the ADR-0012 bit, still
+// named that in storage), OR a Light being selected. Off means uniform white
+// light — no lighting computation — with Fog still shown semi-transparent, so
+// the DM sees the whole map plus where fog lies. On means today's full-strength
+// render (what the old "Darkness" preview did). The Viewer is never governed by
+// this — it is always honestly dark.
+function lightingApplied() {
+  return lightPreview || lightSelected();
+}
 // Drop ids that no longer exist (an Object deleted from another window, or a
 // Scene switch) so a stale selection can't outline nothing.
 function pruneSelection() {
@@ -365,12 +382,18 @@ let dmFog = { sceneId: null, mask: null }; // the loaded mask for the presented 
 // floor) — the "see it as the players will" toggle. Never persisted or synced
 // (ADR-0009); the control lands with the Ambient Light panel (ticket 03).
 let lightPreview = false;
-// View-local work light: true hides the Fog tint and the whole lighting
-// buffer on this view — the map under flat white light, the prep bench mode.
-// Never persisted or synced; the Viewer keeps its honest fog and darkness.
-// The Fog and Light tools peek through while active (CSS), so the DM never
-// paints fog or rigs lights into an invisible layer.
-let workLight = false;
+// View-local Fog display (fix 06, 2026-07-22 — replaces the old Work Light):
+// true shows the Fog layer's cool tint on this view, false hides it so the DM
+// preps against the bare map. Fog display and Apply Lighting are the two
+// independent DM-View knobs: Fog off + lighting off is the old "work light"
+// look (flat white, no fog); either can be on or off freely. Persisted per
+// scene (ADR-0012) and defaulting on — the DM usually wants to see where fog
+// lies. Never synced: the Viewer always renders fog solid black. The Fog tool
+// peeks the layer through while active (CSS) so the DM never paints into an
+// invisible layer. (The persisted key stays `fog` — see sceneViewState.js — but
+// the live field is `fogDisplay` to sit beside its `fogDisplayEl` button and the
+// compound-named sibling knobs.)
+let fogDisplay = true;
 // View-local wall lines (ticket 07): false hides every Wall and Door line,
 // marker and grip on this view — the finished dungeon as atmosphere, orange
 // chrome gone. Occlusion is untouched (walls block light either way, and the
@@ -397,7 +420,7 @@ function shouldSnap(e) {
 }
 
 // --- per-scene remembered view state (ticket 08, ADR-0012) -----------------
-// All the DM-View chrome above (workLight, lightPreview, wallLines, snapMode,
+// All the DM-View chrome above (fogDisplay, lightPreview, wallLines, snapMode,
 // snapFraction, the `view` pan/zoom, collapsedGroups, activeTypeFilters) is
 // remembered per Scene in localStorage, keyed by scene id — never synced, never
 // written into the scene document. The pure serialize/deserialize + versioned
@@ -416,7 +439,7 @@ const viewStore = (() => {
 // Snapshot the live fields into the shape sceneViewState serializes. One place
 // so restore and save can never disagree about which fields are remembered.
 function liveViewState() {
-  return { workLight, lightPreview, wallLines, snapMode, snapFraction, view, collapsedGroups, activeTypeFilters };
+  return { fog: fogDisplay, lightPreview, wallLines, snapMode, snapFraction, view, collapsedGroups, activeTypeFilters };
 }
 
 // Write the current view state through for the Scene on the stage. Cheap (one
@@ -445,7 +468,7 @@ function scheduleSaveViewState() {
 // on the coming stage/statusbar pass — no repaint here.
 function restoreViewState() {
   const s = loadSceneViewState(viewStore, editingSceneId);
-  workLight = s.workLight;
+  fogDisplay = s.fog;
   lightPreview = s.lightPreview;
   wallLines = s.wallLines;
   snapMode = s.snapMode;
@@ -1334,7 +1357,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${workLight ? ' is-work-light' : ''}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -2282,7 +2305,7 @@ function lightingTabBody(scene) {
         ${pxRange('ambient-level', 'Light Level', 'ambient-level', Math.round(lighting.level * 100), 0, 100, { attr: 'ambient-range', unit: '%' })}
         ${swatchPicker('Colour', 'ambient', lighting.color)}
       </div>
-      <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — the map here stays readable (use the ☾ toggle in the status bar to preview the Viewer’s honest darkness); the Viewer is always honestly dark.</p>
+      <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — this view stays flat white so you can prep the whole map (turn on ☾ Apply Lighting in the status bar, or select a Light, to render the lighting here); the Viewer is always honestly dark.</p>
     </div>`;
 }
 
@@ -4201,7 +4224,7 @@ const sbPosEl = document.getElementById('sb-pos');
 const sbZoomEl = document.getElementById('zoom-pct');
 const gridToggleEl = document.getElementById('grid-toggle');
 const lightPreviewEl = document.getElementById('light-preview');
-const workLightEl = document.getElementById('work-light');
+const fogDisplayEl = document.getElementById('fog-display');
 const wallLinesEl = document.getElementById('wall-lines');
 const snapModeEl = document.getElementById('snap-mode');
 const snapSizeEl = document.getElementById('snap-size');
@@ -4393,20 +4416,22 @@ function renderStatusbar() {
     gridToggleEl.setAttribute('aria-pressed', String(on));
     gridToggleEl.classList.toggle('is-on', on);
   }
-  // The darkness preview is a view mode, so it lives here with the other
-  // display controls. Only meaningful when the Scene has lighting to preview —
-  // it hides on a fully-lit (idle) Scene rather than sitting inert.
+  // The Apply Lighting toggle is a view mode, so it lives here with the other
+  // display controls. Only meaningful when the Scene has lighting to render — it
+  // hides on a fully-lit (idle) Scene rather than sitting inert. The button
+  // reflects the persisted toggle (`lightPreview`), not the effective state: a
+  // selected Light applies lighting transiently without pressing the button, and
+  // deselecting must return the DM to the toggle's own state.
   if (lightPreviewEl) {
     lightPreviewEl.hidden = lightingIdle(editingScene()?.scene.lighting);
     lightPreviewEl.setAttribute('aria-pressed', String(lightPreview));
     lightPreviewEl.classList.toggle('is-on', lightPreview);
-    // Honest darkness can't show under the work light — the buffer it would
-    // paint is hidden, so the toggle rests until the work light goes off.
-    lightPreviewEl.disabled = workLight;
   }
-  if (workLightEl) {
-    workLightEl.setAttribute('aria-pressed', String(workLight));
-    workLightEl.classList.toggle('is-on', workLight);
+  // The Fog display toggle (fix 06): view-local, persisted per scene, always
+  // available. On by default — the DM usually wants to see where fog lies.
+  if (fogDisplayEl) {
+    fogDisplayEl.setAttribute('aria-pressed', String(fogDisplay));
+    fogDisplayEl.classList.toggle('is-on', fogDisplay);
   }
   // The wall-lines toggle (ticket 07): only meaningful when the Scene has
   // Wall or Door chrome to hide (the darkness-preview rule). While the Wall
@@ -4442,13 +4467,16 @@ gridToggleEl?.addEventListener('click', () => {
   sendGrid({ showOnViewer: !on });
 });
 
-// The darkness preview: view-local, never persisted or synced (ADR-0009) —
-// repaint the lighting buffer at the chosen strength and reflect the state.
+// The Apply Lighting toggle: view-local, persisted per scene (ADR-0012, the
+// `lightPreview` field). Off is the DM View's default — uniform white light, fog
+// still shown; on renders the Scene's real lighting at full strength. Flipping
+// it changes the scene-canvas class (is-lighting-off) as well as the buffer
+// strength, so renderStage rebuilds rather than just repainting the buffer.
 lightPreviewEl?.addEventListener('click', () => {
   const scene = editingScene()?.scene;
   if (!scene?.background) return;
   lightPreview = !lightPreview;
-  paintDmLight(scene);
+  renderStage();
   renderStatusbar();
   saveViewState();
 });
@@ -4485,19 +4513,15 @@ snapSizeEl?.addEventListener('click', (e) => {
   saveViewState();
 });
 
-// The work light: view-local, never persisted or synced — flip the class in
-// place (the hide is pure CSS: an unpainted multiply buffer IS flat white
-// light) and, coming back off, repaint the buffer and rearm the animation
-// clock, which idled while its canvas was hidden.
-workLightEl?.addEventListener('click', () => {
+// The Fog display toggle (fix 06): view-local, persisted per scene (ADR-0012).
+// Flip the class in place — showing or hiding the Fog layer is pure CSS and
+// touches nothing about lighting, so no buffer repaint. The Viewer is never
+// governed by this; it always renders fog solid black.
+fogDisplayEl?.addEventListener('click', () => {
   const scene = editingScene()?.scene;
   if (!scene?.background) return;
-  workLight = !workLight;
-  stageEl.querySelector('.scene-canvas')?.classList.toggle('is-work-light', workLight);
-  if (!workLight) {
-    paintDmLight(scene);
-    ensureDmLightLoop();
-  }
+  fogDisplay = !fogDisplay;
+  stageEl.querySelector('.scene-canvas')?.classList.toggle('is-fog-off', !fogDisplay);
   renderStatusbar();
   saveViewState();
 });
@@ -5430,7 +5454,10 @@ function dmIlluminationArgs(scene, lights) {
     grid: scene.grid,
     background: scene.background,
     style: LIGHT_DM_STYLE,
-    fullStrength: lightPreview,
+    // When lighting is applied it renders at full strength (the old darkness
+    // preview); when it isn't, the buffer is hidden by CSS (is-lighting-off) and
+    // the map reads as uniform white, so this value is moot in that case.
+    fullStrength: lightingApplied(),
     blockers: blockingSegments(renderObjects(scene)),
   };
 }
@@ -5453,10 +5480,11 @@ function dmLightTick() {
   const scene = editingScene()?.scene;
   if (!scene?.background || reducedMotion?.matches) return;
   if (lightDrag || objDrag || wallEdit) return;
-  // Under the work light the buffer is hidden (unless the Light tool is
-  // peeking through) — don't animate into a canvas nobody can see. The
-  // work-light toggle rearms the loop on its way off.
-  if (workLight && !isLightTool()) return;
+  // When lighting is off (the default uniform-white view) the buffer is hidden
+  // unless the Light tool peeks it through — don't animate into a canvas nobody
+  // can see. Turning Apply Lighting on, or selecting a Light, re-renders the
+  // stage, which rearms this loop. (Fog display never hides the light buffer.)
+  if (!lightingApplied() && !isLightTool()) return;
   if (!stageEl.querySelector('[data-light]')) return;
   if (!sceneLights(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
   paintDmLight(scene, performance.now() / 1000);
