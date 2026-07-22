@@ -6117,22 +6117,30 @@ function onWallEditUp() {
     if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
   } else if (d.segIndex >= 0 && d.alt) {
     const plan = removeWallSegment(d.w, d.segIndex);
-    if (plan) {
-      sync.send({
-        type: 'object/update',
-        id: d.sceneId,
-        objectId: d.id,
-        patch: { points: plan.op === 'split' ? plan.keep : plan.points, closed: false },
-      });
-      if (plan.op === 'split') {
-        sync.send({ type: 'object/add', id: d.sceneId, object: { type: 'wall', points: plan.add, closed: false } });
-      }
-    }
+    if (plan) sendWallPlan(d.sceneId, d.id, plan);
   } else if (d.segIndex >= 0) {
     const next = insertWallVertex(d.w, d.segIndex, d.at);
     if (next) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: { points: next.points } });
   }
   render();
+}
+
+// Put a wall's update-or-split plan (removeWallSegment / segmentToDoorPlan's
+// wall half) on the socket — ordered update-then-add, the fuse rule, so the
+// original id keeps the head chain and the tail lands as a new Object. The
+// one applier both the Alt-delete tap and the Door conversion use, so the
+// ordering can never drift between them. (A plan's `remove` op is the
+// conversion's alone and is sent by its caller.)
+function sendWallPlan(sceneId, objectId, plan) {
+  sync.send({
+    type: 'object/update',
+    id: sceneId,
+    objectId,
+    patch: { points: plan.op === 'split' ? plan.keep : plan.points, closed: false },
+  });
+  if (plan.op === 'split') {
+    sync.send({ type: 'object/add', id: sceneId, object: { type: 'wall', points: plan.add, closed: false } });
+  }
 }
 
 // --- doors (ticket 05) -------------------------------------------------------
@@ -6181,6 +6189,9 @@ stageEl.addEventListener('pointermove', (e) => {
 // ({ id, segIndex }), or null. Rides the armed hit stroke (CSS arms it under
 // this tool for unlocked walls only, so a locked wall never even hovers),
 // then resolves which segment was touched exactly like the line-press pick.
+// No visibility check here — a hidden Wall renders no line to point at
+// (hidden is removed outright, no ghost); doorConvertSegment re-checks both
+// flags because it paints from stored state an echo may have outdated.
 function doorConvertTarget(e, rect, scene) {
   const lineEl = e.target.closest?.('[data-wall-id]');
   const wall = lineEl && sceneWalls(scene).find((o) => o.id === lineEl.dataset.wallId);
@@ -6226,31 +6237,21 @@ stageEl.addEventListener('pointerdown', (e) => {
   // A press on a wall's line converts the touched segment to a Door in place
   // (ticket 06) — on the press itself, like the double-press toggle: there is
   // no drag to wait out, a wall line under this tool means exactly this. The
-  // wall half is ordered update-then-add on the socket (the fuse rule), the
-  // Door added last so its echo lands on the already-split wall; born Closed,
-  // so lighting is unchanged at the moment of conversion. Locked walls never
+  // wall half rides sendWallPlan (update-then-add, the fuse rule) — or plain
+  // removal when the Door replaces a 2-point wall outright — and the Door is
+  // added last so its echo lands on the already-split wall; born Closed, so
+  // lighting is unchanged at the moment of conversion. Locked walls never
   // reach here — their hit strokes are unarmed under this tool's CSS.
-  const wallEl = e.target.closest('[data-wall-id]');
-  const wall = wallEl && sceneWalls(scene).find((o) => o.id === wallEl.dataset.wallId);
-  if (wall && !wall.locked) {
-    const target = doorConvertTarget(e, rect, scene);
-    const plan = target && segmentToDoorPlan(wall, target.segIndex);
+  const target = doorConvertTarget(e, rect, scene);
+  if (target) {
+    const wall = sceneWalls(scene).find((o) => o.id === target.id);
+    const plan = segmentToDoorPlan(wall, target.segIndex);
     doorConvert = null;
     doorHover = null;
     paintDoorPreview();
     if (plan) {
-      if (plan.wall.op === 'remove') {
-        sendObject({ type: 'object/remove', objectId: wall.id });
-      } else {
-        sendObject({
-          type: 'object/update',
-          objectId: wall.id,
-          patch: { points: plan.wall.op === 'split' ? plan.wall.keep : plan.wall.points, closed: false },
-        });
-        if (plan.wall.op === 'split') {
-          sendObject({ type: 'object/add', object: { type: 'wall', points: plan.wall.add, closed: false } });
-        }
-      }
+      if (plan.wall.op === 'remove') sendObject({ type: 'object/remove', objectId: wall.id });
+      else sendWallPlan(scene.id, wall.id, plan.wall);
       sendObject({ type: 'object/add', object: { type: 'door', points: plan.door.points } });
     }
     return;
