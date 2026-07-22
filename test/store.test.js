@@ -956,6 +956,81 @@ test('object/ungroup is a no-op on a non-Group id', () => {
   assert.equal(store.apply({ type: 'object/ungroup', id: 'id2', objectId: lid }), null);
 });
 
+// --- object/move (ticket 06: list drag in / out / child reorder) -----------
+
+// A scene with two top-level Lights (a, b) and a Group holding two members
+// (m1, m2), so a move can cross between the main stack and the Group's children.
+// Returns { store, a, b, gid, m1, m2 } with the current ids.
+function sceneWithGroupAndLoose() {
+  const store = storeWithBackground();
+  store.apply({ type: 'object/add', id: 'id2', object: { type: 'light', x: 1, y: 1 } });
+  store.apply({ type: 'object/add', id: 'id2', object: { type: 'light', x: 2, y: 2 } });
+  store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: {
+      type: 'group',
+      name: 'Camp',
+      children: [
+        { id: 'seed-m1', type: 'light', x: 3, y: 3 },
+        { id: 'seed-m2', type: 'light', x: 4, y: 4 },
+      ],
+    },
+  });
+  const objects = objectsOf(store.getState());
+  const [a, b] = objects.filter((o) => o.type === 'light').map((o) => o.id);
+  const g = objects.find((o) => o.type === 'group');
+  const [m1, m2] = g.children.map((c) => c.id);
+  return { store, a, b, gid: g.id, m1, m2 };
+}
+
+test('object/move drags a top-level Object into a Group at a child index', () => {
+  const { store, a, gid } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectId: a, toGroupId: gid, toIndex: 1 });
+  const objects = objectsOf(state);
+  assert.equal(objects.some((o) => o.id === a), false, 'the Object left the main stack');
+  const g = objects.find((o) => o.id === gid);
+  assert.equal(g.children.length, 3, 'it landed among the Group’s children');
+  assert.equal(g.children[1].id, a, 'at the drop index inside the Group');
+});
+
+test('object/move drags a member out to a top-level slot', () => {
+  const { store, gid, m1 } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectId: m1, toGroupId: null, toIndex: 0 });
+  const objects = objectsOf(state);
+  assert.equal(objects[0].id, m1, 'the member spliced back into the main stack at the drop index');
+  const g = objects.find((o) => o.id === gid);
+  assert.equal(g.children.length, 1, 'and left the Group');
+  assert.equal(g.children.some((c) => c.id === m1), false);
+});
+
+test('object/move reorders a member within its own Group', () => {
+  const { store, gid, m1, m2 } = sceneWithGroupAndLoose();
+  // Children start [m1, m2]; move m1 after m2.
+  const state = store.apply({ type: 'object/move', id: 'id2', objectId: m1, toGroupId: gid, toIndex: 1 });
+  const g = objectsOf(state).find((o) => o.id === gid);
+  assert.deepEqual(g.children.map((c) => c.id), [m2, m1], 'the child order changed');
+});
+
+test('object/move refuses to nest a Group, and refuses moving Fog into a Group', () => {
+  const { store, gid, a, b } = sceneWithGroupAndLoose();
+  // A second Group made from the two loose Lights can't move inside the first
+  // (one level only, ADR-0011).
+  store.apply({ type: 'object/group', id: 'id2', objectIds: [a, b] });
+  const g2 = objectsOf(store.getState()).find((o) => o.type === 'group' && o.id !== gid);
+  assert.ok(g2, 'a second Group exists');
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: g2.id, toGroupId: gid, toIndex: 0 }), null, 'a Group never nests');
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: 'fog', toGroupId: gid, toIndex: 0 }), null, 'Fog never joins a Group');
+});
+
+test('object/move is a no-op on a missing object, a non-Group target, or an unchanged position', () => {
+  const { store, gid, m1, m2, a } = sceneWithGroupAndLoose();
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: 'ghost', toGroupId: gid, toIndex: 0 }), null);
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: a, toGroupId: 'not-a-group', toIndex: 0 }), null);
+  // m1 is already child 0 of its Group; moving it there changes nothing.
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: m1, toGroupId: gid, toIndex: 0 }), null);
+});
+
 test('object/set-visible flips a grouped member’s own flag (child-row buttons)', () => {
   const store = storeWithBackground();
   const added = store.apply({

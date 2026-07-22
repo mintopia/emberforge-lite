@@ -7,7 +7,7 @@ import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
-import { isFogLayer, objectListRows, rowDropToStackIndex, flattenResolved } from './objects.js';
+import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
@@ -190,6 +190,26 @@ function selectedObjects() {
   // Group entry itself never joins the selection — its list row picks it into
   // selectedGroupId instead.
   return renderObjects(editingScene()?.scene).filter((o) => !isFogLayer(o) && selection.has(o.id));
+}
+// The Objects a move or nudge slides (ticket 06). Usually the plain selection,
+// but a Group picked by its row moves as one unit (the OBS model, ADR-0011):
+// its members — in their resolved, group-imposed form — become the move set, so
+// dragging any member on the map or nudging with the arrows slides the whole
+// Group. Kept apart from selectedObjects() so a Group pick never grows resize
+// handles or an inspector body for a single member: it is a move unit, not a
+// single selection. Selection and selectedGroupId are exclusive, so exactly one
+// branch feeds this.
+function moveTargets() {
+  if (selectedGroupId) {
+    const members = new Set(groupMemberIds(selectedGroupId));
+    return renderObjects(editingScene()?.scene).filter((o) => members.has(o.id));
+  }
+  return selectedObjects();
+}
+// The ids of a Group's members, or an empty array when the id names no Group.
+function groupMemberIds(id) {
+  const g = findObject(id);
+  return g?.type === 'group' ? (g.children ?? []).map((c) => c.id) : [];
 }
 // The one picked Object when the selection is exactly one — the gate for resize
 // handles, endpoint grips and the rotation grabber (single-object only).
@@ -1714,7 +1734,7 @@ function groupRowHtml(g, scene, campaign) {
                 aria-label="Group shared to players">${g.shared ? 'Shared' : 'DM-only'}</button>`;
   const row = `
     <div class="obj-row obj-row--group${selected ? ' is-selected' : ''}${g.visible ? '' : ' is-hidden'}${g.locked ? ' is-locked' : ''}"
-         draggable="true" data-obj-id="${g.id}" data-group-select="${g.id}"
+         draggable="true" data-obj-id="${g.id}" data-group-select="${g.id}"${collapsed ? ` data-group-drop="${g.id}"` : ''}
          role="button" aria-pressed="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${chevron}
@@ -1771,9 +1791,10 @@ function objectRowBody(o, scene, campaign, child) {
       : `<button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
                 aria-label="Shared to players">${o.shared ? 'Shared' : 'DM-only'}</button>`;
-  // A child row parks its drag until ticket 06 wires drag in/out of a Group; a
-  // top-level row stays draggable for reorder.
-  const drag = child ? '' : ' draggable="true"';
+  // Every stack row drags (ticket 06): a top-level row reorders; a child row can
+  // drag out to the main stack, into a sibling slot, or across into another
+  // Group — the list drop resolver decides which.
+  const drag = ' draggable="true"';
   return `
     <div class="obj-row${child ? ' obj-row--child' : ''}${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
         ${drag} data-obj-id="${o.id}" data-obj-select="${o.id}"
@@ -1791,20 +1812,59 @@ function objectRowBody(o, scene, campaign, child) {
     </div>`;
 }
 
-// Drag-reorder for the stack rows, rewired on each inspector render (the rows are
-// rebuilt). Reuses the library's reorder mechanics; the drop index (top-first)
-// maps back to a stack index for object/reorder. Dragging across the Fog row is
-// exactly how an Object moves above/below fog (ADR-0008).
+// Drag for the stack rows, rewired on each inspector render (the rows are
+// rebuilt). Reuses the library's reorder mechanics; the flat drop index runs
+// through objectListDropTarget (ticket 06), which turns it into a top-level
+// reorder, a drop into a Group's children, or a splice back out — the one
+// resolver every list drag funnels through. Dragging across the Fog row is
+// exactly how an Object moves above/below fog (ADR-0008). A Group row or Fog
+// dropped onto a child slot is refused there (a Group can't nest); the row snaps
+// back rather than move wrong.
 function wireObjectListReorder() {
   const list = inspectorEl.querySelector('[data-obj-list]');
   if (!list) return;
   enableReorder(list, '.obj-row[draggable]', 'objId', (id, rowIndex) => {
-    sendObject({
-      type: 'object/reorder',
-      objectId: id,
-      toIndex: rowDropToStackIndex(sceneObjects(editingScene()?.scene), rowIndex),
-    });
+    const objects = sceneObjects(editingScene()?.scene);
+    const target = objectListDropTarget(objects, collapsedGroups, id, rowIndex);
+    if (!target) return; // an illegal drop (a Group into a Group, Fog into a Group)
+    if ('reorder' in target) {
+      sendObject({ type: 'object/reorder', objectId: id, toIndex: target.reorder });
+    } else {
+      sendObject({ type: 'object/move', objectId: id, toGroupId: target.toGroupId, toIndex: target.toIndex });
+    }
   });
+  wireCollapsedGroupDrops(list);
+}
+
+// A collapsed Group's row is itself a drop target (ticket 06): with no child
+// rows showing, the between-rows line can't reach inside it, so a drop landing
+// on the folded row appends the dragged Object at the top of its stack (child
+// index 0 = front). Bound per render like the row dragstarts. Refuses a Group or
+// Fog (one level, ADR-0011). Stops the event before the container's own drop so
+// the two never both fire.
+function wireCollapsedGroupDrops(list) {
+  for (const row of list.querySelectorAll('[data-group-drop]')) {
+    const gid = row.dataset.groupDrop;
+    row.addEventListener('dragover', (e) => {
+      if (!dragged || dragged.container !== list || dragged.id === gid) return;
+      const drag = findAnyObject(dragged.id);
+      if (!drag || drag.type === 'group' || isFogLayer(drag)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      row.classList.add('is-drop-into');
+    });
+    row.addEventListener('dragleave', () => row.classList.remove('is-drop-into'));
+    row.addEventListener('drop', (e) => {
+      row.classList.remove('is-drop-into');
+      if (!dragged || dragged.container !== list || dragged.id === gid) return;
+      const drag = findAnyObject(dragged.id);
+      if (!drag || drag.type === 'group' || isFogLayer(drag)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendObject({ type: 'object/move', objectId: dragged.id, toGroupId: gid, toIndex: 0 });
+    });
+  }
 }
 
 // The Measurement info panel (Select tool): the focused Measurement over its
@@ -4386,9 +4446,20 @@ stageEl.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   if (e.shiftKey) {
     // Shift-click adds/removes from the group; no drag starts, so a slip of the
-    // hand can't scatter the pick.
-    toggleSelected(hit.id);
+    // hand can't scatter the pick. A Group picked by its row steps aside — a
+    // shift-press starts a fresh member selection (the OBS model).
+    if (selectedGroupId) selectOnly(hit.id);
+    else toggleSelected(hit.id);
     render();
+    return;
+  }
+  // A Group is picked by its row and the press landed on one of its members
+  // (ticket 06): the Group moves as one unit — drag any member and the whole
+  // Group slides (Walls and Doors sit out of the translation per the standing
+  // ruling, handled inside beginGroupMove). A press on anything outside the
+  // Group falls through to a plain member pick, dropping the Group.
+  if (selectedGroupId && groupMemberIds(selectedGroupId).includes(hit.id)) {
+    beginGroupMove(e, scene);
     return;
   }
   if (handle && hit.type === 'overlay' && singleSelected()?.id === hit.id) {
@@ -4549,7 +4620,7 @@ function beginGroupMove(e, scene) {
   // a group drag just leaves its points where they stand. A Door sits out the
   // group ride the same way (ticket 05): it moves whole, but only by its own
   // line drag — welded ends must not silently tear off a wall in a bulk move.
-  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
+  const movable = moveTargets().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
   if (!movable.length) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);
@@ -4978,7 +5049,9 @@ window.addEventListener('keydown', (e) => {
 // fraction); snap off → 1 Scene-Space pixel. The same Shift-inverts rule as
 // dragging, reading `snapMode` and `snapFraction` directly.
 window.addEventListener('keydown', (e) => {
-  if (!isSelectTool() || !selection.size) return;
+  // A Group picked by its row nudges as one unit (ticket 06), so the gate reads
+  // the move set, not just the plain selection.
+  if (!isSelectTool() || (!selection.size && !selectedGroupId)) return;
   const key = e.key;
   if (key !== 'ArrowUp' && key !== 'ArrowDown' && key !== 'ArrowLeft' && key !== 'ArrowRight') return;
   const t = e.target;
@@ -4993,7 +5066,7 @@ window.addEventListener('keydown', (e) => {
   const dy = key === 'ArrowUp'   ? -step : key === 'ArrowDown'  ? step : 0;
 
   // Same eligibility rule as beginGroupMove: skip locked, Wall, Door members.
-  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
+  const movable = moveTargets().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
   if (!movable.length) return;
 
   for (const o of movable) {
@@ -5057,8 +5130,12 @@ window.addEventListener('keydown', (e) => {
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
 
   if (key === 'c') {
-    if (!selection.size) return;
-    const payload = copyPayload(selectedObjects());
+    // A Group picked by its row copies whole (ticket 06): snapshot the raw Group
+    // entry — children and all — so the paste re-mints it as one unit. Otherwise
+    // copy the plain selection.
+    const picked = selectedGroupId ? [findObject(selectedGroupId)].filter(Boolean) : selectedObjects();
+    if (!picked.length) return;
+    const payload = copyPayload(picked);
     if (payload) {
       clipboard = payload;
       e.preventDefault();
@@ -5080,7 +5157,13 @@ window.addEventListener('keydown', (e) => {
   // ids are in state by then) and repaints both windows.
   clearSelection();
   for (const object of pasted) {
-    selection.add(object.id);
+    // A pasted Group becomes the Group pick (its row is how a Group is grabbed,
+    // ADR-0011); its members get fresh server ids we can't pre-name, so only the
+    // Group id is selected. A plain Object pre-selects as a member. The copy path
+    // snapshots either one Group or a loose selection, never both, so the two
+    // never fight over the exclusive pick.
+    if (object.type === 'group') selectedGroupId = object.id;
+    else selection.add(object.id);
     sendObject({ type: 'object/paste', object });
   }
 });

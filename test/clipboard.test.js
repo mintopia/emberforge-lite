@@ -127,6 +127,31 @@ test('pasting translates every Object type by the same delta', () => {
   assert.deepEqual(byType.door.points, [{ x: 200, y: -50 }, { x: 240, y: -50 }]);
 });
 
+test('pasting a Group translates every member by the same delta (ADR-0011)', () => {
+  // A Group is copied whole (ticket 06): its footprint is its members' union, so
+  // the paste re-anchors the whole unit and each child slides by the same delta.
+  const group = {
+    id: 'g',
+    type: 'group',
+    name: 'Camp',
+    children: [
+      { id: 'l', type: 'light', x: 0, y: 0 },
+      { id: 'ov', type: 'overlay', file: 'x.png', mime: 'image/png', x: 100, y: 40, w: 20, h: 20 },
+    ],
+  };
+  const payload = copyPayload([group]);
+  // Members' union is (0,0)..(120,60); centre (60, 30).
+  assert.deepEqual(payload.center, { x: 60, y: 30 });
+  const out = pastePayload(payload, { x: 1060, y: 1030 }, idMinter()); // delta (+1000, +1000)
+  assert.equal(out.length, 1, 'a Group pastes as one top-level Object');
+  const g = out[0];
+  assert.equal(g.type, 'group');
+  assert.equal(g.locked, false, 'the pasted Group arrives unlocked');
+  assert.equal(g.name, 'Camp', 'the Group label rides along');
+  assert.deepEqual({ x: g.children[0].x, y: g.children[0].y }, { x: 1000, y: 1000 }, 'the Light child shifts by the delta');
+  assert.deepEqual({ x: g.children[1].x, y: g.children[1].y }, { x: 1100, y: 1040 }, 'the overlay child shifts by the same delta');
+});
+
 test('an overlay paste keeps its size, spin and opacity — only its position shifts', () => {
   const src = {
     id: 'ov',

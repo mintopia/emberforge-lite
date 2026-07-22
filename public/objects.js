@@ -214,6 +214,105 @@ export function rowDropToStackIndex(objects, rowIndex) {
   return Math.max(0, list.length - 1 - rowIndex);
 }
 
+// The flat sequence of object-list rows as the DM sees them (ticket 06), top of
+// the list = front of the stack. A Group row is followed, in place, by its child
+// rows in child order — unless the Group is collapsed (`collapsedIds`), which
+// folds the children away. Each row is tagged with what dropping there means:
+//   { id, kind: 'top' }                      — a top-level Object or the Fog marker
+//   { id, kind: 'group' }                    — a Group's own row (a top-level entry)
+//   { id, kind: 'child', groupId, childIndex } — a member row inside its Group
+// The drag-in / drag-out / child-reorder resolver walks this to turn a flat drop
+// index into a stack destination.
+export function visibleObjectRows(objects, collapsedIds = new Set()) {
+  const rows = [];
+  for (const { entry } of objectListRows(objects)) {
+    if (entry && entry.type === 'group') {
+      rows.push({ id: entry.id, kind: 'group' });
+      if (!collapsedIds.has(entry.id)) {
+        (entry.children ?? []).forEach((c, childIndex) =>
+          rows.push({ id: c.id, kind: 'child', groupId: entry.id, childIndex }),
+        );
+      }
+    } else {
+      rows.push({ id: entry.id, kind: 'top' });
+    }
+  }
+  return rows;
+}
+
+// Where a list drag lands, in store terms (ticket 06). `dragId` is the row being
+// dragged, `rowIndex` the flat drop position the HTML handler measured among the
+// rows with the dragged one lifted out. Returns one of:
+//   { reorder: toIndex }            — a plain top-level shuffle (object/reorder)
+//   { toGroupId, toIndex }          — a drop into a Group's children (object/move)
+//   { toGroupId: null, toIndex }    — a splice out to the main stack (object/move)
+// or null when the drag can't land there (a Group can't nest one level, Fog never
+// joins a Group). Dropping before a Group's first child (right after its row) is
+// index 0 inside it; dropping before a top-level or Group row is a top-level slot.
+export function objectListDropTarget(objects, collapsedIds, dragId, rowIndex) {
+  const list = Array.isArray(objects) ? objects : [];
+  const dragEntry = findAnyEntry(list, dragId);
+  if (!dragEntry) return null;
+  const rows = visibleObjectRows(list, collapsedIds).filter((r) => r.id !== dragId);
+  const before = rowIndex < rows.length ? rows[rowIndex] : null;
+  const dragIsGroup = dragEntry.type === 'group';
+  const dragIsFog = isFogLayer(dragEntry);
+
+  // The destination context: the Group the drop lands inside, or top-level.
+  // Dropping before a child row lands in that child's Group at the child's index;
+  // before a Group row or a top-level row (or past the end) lands at top level.
+  const destGroupId = before && before.kind === 'child' ? before.groupId : null;
+
+  if (destGroupId !== null) {
+    // A Group never nests and Fog never joins a Group (ADR-0011) — that drop is
+    // refused, so the row snaps back rather than silently doing nothing wrong.
+    if (dragIsGroup || dragIsFog) return null;
+    return { toGroupId: destGroupId, toIndex: before.childIndex };
+  }
+
+  // Top level. If the dragged row currently lives inside a Group, this is a
+  // drag-out (object/move to the main stack); otherwise a plain reorder. The
+  // top-level toIndex counts the top-level entries that sit ahead of the drop
+  // in the stack (rows render front-first, the stack is that reversed).
+  const topId = before && (before.kind === 'top' || before.kind === 'group') ? before.id : null;
+  const toIndex = topLevelInsertIndex(list, dragId, topId);
+  const insideGroup = groupOfMember(list, dragId) !== null;
+  if (insideGroup) return { toGroupId: null, toIndex };
+  return { reorder: toIndex };
+}
+
+// The raw stack entry for an id — a top-level Object/Group/Fog, or a Group member.
+function findAnyEntry(list, id) {
+  for (const o of list) {
+    if (o.id === id) return o;
+    if (o && o.type === 'group') {
+      const c = (o.children ?? []).find((x) => x.id === id);
+      if (c) return c;
+    }
+  }
+  return null;
+}
+
+// The Group id that owns a member, or null when the id is top-level.
+function groupOfMember(list, id) {
+  const g = list.find((o) => o && o.type === 'group' && (o.children ?? []).some((c) => c.id === id));
+  return g ? g.id : null;
+}
+
+// The stack index a top-level insert lands at, dropping *before* top-level entry
+// `beforeId` (null = past the last row, the back of the stack). The dragged row
+// is lifted out first, so the target counts the remaining top-level entries: a
+// drop before entry E lands just above E once E's own slot is accounted for.
+function topLevelInsertIndex(list, dragId, beforeId) {
+  const remaining = list.filter((o) => o.id !== dragId);
+  if (beforeId == null) return 0; // past the last visible row = back of the stack
+  const bi = remaining.findIndex((o) => o.id === beforeId);
+  if (bi === -1) return remaining.length; // shouldn't happen; land on top
+  // Rows are front-first, the stack is reversed: dropping before display entry
+  // `beforeId` lands just above it in the stack, i.e. at its index + 1.
+  return bi + 1;
+}
+
 // One Scene's overlays[] → objects[] migration (ADR-0007). Existing overlays
 // become `type:'overlay', shared:true` in their old z-order — a visible overlay
 // was on the players' screen before the two axes existed, so migrating it

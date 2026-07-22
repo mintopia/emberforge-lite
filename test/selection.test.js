@@ -71,6 +71,20 @@ test('groupBounds is the union; an empty selection has none', () => {
   assert.equal(groupBounds([]), null);
 });
 
+test('a Group bounds wrap its members — the union of the children (ADR-0011)', () => {
+  // A Group carries no geometry of its own; its footprint is its members' union,
+  // so a copy of a Group anchors on where its members sit.
+  const group = {
+    id: 'g1',
+    type: 'group',
+    children: [overlay(), { id: 'l1', type: 'light', x: 200, y: 300 }],
+  };
+  // Overlay spans (10,20)..(110,70); the Light is a point at (200,300).
+  assert.deepEqual(objectBounds(group), { x: 10, y: 20, w: 190, h: 280 });
+  // An empty Group has no footprint — a zero box at the origin, never NaN.
+  assert.deepEqual(objectBounds({ id: 'g2', type: 'group', children: [] }), { x: 0, y: 0, w: 0, h: 0 });
+});
+
 test('a Text bounds are its wrap box with the derived (auto-fit) height', () => {
   const t = { id: 't1', type: 'text', text: 'Bree', x: 10, y: 20, w: 300, size: 40, font: 'mono' };
   const b = objectBounds(t);

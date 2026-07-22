@@ -73,7 +73,11 @@ function objectRegion(o) {
 
 // An Object's axis-aligned bounds in Scene Space — what a selection outline
 // wraps. Rotation is folded in (a spun rect's bounds are its corners' extent).
+// A Group carries no geometry of its own (ADR-0011): its bounds are its members'
+// union, so a Group copied whole anchors on where its members sit. An empty
+// Group has a zero box at the origin rather than a NaN one.
 export function objectBounds(o) {
+  if (o.type === 'group') return groupBounds(o.children ?? []) ?? { x: 0, y: 0, w: 0, h: 0 };
   const [x0, y0, x1, y1] = objectRegion(o).bbox;
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }

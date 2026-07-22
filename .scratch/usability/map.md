@@ -119,3 +119,15 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   Camera pinned row and the stack; `objectListSection` filters via `filterObjectListRows` before
   rendering rows — badge count stays total. Fog row always passes through. Ticket 08 persists
   `activeTypeFilters` by reassigning the Set around this one variable.
+- **06 group-interactions**: group-move as a unit rides a new `moveTargets()` in app.js (members
+  of `selectedGroupId`, else the plain selection) that `beginGroupMove` + the arrow-nudge consume —
+  `selectedObjects()` stays selection-only so a Group pick never grows resize handles; pointerdown
+  gains an early "press a member of the picked Group → group move" branch (Walls/Doors sit out via
+  beginGroupMove's filter). List drag: child rows now `draggable`; pure `objectListDropTarget(objects,
+  collapsed, dragId, rowIndex)` in objects.js (+`visibleObjectRows`) turns the flat drop index into a
+  top-level `object/reorder`, a drop into a Group's children, or a splice back out — routed to a new
+  store `object/move` (the one splice-between-two-stacks command; refuses Group-nesting + Fog-into-Group,
+  no-op on unchanged). Collapsed Group rows are their own drop target (`data-group-drop`, append at child
+  0). Clipboard: `objectBounds`/`translateObject` gained a group case (union bounds, recurse children);
+  Ctrl+C of a `selectedGroupId` snapshots the whole Group, paste re-selects it into `selectedGroupId`
+  (store `object/paste` already fans fresh child ids). Suite 488 → 503.

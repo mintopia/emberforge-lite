@@ -17,6 +17,8 @@ import {
   migrateLibrary,
   objectListRows,
   rowDropToStackIndex,
+  visibleObjectRows,
+  objectListDropTarget,
   flattenResolved,
 } from '../public/objects.js';
 
@@ -469,6 +471,86 @@ test('rowDropToStackIndex maps a drop position back to a stack index', () => {
   assert.equal(rowDropToStackIndex(objects, 2), 0);
   // A drop below every row still clamps to the back of the stack.
   assert.equal(rowDropToStackIndex(objects, 99), 0);
+});
+
+// --- visibleObjectRows / objectListDropTarget (ticket 06: list drag) ---------
+
+// Stack back→front: A, G(children [m1,m2]), B, fog. Display (front-first):
+// fog, B, G, m1, m2, A.
+function stackWithGroup() {
+  return [
+    { id: 'A', type: 'overlay', file: 'a.png' },
+    { id: 'G', type: 'group', children: [
+      { id: 'm1', type: 'light', x: 0, y: 0 },
+      { id: 'm2', type: 'light', x: 1, y: 1 },
+    ] },
+    { id: 'B', type: 'overlay', file: 'b.png' },
+    fogLayer(),
+  ];
+}
+
+test('visibleObjectRows lays out a Group with its children in place', () => {
+  const rows = visibleObjectRows(stackWithGroup());
+  assert.deepEqual(rows, [
+    { id: FOG_LAYER_ID, kind: 'top' },
+    { id: 'B', kind: 'top' },
+    { id: 'G', kind: 'group' },
+    { id: 'm1', kind: 'child', groupId: 'G', childIndex: 0 },
+    { id: 'm2', kind: 'child', groupId: 'G', childIndex: 1 },
+    { id: 'A', kind: 'top' },
+  ]);
+});
+
+test('a collapsed Group folds its children out of the visible rows', () => {
+  const rows = visibleObjectRows(stackWithGroup(), new Set(['G']));
+  assert.deepEqual(rows.map((r) => r.id), [FOG_LAYER_ID, 'B', 'G', 'A']);
+});
+
+test('dragging a loose Object onto a Group’s children drops it inside at that index', () => {
+  // Display with A lifted: fog, B, G, m1, m2. Dropping A before m2 (rowIndex 4)
+  // lands it into G at child index 1.
+  const target = objectListDropTarget(stackWithGroup(), new Set(), 'A', 4);
+  assert.deepEqual(target, { toGroupId: 'G', toIndex: 1 });
+  // Dropping right after the Group row (before m1, rowIndex 3) is index 0 inside.
+  assert.deepEqual(objectListDropTarget(stackWithGroup(), new Set(), 'A', 3), { toGroupId: 'G', toIndex: 0 });
+});
+
+test('dragging a member out to a top-level slot splices it into the main stack', () => {
+  // Display with m1 lifted: fog, B, G, m2, A. Dropping m1 before B (rowIndex 1)
+  // is a drag-out to the main stack just above B.
+  const objects = stackWithGroup();
+  const target = objectListDropTarget(objects, new Set(), 'm1', 1);
+  // Remaining top-level with m1 (a member, so top-level unchanged): [A,G,B,fog].
+  // Before B → stack index of B (2) + 1 = 3.
+  assert.deepEqual(target, { toGroupId: null, toIndex: 3 });
+});
+
+test('dragging a top-level Object among top-level rows is a plain reorder', () => {
+  // Display with B lifted: fog, G, m1, m2, A. Dropping B before A (rowIndex 4).
+  const objects = stackWithGroup();
+  const target = objectListDropTarget(objects, new Set(), 'B', 4);
+  // Remaining [A,G,fog]; before A → A's index (0) + 1 = 1.
+  assert.deepEqual(target, { reorder: 1 });
+});
+
+test('a drop past the last row lands at the back of the stack', () => {
+  const objects = stackWithGroup();
+  // rowIndex beyond the visible rows → top-level, back of the stack (index 0).
+  assert.deepEqual(objectListDropTarget(objects, new Set(), 'B', 99), { reorder: 0 });
+});
+
+test('a Group can never nest, and Fog never joins a Group (one level, ADR-0011)', () => {
+  const objects = stackWithGroup();
+  // Display with G lifted: fog, B, m1, m2, A. A drop before a child row (m2 at
+  // rowIndex 3) would land G inside a Group — refused.
+  assert.equal(objectListDropTarget(objects, new Set(), 'G', 3), null);
+  // Display with fog lifted: B, G, m1, m2, A. A drop before m2 (rowIndex 3)
+  // would put Fog inside a Group — refused.
+  assert.equal(objectListDropTarget(objects, new Set(), FOG_LAYER_ID, 3), null);
+});
+
+test('objectListDropTarget returns null for an unknown drag id', () => {
+  assert.equal(objectListDropTarget(stackWithGroup(), new Set(), 'ghost', 0), null);
 });
 
 test('a cross-fog drop re-parents the Object above the Fog marker', () => {

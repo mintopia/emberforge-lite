@@ -1613,16 +1613,21 @@ select.text-font {
   color: var(--ink);
 }
 /* A Group's members, indented under it so the nesting is legible; a hairline on
-   the left ties the run to its folder. Drag is parked until ticket 06, so no
-   grip hover here. */
+   the left ties the run to its folder. Child rows drag (ticket 06): out to the
+   main stack, into a sibling slot, or across into another Group. */
 .obj-row--child {
   margin-left: var(--sp-4);
   border-left: 1px solid var(--border);
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
 }
-.obj-row--child .grip {
-  visibility: hidden;
+
+/* A collapsed Group lit as a drop target: with its children folded, dropping on
+   the folder itself appends the dragged Object at the top of its stack (ticket
+   06). A ring, not the between-rows line, so it reads as "into", not "beside". */
+.obj-row--group.is-drop-into {
+  outline: 2px solid var(--ember-bright);
+  outline-offset: -2px;
 }
 
 /* Type-filter bar (ticket 04): one icon toggle per filterable Object type,

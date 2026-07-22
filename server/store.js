@@ -821,6 +821,60 @@ export class Store {
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
+      case 'object/move': {
+        // Relocate an Object across the two stacks the list drag spans (ADR-0011):
+        // out of wherever it lives now (a top-level slot or some Group's children)
+        // and into a new home — the main stack when `toGroupId` is null, or a
+        // Group's children when it names one. This is the one splice-between-two-
+        // stacks move drag-in / drag-out / child-reorder all funnel through;
+        // `object/reorder` still owns a pure top-level shuffle.
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const objects = found.scene.objects ?? [];
+        // Fog is a layer, never an Object — it re-orders (object/reorder) but is
+        // never picked up into a Group or moved by this command.
+        if (message.objectId === FOG_LAYER_ID) return null;
+        const located = locateObject(objects, message.objectId);
+        if (!located) return null;
+        const moving = located.object;
+        // The destination Group, or null for the main stack. A non-Group target,
+        // or a Group that no longer exists, is nothing.
+        const toGroupId = message.toGroupId ?? null;
+        if (toGroupId !== null) {
+          const dest = objects.find((o) => o.id === toGroupId);
+          if (!dest || dest.type !== 'group') return null;
+          // One level only: a Group never nests inside a Group (ADR-0011). (Fog
+          // and the Camera are already refused — Fog above, a Camera isn't in the
+          // stack.)
+          if (moving.type === 'group') return null;
+        }
+        const toIndex = message.toIndex | 0;
+        // Lift the moving Object out first, then insert it into the destination —
+        // computed on the lifted stack so the drop index counts the Object's own
+        // slot as already gone (the flat-list drop measures it that way).
+        const lifted = located.apply(null);
+        let nextObjects;
+        if (toGroupId === null) {
+          const at = Math.max(0, Math.min(lifted.length, toIndex));
+          nextObjects = [...lifted.slice(0, at), moving, ...lifted.slice(at)];
+        } else {
+          const gi = lifted.findIndex((o) => o.id === toGroupId);
+          if (gi === -1) return null; // the Group was the thing lifted — nothing to drop into
+          const g = lifted[gi];
+          const kids = (g.children ?? []).slice();
+          const at = Math.max(0, Math.min(kids.length, toIndex));
+          kids.splice(at, 0, moving);
+          const out = lifted.slice();
+          out[gi] = normalizeObject({ ...g, children: kids });
+          nextObjects = out;
+        }
+        // A move that lands the stack exactly where it stood changes nothing.
+        if (JSON.stringify(nextObjects) === JSON.stringify(objects)) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
       case 'present': {
         // null clears the Viewer; any other value must name an existing scene.
         const sceneId = message.sceneId ?? null;

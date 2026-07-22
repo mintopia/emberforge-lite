@@ -38,6 +38,12 @@ export function copyPayload(objects) {
 // shape lands exactly where a dragged one would. Returns a fresh object; the
 // input is never mutated.
 function translateObject(o, dx, dy) {
+  if (o.type === 'group') {
+    // A Group carries no geometry of its own (ADR-0011): sliding it slides each
+    // member by the same delta, so the unit keeps its internal layout. One level
+    // deep, so no child is itself a Group — the recursion bottoms out at once.
+    return { ...o, children: (o.children ?? []).map((c) => translateObject(c, dx, dy)) };
+  }
   if (o.type === 'drawing') {
     return { ...o, ...translateDrawing(o, dx, dy) };
   }
