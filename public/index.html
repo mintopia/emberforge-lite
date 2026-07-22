@@ -173,11 +173,18 @@
          radius. Fixed-positioned so the stage's pan/zoom transform never warps it. -->
     <div class="fog-cursor" id="fog-cursor" hidden aria-hidden="true"></div>
 
-    <!-- Non-blocking recovery surface shown while the socket to the local server
-         is down; auto-reconnect keeps trying and this clears on reconnect. -->
-    <div class="conn-banner" id="conn-banner" role="status" aria-live="polite" hidden>
-      <span class="spin" aria-hidden="true"></span>
-      <span id="conn-banner-text">Lost connection to the server — reconnecting…</span>
+    <!-- Bottom-centre toast dock: transient progress pills for long file ops
+         (image uploads, campaign export, campaign import) stack above the
+         connection banner. The dock is pointer-events:none, so nothing here can
+         swallow a stage gesture. -->
+    <div class="toast-dock">
+      <div class="progress-stack" id="progress-stack"></div>
+      <!-- Non-blocking recovery surface shown while the socket to the local
+           server is down; auto-reconnect keeps trying and this clears on reconnect. -->
+      <div class="conn-banner" id="conn-banner" role="status" aria-live="polite" hidden>
+        <span class="spin" aria-hidden="true"></span>
+        <span id="conn-banner-text">Lost connection to the server — reconnecting…</span>
+      </div>
     </div>
 
     <script type="module" src="app.js"></script>

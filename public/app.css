@@ -2914,16 +2914,36 @@ body.viewer {
   }
 }
 
-/* --- Connection banner ------------------------------------------------------
-   A non-blocking toast that appears when the socket to the local server drops,
-   so a lost connection is more than a quietly-changed chip. Auto-reconnect keeps
-   trying; the banner reassures and clears itself on reconnect. */
-.conn-banner {
+/* --- Toast dock -------------------------------------------------------------
+   One bottom-centre column holding the transient progress pills (top) above the
+   connection banner (bottom). Fixed and centred here so its children lay out in
+   ordinary flow; pointer-events:none means these informational surfaces never
+   intercept a click or a Space+drag pan on the stage beneath them. */
+.toast-dock {
   position: fixed;
   left: 50%;
   bottom: var(--sp-5);
   transform: translateX(-50%);
   z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  pointer-events: none;
+}
+.progress-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* --- Connection banner ------------------------------------------------------
+   A non-blocking toast that appears when the socket to the local server drops,
+   so a lost connection is more than a quietly-changed chip. Auto-reconnect keeps
+   trying; the banner reassures and clears itself on reconnect. Positioned by the
+   toast dock it now lives in. */
+.conn-banner {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -2939,6 +2959,106 @@ body.viewer {
 
 .conn-banner[hidden] {
   display: none;
+}
+
+/* --- Progress pill ----------------------------------------------------------
+   A long file op (upload, export prepare/download, import) shows one pill: an
+   icon, a label, a percent read-out, and a thin bar hugging the bottom edge.
+   Determinate ops fill the bar to the byte count; server-side phases with no
+   measurable progress slide an ember segment across it instead. */
+.progress-toast {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--sp-2);
+  overflow: hidden;
+  min-width: 280px;
+  max-width: min(420px, calc(100vw - 48px));
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-3, var(--surface));
+  color: var(--ink);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+.progress-toast.is-leaving {
+  opacity: 0;
+  transform: translateY(8px);
+}
+.progress-toast .pt-ico {
+  color: var(--ink-faint);
+}
+.progress-toast .pt-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.progress-toast .pt-pct {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 4ch;
+  text-align: right;
+}
+.progress-toast .pt-pct:empty {
+  display: none;
+}
+/* The bar sits flush along the pill's bottom edge (the rounded corners clip it). */
+.pt-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--surface);
+  overflow: hidden;
+}
+/* The fill is full-width and scaled on the X axis, so progress animates via
+   transform (GPU-composited) rather than width (which would reflow the track). */
+.pt-fill {
+  display: block;
+  height: 100%;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
+  background: var(--ember);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+/* Indeterminate: a slim ember segment (a third of the track) slides across on
+   repeat. translateX percentages are relative to the full-width box, so the
+   segment travels the whole track regardless of the scaleX. */
+.progress-toast.is-indeterminate .pt-fill {
+  transition: none;
+  animation: pt-slide 1.1s var(--ease-out) infinite;
+}
+@keyframes pt-slide {
+  from {
+    transform: translateX(-100%) scaleX(0.33);
+  }
+  to {
+    transform: translateX(300%) scaleX(0.33);
+  }
+}
+.progress-toast.is-done .pt-fill {
+  background: var(--live);
+}
+.progress-toast.is-fail {
+  border-color: var(--warning);
+}
+.progress-toast.is-fail .pt-fill {
+  background: var(--warning);
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-toast.is-indeterminate .pt-fill {
+    animation: none;
+    transform: scaleX(1);
+    opacity: 0.5;
+  }
 }
 
 .conn-banner .spin {
@@ -3028,8 +3148,13 @@ body.viewer {
 }
 .sb-pos .mono {
   color: var(--ink);
-  min-width: 6ch;
+  /* Fixed width (not min-width) so the position box never grows with the
+     coordinate — the px unit and every status-bar control after it stay put
+     instead of shuffling as the cursor moves. Sized for 4-digit Scene-Space
+     coordinates ("9999, 9999"); tabular figures keep digits equal-width. */
+  width: 10ch;
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .sb-unit {
   color: var(--ink-faint);

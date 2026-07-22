@@ -4,6 +4,7 @@
 // concerns (which campaigns are collapsed) live here.
 
 import { connectSync } from './sync.js';
+import { startProgress, uploadWithProgress, downloadWithProgress } from './progress.js';
 import { panCamera, resizeCamera, rotateCamera, defaultCamera, maxCameraWidth, viewerTopEdge } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapPointToCell, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
@@ -4467,13 +4468,22 @@ libraryEl.addEventListener('click', async (e) => {
       // options (ticket 01). The server names the file; we fall back to the
       // campaign name if the header is missing.
       const c = state.campaigns.find((x) => x.id === id);
+      // "Preparing…" spins while the server bundles the zip (the wait before the
+      // response headers arrive); once bytes flow it switches to a real download
+      // read-out against Content-Length.
+      const task = startProgress('Preparing export…', { icon: 'download' });
       try {
         const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
         if (!res.ok) {
           console.error('Campaign export failed:', res.status);
+          task.fail('Export failed');
           break;
         }
-        const blob = await res.blob();
+        // Stay on the spinner until the first byte-count arrives; a progress
+        // event promotes the pill to a real bar (and if the server sends no
+        // Content-Length, it just keeps spinning rather than sticking at 0%).
+        task.indeterminate('Downloading export…');
+        const blob = await downloadWithProgress(res, (f) => task.fraction(f));
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -4482,8 +4492,10 @@ libraryEl.addEventListener('click', async (e) => {
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
+        task.done();
       } catch (err) {
         console.error('Campaign export failed:', err);
+        task.fail('Export failed');
       }
       break;
     }
@@ -4554,17 +4566,24 @@ document.querySelector('[data-action="import-campaign"]').addEventListener('clic
   picker.addEventListener('change', async () => {
     const file = picker.files?.[0];
     if (!file) return;
+    // One pill spans the whole import: % while the archive uploads, then a spin
+    // through the server-side validate. Failures hand off to the modal below (it
+    // carries the server's specific reason), so the pill only shows progress and
+    // success — it dismisses without a failure flash when the modal takes over.
+    const task = startProgress('Uploading campaign…');
     try {
       const bytes = await file.arrayBuffer();
       // Peek first: the server validates the archive and reports whether the name
       // collides with an existing campaign. Writes nothing.
-      const peek = await fetch('/api/import/peek', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/zip' },
-        body: bytes,
-      });
-      const peekData = await peek.json().catch(() => ({}));
+      const peek = await uploadWithProgress(
+        '/api/import/peek',
+        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+        (f) => task.fraction(f),
+      );
+      task.indeterminate('Validating campaign…');
+      const peekData = peek.json();
       if (!peek.ok) {
+        task.dismiss();
         await importFailed(peekData.error);
         return;
       }
@@ -4572,24 +4591,31 @@ document.querySelector('[data-action="import-campaign"]').addEventListener('clic
       let query = 'mode=new';
       if (collisionId != null) {
         const choice = await collisionDialog({ name });
-        if (choice === null) return; // Cancel — nothing written.
+        if (choice === null) {
+          task.dismiss(); // Cancel — nothing written.
+          return;
+        }
         if (choice === 'replace') {
           query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
         }
       }
       // Commit: send the same bytes. On success the WS broadcast re-renders the
       // library (appended, or in the replaced campaign's slot) — nothing to do here.
-      const commit = await fetch(`/api/import?${query}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/zip' },
-        body: bytes,
-      });
-      if (!commit.ok) {
-        const commitData = await commit.json().catch(() => ({}));
-        await importFailed(commitData.error);
+      task.label('Importing campaign…').fraction(0);
+      const commit = await uploadWithProgress(
+        `/api/import?${query}`,
+        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+        (f) => task.fraction(f),
+      );
+      if (commit.ok) {
+        task.done();
+      } else {
+        task.dismiss();
+        await importFailed(commit.json().error);
       }
     } catch (err) {
       console.error('Campaign import failed:', err);
+      task.dismiss();
       await importFailed();
     }
   });
@@ -4664,12 +4690,20 @@ async function uploadBackground(sceneId, file) {
   } catch {
     return; // an undecodable file just does nothing
   }
-  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/background?w=${size.w}&h=${size.h}`, {
-    method: 'POST',
-    headers: { 'Content-Type': file.type },
-    body: file,
-  });
-  // No local state change: the server's broadcast re-renders the stage/thumb.
+  // Map images run to many MB, so show a real upload read-out. No local state
+  // change: the server's broadcast re-renders the stage/thumb.
+  const task = startProgress('Uploading background…');
+  try {
+    const res = await uploadWithProgress(
+      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${size.w}&h=${size.h}`,
+      { headers: { 'Content-Type': file.type }, body: file },
+      (f) => task.fraction(f),
+    );
+    if (res.ok) task.done();
+    else task.fail('Upload failed');
+  } catch {
+    task.fail('Upload failed');
+  }
 }
 
 function loadImage(url) {
@@ -4709,13 +4743,25 @@ async function rotateBackground(sceneId, dir) {
   }
   ctx.drawImage(img, 0, 0);
   const type = bg.mime && bg.mime.startsWith('image/') ? bg.mime : 'image/png';
+  // The re-encode (toBlob) is the slow, unmeasurable part, so the pill spins
+  // through it, then switches to a real read-out while the bytes upload.
+  const task = startProgress('Rotating background…');
   const blob = await new Promise((res) => canvas.toBlob(res, type));
-  if (!blob) return;
-  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/background?w=${canvas.width}&h=${canvas.height}`, {
-    method: 'POST',
-    headers: { 'Content-Type': blob.type || type },
-    body: blob,
-  });
+  if (!blob) {
+    task.fail('Rotate failed');
+    return;
+  }
+  try {
+    const res = await uploadWithProgress(
+      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${canvas.width}&h=${canvas.height}`,
+      { headers: { 'Content-Type': blob.type || type }, body: blob },
+      (f) => task.label('Uploading background…').fraction(f),
+    );
+    if (res.ok) task.done();
+    else task.fail('Rotate failed');
+  } catch {
+    task.fail('Rotate failed');
+  }
 }
 
 // Add an Overlay image to the Presented Scene. Like a background, the bytes POST
@@ -4730,11 +4776,18 @@ async function uploadOverlay(sceneId, file) {
   } catch {
     return; // an undecodable file just does nothing
   }
-  await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/overlays?w=${size.w}&h=${size.h}`, {
-    method: 'POST',
-    headers: { 'Content-Type': file.type },
-    body: file,
-  });
+  const task = startProgress('Uploading overlay…');
+  try {
+    const res = await uploadWithProgress(
+      `/api/scenes/${encodeURIComponent(sceneId)}/overlays?w=${size.w}&h=${size.h}`,
+      { headers: { 'Content-Type': file.type }, body: file },
+      (f) => task.fraction(f),
+    );
+    if (res.ok) task.done();
+    else task.fail('Upload failed');
+  } catch {
+    task.fail('Upload failed');
+  }
 }
 
 // Clicking the empty-stage drop zone or the Replace button opens the picker; the
