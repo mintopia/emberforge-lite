@@ -147,7 +147,7 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   idiom) — the tap's render() rebuilds the path mid-double, so native
   dblclick never fires; it works from any selection size, and the header
   chip sends the identical patch. A locked Door still opens via the chip
-  (locking pins geometry, not the hinge). Free-standing placement only —
+  (locking pins geometry, not the hinge — user-confirmed, 2026-07-22). Free-standing placement only —
   segment conversion is 06's half of the tool.
 - 09 resolved: the trace snap cascade is open end → **any wall vertex** →
   Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked

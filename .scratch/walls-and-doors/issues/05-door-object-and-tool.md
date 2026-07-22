@@ -62,10 +62,10 @@ Decisions worth knowing, made in the build and confirmed by review:
   never fires `dblclick` at all. The check runs before the single-pick
   routing, so a Door riding a multi-pick still toggles. Chip and stage send
   the identical `object/update {open}` patch.
-- **A locked Door still opens via the chip** — locking pins its geometry,
-  not its hinge (like a locked Light still douses). The stage double-click
-  is disarmed on locked Doors by the hit-stroke CSS; the chip is the
-  deliberate remaining surface. Overrule if that reads wrong at the table.
+- **A locked Door still opens via the chip** (user-confirmed, 2026-07-22) —
+  locking pins its geometry, not its hinge (like a locked Light still
+  douses). The stage double-click is disarmed on locked Doors by the
+  hit-stroke CSS; the chip is the deliberate remaining surface.
 - **Doors sit out of group-move translation** like walls: welded ends must
   not silently tear off a wall in a bulk drag. The whole-door move is its
   own line-drag gesture (`door-body` on the `wallEdit` machinery), and
