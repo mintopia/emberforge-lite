@@ -1,7 +1,7 @@
 # Import: endpoint, all-or-nothing validation, Keep Both / Replace
 
 Type: feature
-Status: open
+Status: resolved
 
 ## Confirmed design
 

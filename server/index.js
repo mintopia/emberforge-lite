@@ -15,7 +15,14 @@ import AdmZip from 'adm-zip';
 
 import { Store } from './store.js';
 import { createPersistence, createAssetStore } from './persistence.js';
-import { buildEnvelope, collectAssetRefs, safeDownloadName } from './transfer.js';
+import {
+  buildEnvelope,
+  collectAssetRefs,
+  safeDownloadName,
+  parseImport,
+  remapCampaignIds,
+  IMPORT_ERROR_MESSAGES,
+} from './transfer.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
@@ -49,6 +56,16 @@ const IMAGE_EXT = {
 // A generous ceiling on an uploaded background so a stray huge request can't
 // exhaust memory; real battlemaps are comfortably under this.
 const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
+// A campaign export bundles EVERY scene's background and fog mask into one
+// archive, so it is inevitably many times a single image — a dozen high-res
+// battlemaps clears the per-image ceiling on their own. Import gets its own,
+// far larger limit so a campaign that exported cleanly can always be imported
+// back (the two directions must round-trip). Still bounded — the archive is
+// buffered in memory and adm-zip decompresses one entry at a time — so a
+// runaway upload can't grow without limit; this is just sized for a whole
+// campaign of maps rather than a single one.
+const MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
 
 function contentTypeFor(filePath) {
   const dot = filePath.lastIndexOf('.');
@@ -246,6 +263,14 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     if (mx && req.method === 'GET') {
       return exportCampaign(req, res, decodeURIComponent(mx[1]));
     }
+    // POST /api/import/peek — validate an upload and report a name collision.
+    if (pathname === '/api/import/peek' && req.method === 'POST') {
+      return peekImport(req, res);
+    }
+    // POST /api/import?mode=new|replace&target=<id> — commit an import.
+    if (pathname === '/api/import' && req.method === 'POST') {
+      return importCampaign(req, res, searchParams);
+    }
     sendJson(res, 404, { error: 'not found' });
   }
 
@@ -428,6 +453,98 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
         'Content-Disposition': `attachment; filename="${filename}"`,
       })
       .end(zip.toBuffer());
+  }
+
+  // Validate an uploaded archive without writing anything, and tell the client
+  // whether importing it would collide with an existing campaign name. The client
+  // uses the answer to choose the commit mode (Keep Both vs Replace) — this call
+  // itself never changes state or disk. A parse failure is the same mapped message
+  // the commit endpoint returns, so the user sees one consistent explanation.
+  async function peekImport(req, res) {
+    let body;
+    try {
+      body = await readBody(req, MAX_IMPORT_BYTES);
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: err.message });
+    }
+    const { campaign, error } = parseImport(body);
+    if (error) return sendJson(res, 400, { error: IMPORT_ERROR_MESSAGES[error] });
+
+    // A case-insensitive name match is a collision the client must resolve; its
+    // id lets a Replace target the exact campaign. No match → collisionId null.
+    const wanted = campaign.name.trim().toLowerCase();
+    const match = store.getState().campaigns.find((c) => c.name.toLowerCase() === wanted);
+    sendJson(res, 200, { ok: true, name: campaign.name, collisionId: match?.id ?? null });
+  }
+
+  // Commit an import: write every referenced asset under a fresh campaign id
+  // FIRST, then land the campaign in the library — the same write-then-apply
+  // order the upload handlers use, so the index never points at bytes that aren't
+  // on disk. All-or-nothing: any write failure, or a store apply that comes back
+  // null, removes the just-written folder and leaves library.json + disk exactly
+  // as they were. For Replace, the old campaign's folder is retired only AFTER the
+  // replacement has fully landed.
+  async function importCampaign(req, res, params) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    let body;
+    try {
+      body = await readBody(req, MAX_IMPORT_BYTES);
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: err.message });
+    }
+    const { campaign, error } = parseImport(body);
+    if (error) return sendJson(res, 400, { error: IMPORT_ERROR_MESSAGES[error] });
+
+    const mode = params.get('mode');
+    const target = mode === 'replace' ? params.get('target') : null;
+    if (mode === 'replace') {
+      // Re-verify the target still exists before touching disk — the client
+      // decided the mode against a snapshot that may have moved on.
+      if (!store.getState().campaigns.some((c) => c.id === target)) {
+        return sendJson(res, 409, { error: 'The campaign to replace no longer exists.' });
+      }
+    }
+
+    // Fresh identity for the whole subtree; `assetOps` pairs each referenced file
+    // with the (old) zip-entry scene folder and the (new) on-disk scene folder.
+    const { campaign: fresh, assetOps } = remapCampaignIds(campaign, randomUUID);
+
+    // parseImport already opened this buffer to validate; re-open it here to lift
+    // each entry's bytes for the copy-through. (It guaranteed every referenced
+    // entry exists, so a null entry below would be a genuine I/O surprise, caught
+    // by the same rollback as a failed write.)
+    const zip = new AdmZip(body);
+    try {
+      for (const op of assetOps) {
+        const entry = zip.getEntry(`scenes/${op.oldSceneId}/${op.file}`);
+        if (!entry) throw new Error(`missing entry scenes/${op.oldSceneId}/${op.file}`);
+        await assets.save(fresh.id, op.newSceneId, op.file, entry.getData());
+      }
+    } catch {
+      await assets.removeCampaign(fresh.id);
+      return sendJson(res, 500, { error: 'Import failed while writing files; nothing was changed.' });
+    }
+
+    // Only after every byte has landed do we mutate the library index.
+    const message =
+      mode === 'replace'
+        ? { type: 'campaign/import', campaign: fresh, replaceId: target }
+        : { type: 'campaign/import', campaign: fresh };
+    const nextState = store.apply(message);
+    if (!nextState) {
+      // The subtree normalised to nothing, or the Replace target vanished after
+      // our re-check: undo the bytes so disk matches the untouched library.
+      await assets.removeCampaign(fresh.id);
+      return sendJson(res, 409, { error: 'Could not import this campaign.' });
+    }
+
+    commit(nextState);
+    // The replacement is the source of truth now, so the old campaign's assets
+    // can go. Its library entry is already gone (its slot holds the import).
+    if (mode === 'replace') await assets.removeCampaign(target);
+
+    sendJson(res, 200, { ok: true, campaignId: fresh.id });
   }
 
   async function serveAsset(req, res) {

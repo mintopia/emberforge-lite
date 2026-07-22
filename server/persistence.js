@@ -11,7 +11,7 @@
 // truncated, unparseable library, and they are serialised through a single
 // promise chain so overlapping autosaves land in order without clobbering.
 
-import { cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 
 import { emptyLibrary } from './store.js';
@@ -121,6 +121,15 @@ export function createAssetStore(dir) {
     }
   }
 
+  // Remove a whole campaign's asset tree — every Scene folder beneath it. Used
+  // by import: to roll back the bytes a failed import wrote (leaving disk exactly
+  // as before), and to retire a replaced campaign's assets once its replacement
+  // has fully landed. `force` makes a never-had-assets campaign (no folder yet) a
+  // no-op rather than an error, like the other removers here.
+  async function removeCampaign(campaignId) {
+    await rm(join(base, seg(campaignId)), { recursive: true, force: true });
+  }
+
   // Absolute path to an asset for serving, or null if `filename` tries to escape
   // the Scene's folder. Callers still handle a missing file (a 404) themselves.
   function resolve(campaignId, sceneId, filename) {
@@ -130,7 +139,7 @@ export function createAssetStore(dir) {
     return full;
   }
 
-  return { base, sceneDir, save, read, remove, copyScene, resolve };
+  return { base, sceneDir, save, read, remove, copyScene, removeCampaign, resolve };
 }
 
 // Collapse a path segment to something that can't traverse the tree: no

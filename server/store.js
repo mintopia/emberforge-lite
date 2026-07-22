@@ -25,6 +25,7 @@ import {
   fogLayer,
   fogIndex,
   migrateLibrary,
+  migrateSceneObjects,
   OBJECT_TYPES,
   FOG_LAYER_ID,
 } from '../public/objects.js';
@@ -207,6 +208,41 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
+// Validate and normalise an imported campaign subtree before it enters state, or
+// return null so the import reducer refuses it (and the endpoint rolls back the
+// bytes it wrote). We insist on the same shape a persisted campaign has: an
+// object with a real id and name and an array of scenes, each a real object with
+// its own id. Then every scene passes through migrateSceneObjects — EXACTLY the
+// per-scene gate the Store constructor (via migrateLibrary) runs on every scene
+// loaded from disk: it normalises the objects stack, keeps one Fog marker, and
+// defaults lighting/playerVision. An imported scene is a loaded-from-disk scene,
+// so it earns the same treatment and can never carry a shape the reducers can't
+// handle.
+function importedCampaign(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!isNonEmptyString(raw.id) || !isNonEmptyString(raw.name)) return null;
+  if (!Array.isArray(raw.scenes)) return null;
+  for (const scene of raw.scenes) {
+    if (!scene || typeof scene !== 'object' || !isNonEmptyString(scene.id)) return null;
+  }
+  return { id: raw.id, name: raw.name.trim(), scenes: raw.scenes.map(migrateSceneObjects) };
+}
+
+// Find a free campaign name for a Keep-Both import. If no existing campaign
+// already uses this name (case-insensitively), it is free as-is; otherwise
+// suffix "(2)", "(3)", … until one doesn't collide — so importing a copy of
+// "Ashfall Reach" alongside the original lands as "Ashfall Reach (2)". The
+// comparison is case-insensitive at every step so "ashfall reach" can't sneak
+// past "Ashfall Reach".
+function uniqueCampaignName(campaigns, name) {
+  const taken = new Set(campaigns.map((c) => c.name.toLowerCase()));
+  if (!taken.has(name.toLowerCase())) return name;
+  for (let n = 2; ; n++) {
+    const candidate = `${name} (${n})`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
 export class Store {
   #state;
   #newId;
@@ -279,6 +315,37 @@ export class Store {
         const nextCampaigns = reordered(campaigns, message.id, message.toIndex);
         if (!nextCampaigns) return null;
         return { ...state, campaigns: nextCampaigns };
+      }
+
+      case 'campaign/import': {
+        // Land an imported campaign into the library. The bytes are already on
+        // disk and the campaign already carries server-minted fresh ids (the
+        // endpoint remaps before writing anything), so this is the pure index
+        // move: validate/normalise the subtree, then either take a target's slot
+        // (Replace) or append with a deduped name (Keep Both). All-or-nothing —
+        // a malformed subtree, or a Replace target that vanished, returns null so
+        // the caller rolls the written bytes back and nothing here changes.
+        const imported = importedCampaign(message.campaign);
+        if (!imported) return null;
+        const replaceId = message.replaceId ?? null;
+        if (replaceId !== null) {
+          const idx = campaigns.findIndex((c) => c.id === replaceId);
+          if (idx === -1) return null;
+          const old = campaigns[idx];
+          const nextCampaigns = campaigns.slice();
+          nextCampaigns[idx] = imported; // takes the old slot, keeps the imported name
+          // If the Presented Scene lived in the campaign being replaced, it is
+          // gone now (the fresh subtree has all-new scene ids) — the Viewer goes
+          // blank. If it lived elsewhere, it is untouched.
+          const presentedGone = old.scenes.some((s) => s.id === state.presentedSceneId);
+          return {
+            ...state,
+            campaigns: nextCampaigns,
+            presentedSceneId: presentedGone ? null : state.presentedSceneId,
+          };
+        }
+        const name = uniqueCampaignName(campaigns, imported.name);
+        return { ...state, campaigns: [...campaigns, { ...imported, name }] };
       }
 
       case 'scene/create': {
