@@ -507,7 +507,8 @@ const sync = connectSync({
     // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
     // that no longer match a live scene id every time the library arrives.
     pruneViewState(viewStore, allSceneIds());
-    render();
+    reapplyOptimistic(state);
+    scheduleStateRender();
   },
   onStatus(link) {
     statusEl.dataset.status = link;
@@ -523,6 +524,88 @@ const sync = connectSync({
     if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
   },
 });
+
+// --- optimistic local echo ---------------------------------------------------
+// The server stays the source of truth, but its echo takes a round trip, and
+// rendering a drag's release from the last echoed snapshot painted the object
+// at a stale spot until the final echo landed — the snap-back. So geometry we
+// send is applied to the local copy immediately and re-applied over incoming
+// snapshots for a short window: long enough to outlive in-flight echoes, short
+// enough that the server (which may clamp what we sent) wins promptly. One
+// entry per target, so only the newest patch for a thing is ever replayed.
+
+const OPTIMISTIC_TTL_MS = 1200;
+const optimistic = new Map(); // key → { until, apply(state) }
+
+function sceneInState(s, sceneId) {
+  for (const campaign of s?.campaigns ?? []) {
+    const scene = campaign.scenes.find((x) => x.id === sceneId);
+    if (scene) return scene;
+  }
+  return null;
+}
+
+function recordOptimistic(message) {
+  let key = null;
+  let apply = null;
+  if (message?.type === 'object/update' && message.id && message.objectId && message.patch) {
+    const patch = structuredClone(message.patch); // the drag mutates its copy in place
+    key = `object:${message.objectId}`;
+    apply = (s) => {
+      const object = sceneInState(s, message.id)?.objects?.find((o) => o.id === message.objectId);
+      if (object) Object.assign(object, patch);
+    };
+  } else if (message?.type === 'scene/set-camera' && message.id && message.camera) {
+    const camera = structuredClone(message.camera);
+    key = `camera:${message.id}`;
+    apply = (s) => {
+      const scene = sceneInState(s, message.id);
+      if (scene?.background) scene.camera = { ...camera };
+    };
+  }
+  if (!key) return false;
+  optimistic.set(key, { until: performance.now() + OPTIMISTIC_TTL_MS, apply });
+  if (state) apply(state);
+  return true;
+}
+
+function reapplyOptimistic(s) {
+  const now = performance.now();
+  for (const [key, entry] of optimistic) {
+    if (now > entry.until) optimistic.delete(key);
+    else entry.apply(s);
+  }
+}
+
+// Route every outbound change through the optimistic layer. A discrete edit (a
+// nudge, a Door toggle) repaints from the optimistic state on the next frame
+// instead of waiting a round trip; mid-gesture the scheduler holds anyway and
+// the gesture's own release render covers it.
+const relaySend = sync.send;
+sync.send = (message) => {
+  if (recordOptimistic(message)) scheduleStateRender();
+  relaySend(message);
+};
+
+// Incoming snapshots can outrun the frame rate — echoes of our own drag
+// stream, or a backlog draining after a hiccup. Render at most once per frame
+// with the newest state, and hold off while a pointer gesture paints in place;
+// the rAF re-arms so the deferred render always lands once the gesture ends.
+// (A text-editing session is deliberately not a hold — it can last minutes,
+// and renderInspector already guards the open editor.)
+let stateRenderQueued = false;
+function scheduleStateRender() {
+  if (stateRenderQueued) return;
+  stateRenderQueued = true;
+  requestAnimationFrame(function flush() {
+    if (pointerGestureInFlight()) {
+      requestAnimationFrame(flush);
+      return;
+    }
+    stateRenderQueued = false;
+    render();
+  });
+}
 
 // A themed confirm dialog: resolves true if the DM confirms, false on Cancel or
 // Esc. Replaces the OS confirm(), which dropped a light system dialog into the
@@ -1353,12 +1436,24 @@ function renderPresentStatus() {
     : `<span class="muted">Nothing presented</span>`;
 }
 
+// Any in-flight pointer gesture that paints its subject in place. While one is
+// live, the DOM under the pointer must not be torn down and rebuilt by the
+// echoes of our own stream — renderStage bows out and the state-render
+// scheduler holds its fire. (textEdit is a session, not a gesture — it guards
+// itself and is checked separately where it matters.)
+function pointerGestureInFlight() {
+  return Boolean(
+    camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee ||
+    rotDrag || textDrag || drawDrag || lightDrag || wallEdit,
+  );
+}
+
 function renderStage() {
   // While the DM is dragging the Camera or an Overlay, or painting Fog, the
   // element under the pointer must not be torn down and rebuilt by the echoes of
   // our own live messages — we update it in place instead (see the interaction
   // sections below).
-  if (camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee || rotDrag || textDrag || textEdit || drawDrag || lightDrag || wallEdit) return;
+  if (pointerGestureInFlight() || textEdit) return;
 
   const editing = editingScene();
   if (!editing) {

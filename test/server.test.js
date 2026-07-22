@@ -114,6 +114,35 @@ test('presenting a scene broadcasts it to the Viewer', async () => {
   }
 });
 
+test('coalesced broadcasts collapse a frame-rate burst to the newest state', async () => {
+  // Production runs with coalesceMs set: a drag streams updates every frame,
+  // and echoing each one queues a backlog of stale snapshots that the windows
+  // then replay (the released object snapping back and crawling to its drop
+  // point). Only the newest state may go out; intermediates must be dropped.
+  const { server, url } = await startTestServer({ store: seededStore(), coalesceMs: 20 });
+  const dm = new Client(url);
+  try {
+    await dm.next(); // initial snapshot
+
+    // A burst of back-to-back changes, like one drag's frame stream.
+    for (let i = 1; i <= 8; i++) dm.send({ type: 'scene/rename', id: 's1', name: `Frame ${i}` });
+
+    // Let the burst apply and the coalescing window drain, then read what
+    // actually crossed the wire.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const frames = dm.queue.splice(0);
+
+    assert.ok(frames.length >= 1, 'the burst still broadcasts');
+    assert.ok(frames.length < 8, `intermediate snapshots are dropped (got ${frames.length})`);
+    const last = frames.at(-1);
+    assert.equal(last.type, 'state');
+    assert.equal(last.state.campaigns[0].scenes[0].name, 'Frame 8', 'the newest state wins');
+  } finally {
+    dm.close();
+    await server.close();
+  }
+});
+
 test('renaming a non-presented scene does not change what is on air', async () => {
   const { server, url } = await startTestServer({ store: seededStore() });
   const dm = new Client(url);

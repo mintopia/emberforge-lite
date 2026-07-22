@@ -305,6 +305,11 @@
         stageEl.querySelector(`[data-ping-layer] [data-ping="${id}"]`)?.remove();
       }
 
+      // Snapshots can arrive faster than the display can matter — the DM's drag
+      // stream echoes at frame rate. Render at most once per frame with the
+      // newest state so a burst (or a backlog draining after a hiccup) never
+      // replays stale frames on the players' screen.
+      let renderQueued = false;
       connectSync({
         onState(state) {
           currentState = state;
@@ -315,7 +320,12 @@
             pingTimers.clear();
             ping = { sceneId: null, list: [] };
           }
-          render(state);
+          if (renderQueued) return;
+          renderQueued = true;
+          requestAnimationFrame(() => {
+            renderQueued = false;
+            render(currentState);
+          });
         },
         onMessage(msg) {
           if (msg.type === "fog/stroke") onFogStroke(msg);

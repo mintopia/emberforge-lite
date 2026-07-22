@@ -133,7 +133,7 @@ function duplicatedScene(state, originalId) {
 //
 // `onChange(state)` fires after every applied change, before the broadcast — the
 // server uses it to autosave to disk; tests can inject their own or omit it.
-export function createServer({ store = new Store(), onChange, assets } = {}) {
+export function createServer({ store = new Store(), onChange, assets, coalesceMs = 0 } = {}) {
   const http = createHttpServer(handleRequest);
   const wss = new WebSocketServer({ server: http, path: '/ws' });
 
@@ -144,15 +144,63 @@ export function createServer({ store = new Store(), onChange, assets } = {}) {
   }
 
   function broadcast(message, except) {
-    for (const client of wss.clients) if (client !== except) send(client, message);
+    const payload = JSON.stringify(message); // once, not per client
+    for (const client of wss.clients) {
+      if (client !== except && client.readyState === client.OPEN) client.send(payload);
+    }
   }
 
   // Push the current library to every connected DM View and Viewer, and autosave
   // it — the single path every applied change (from a socket message or an image
   // upload) funnels through so the on-disk library and all windows stay in step.
+  //
+  // With `coalesceMs` set (production), snapshot broadcasts are coalesced: a
+  // drag streams updates at frame rate, and echoing every one queues a growing
+  // backlog of stale full-library snapshots on a slow socket, which the windows
+  // then replay one by one — the released object snaps back and crawls to its
+  // drop point. Since each snapshot supersedes the last, only the NEWEST state
+  // is ever pending: bursts inside the window collapse to one trailing
+  // broadcast, and a client whose socket is backed up skips intermediates
+  // entirely — it gets the newest state once it drains.
+  const MAX_BUFFERED = 512 * 1024; // past this a client is behind; don't pile on
+  const delivered = new WeakMap(); // client → the state object last sent to it
+  let pendingState = null;
+  let flushTimer = null;
+  let lastFlush = 0;
+
   function commit(nextState) {
     onChange?.(nextState);
-    broadcast({ type: 'state', state: nextState });
+    if (!coalesceMs) {
+      broadcast({ type: 'state', state: nextState });
+      return;
+    }
+    pendingState = nextState;
+    const wait = lastFlush + coalesceMs - Date.now();
+    if (wait <= 0) flushState();
+    else if (!flushTimer) flushTimer = setTimeout(flushState, wait);
+  }
+
+  function flushState() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!pendingState) return;
+    lastFlush = Date.now();
+    const payload = JSON.stringify({ type: 'state', state: pendingState });
+    let behind = false;
+    for (const client of wss.clients) {
+      if (client.readyState !== client.OPEN) continue;
+      if (delivered.get(client) === pendingState) continue; // already has this one
+      if (client.bufferedAmount > MAX_BUFFERED) {
+        behind = true; // let it drain; retry with whatever is newest then
+        continue;
+      }
+      client.send(payload);
+      delivered.set(client, pendingState);
+    }
+    if (behind) flushTimer = setTimeout(flushState, coalesceMs);
+    else pendingState = null;
   }
 
   // Look up the on-disk file an object/remove message will orphan: its campaign
@@ -471,14 +519,43 @@ if (isMain) {
 
   // Restore the library from disk, then persist every change through the same
   // handle (autosave). This is the whole of ADR-0001's "survives a restart".
+  // Saves are debounced: a drag commits at frame rate, and writing the whole
+  // library per frame keeps the event loop busy serialising JSON. The trailing
+  // write always lands, and an interrupt flushes before exit.
   const persistence = createPersistence(DATA_DIR);
   const assets = createAssetStore(DATA_DIR);
   const store = new Store(await persistence.load());
+
+  const SAVE_DEBOUNCE_MS = 400;
+  let unsaved = null;
+  let saveTimer = null;
+  function flushSave() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (!unsaved) return Promise.resolve();
+    const state = unsaved;
+    unsaved = null;
+    return persistence.save(state);
+  }
+
   const server = createServer({
     store,
-    onChange: (state) => persistence.save(state),
+    coalesceMs: 25,
+    onChange: (state) => {
+      unsaved = state;
+      if (!saveTimer) saveTimer = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+    },
     assets,
   });
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, async () => {
+      await flushSave();
+      process.exit(0);
+    });
+  }
 
   server.listen(port, host).then((bound) => {
     console.log(`EmberForge Lite — DM View: http://${host}:${bound}/`);
