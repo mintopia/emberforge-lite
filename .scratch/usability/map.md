@@ -99,3 +99,9 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   mints, forces unlocked, lands on top — the ONE seam ticket 06 extends for Group paste. The
   paste pre-selects client-side and skips an optimistic render (render prunes ids absent from
   state; the echo carries them). No Ctrl+X. In-memory only, cross-scene, lost on reload.
+- **04 type-filter**: pure `public/typeFilter.js` — `filterObjectListRows(rows, activeTypes)`
+  + frozen `FILTERABLE_TYPES` array (10 tests). UI: `let activeTypeFilters = new Set()` in
+  app.js is the single source; `typeFilterBarHtml()` renders the icon toggle row between the
+  Camera pinned row and the stack; `objectListSection` filters via `filterObjectListRows` before
+  rendering rows — badge count stays total. Fog row always passes through. Ticket 08 persists
+  `activeTypeFilters` by reassigning the Set around this one variable.

@@ -54,6 +54,7 @@ import {
   WALL_MIN_CLOSED,
 } from './wall.js';
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
+import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -197,6 +198,10 @@ let cameraHidden = false;
 let cameraSelected = false;
 // The object-list accordion's fold, restored across the inspector's re-renders.
 let objectListOpen = true;
+// The active type-filter toggles (ticket 04): a Set of type strings the DM has
+// lit. Empty = show everything. Ticket 08 persists this to localStorage: edit
+// here (load/save around this one variable) without touching the filter logic.
+let activeTypeFilters = new Set();
 // The unified selection (ticket 03): the ids of the picked Objects. One id is
 // the classic single pick; several (shift-click, marquee) act as a group —
 // moved, deleted and re-flagged together, with resize gated to a single pick.
@@ -1511,14 +1516,52 @@ const ICON_FRAME =
 const ICON_WALL =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9.3h18M3 14.7h18M12 4v5.3M7.5 9.3v5.4M16.5 9.3v5.4M12 14.7V20"/></svg>';
 
+// The type-filter icon bar: one toggle button per filterable type, using the
+// same glyphs as their list rows. None lit = show all (the default); lit =
+// active (ember highlight so the filter state is unmissable — ticket 08 will
+// persist this per scene and a silent filter would make rows "vanish").
+// Measurement gets the ruler icon as its representative glyph.
+// This map stays in sync with FILTERABLE_TYPES from typeFilter.js.
+const TYPE_FILTER_ICONS = {
+  overlay: ICON_IMAGE,
+  text: ICON_TYPE,
+  drawing: ICON_PEN,
+  measurement: ICON_RULER,
+  light: ICON_FLAME,
+  wall: ICON_WALL,
+  door: ICON_DOOR,
+};
+const TYPE_FILTER_LABELS = {
+  overlay: 'Overlay images',
+  text: 'Text',
+  drawing: 'Drawings',
+  measurement: 'Measurements',
+  light: 'Lights',
+  wall: 'Walls',
+  door: 'Doors',
+};
+
+function typeFilterBarHtml() {
+  const buttons = FILTERABLE_TYPES.map((t) => {
+    const on = activeTypeFilters.has(t);
+    return `<button class="btn btn--ghost btn--icon obj-type-filter${on ? ' is-on' : ''}"
+                    data-type-filter="${t}" aria-pressed="${on}"
+                    title="${TYPE_FILTER_LABELS[t]}"
+                    aria-label="Filter by ${TYPE_FILTER_LABELS[t]}">${TYPE_FILTER_ICONS[t]}</button>`;
+  }).join('');
+  const active = activeTypeFilters.size > 0;
+  return `<div class="obj-filter-bar${active ? ' has-active' : ''}" role="group" aria-label="Filter by type">${buttons}</div>`;
+}
+
 // The object-list accordion: the Scene's stack as a vector-tool layer list — one
 // draggable row per Object in z-order (top of the list = front), the Fog row in
 // its stack slot, and the pinned Camera row above the lot. Adding an image is the
 // upload action on the header (not a tool mode).
 function objectListSection(scene, campaign) {
-  const rows = objectListRows(sceneObjects(scene));
-  const count = rows.filter(({ entry }) => !isFogLayer(entry)).length;
-  const body = rows.map((row) => objectRowHtml(row, scene, campaign)).join('');
+  const allRows = objectListRows(sceneObjects(scene));
+  const count = allRows.filter(({ entry }) => !isFogLayer(entry)).length;
+  const visibleRows = filterObjectListRows(allRows, activeTypeFilters);
+  const body = visibleRows.map((row) => objectRowHtml(row, scene, campaign)).join('');
   return `
     <details class="insp-section obj-section"${objectListOpen ? ' open' : ''}>
       <summary class="insp-summary">
@@ -1528,6 +1571,7 @@ function objectListSection(scene, campaign) {
         <button class="btn btn--ghost btn--icon obj-add" data-action="object-add-image"${scene.background ? '' : ' disabled'}
                 title="Add image" aria-label="Add an image to the Scene">${ICON_IMAGE}</button>
       </summary>
+      ${typeFilterBarHtml()}
       ${cameraRowHtml(scene)}
       <div class="obj-list" data-obj-list role="group" aria-label="Objects, front to back">
         ${body}
@@ -3152,6 +3196,22 @@ function sendObject(message) {
   const id = editingSceneId;
   if (id) sync.send({ ...message, id });
 }
+
+// Type-filter bar toggles (ticket 04): clicking an icon flips its type in/out of
+// the active Set, then re-renders the list. The button blurs on pointer clicks to
+// avoid the Chrome button-focus trap (event.detail > 0 = real pointer, not key).
+inspectorEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-type-filter]');
+  if (!btn) return;
+  if (e.detail > 0) btn.blur();
+  const t = btn.dataset.typeFilter;
+  if (activeTypeFilters.has(t)) {
+    activeTypeFilters.delete(t);
+  } else {
+    activeTypeFilters.add(t);
+  }
+  renderInspector();
+});
 
 // The object-list actions: the add-image upload, the per-row eye / padlock /
 // shared toggles, the pinned Camera row's pair, delete from a selection panel,

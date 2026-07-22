@@ -1595,6 +1595,54 @@ select.text-font {
   cursor: grab;
 }
 
+/* Type-filter bar (ticket 04): one icon toggle per filterable Object type,
+   sitting between the pinned Camera row and the scrollable stack. The bar is
+   always visible so the DM knows the filter state at a glance; when any toggle
+   is lit the bar gains a faint amber underline as a second-order "active" cue —
+   the loud active state the spec requires so a remembered filter (ticket 08)
+   can't silently hide rows. */
+.obj-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 2px solid transparent;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+.obj-filter-bar.has-active {
+  border-bottom-color: var(--ember-dim);
+}
+.obj-type-filter {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 0;
+  border-radius: var(--r-sm);
+  color: var(--ink-faint);
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+.obj-type-filter svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  margin: 0 auto;
+}
+.obj-type-filter:hover {
+  color: var(--ink-muted);
+  background: var(--surface-2);
+}
+.obj-type-filter.is-on {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+}
+.obj-type-filter:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--ember);
+}
+
 .obj-thumb {
   flex: none;
   width: 28px;
