@@ -7,7 +7,7 @@ import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
-import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
+import { isFogLayer, objectListRows, rowDropToStackIndex, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
@@ -96,32 +96,72 @@ function cameraLockedNow() {
 function sceneObjects(scene) {
   return scene?.objects ?? [];
 }
+// The render / hit-test / lighting view of the stack (ADR-0011): every Group is
+// dissolved into its members, each carrying its effective (group-resolved)
+// axes, so paint and pick sites never see a Group and never read a member's
+// flags raw. The list, selection and edit code keep reading the raw stack via
+// sceneObjects; everything that draws or hit-tests reads through here. The
+// per-type slices below all derive from it, so a grouped Light emits, a grouped
+// Wall blocks, and a hidden Group silences both — with no per-site change.
+function renderObjects(scene) {
+  return flattenResolved(sceneObjects(scene));
+}
 function sceneOverlays(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'overlay');
+  return renderObjects(scene).filter((o) => o.type === 'overlay');
 }
 function sceneMeasurements(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'measurement');
+  return renderObjects(scene).filter((o) => o.type === 'measurement');
 }
 function sceneTexts(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'text');
+  return renderObjects(scene).filter((o) => o.type === 'text');
 }
 function sceneDrawings(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'drawing');
+  return renderObjects(scene).filter((o) => o.type === 'drawing');
 }
 function sceneLights(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'light');
+  return renderObjects(scene).filter((o) => o.type === 'light');
 }
 function sceneWalls(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'wall');
+  return renderObjects(scene).filter((o) => o.type === 'wall');
 }
 function sceneDoors(scene) {
-  return sceneObjects(scene).filter((o) => o.type === 'door');
+  return renderObjects(scene).filter((o) => o.type === 'door');
 }
+// The raw stack's own entry for an id — the Group itself, or a top-level Object.
+// Edit and selection code that owns a specific Object's flags reads this. A
+// grouped member is not a top-level entry, so callers that must reach into
+// groups use findAnyObject.
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
 }
+// An Object anywhere in the stack, group members included — the raw entry, not
+// a resolved copy. Used where a click can land on a grouped member (its own
+// row, the map pick) and the edit needs the member's own flags.
+function findAnyObject(id) {
+  const stack = sceneObjects(editingScene()?.scene);
+  for (const o of stack) {
+    if (o.id === id) return o;
+    if (o.type === 'group') {
+      const child = (o.children ?? []).find((c) => c.id === id);
+      if (child) return child;
+    }
+  }
+  return undefined;
+}
+// The Group that owns a member id, or null when the id is a top-level Object.
+function groupOf(id) {
+  const stack = sceneObjects(editingScene()?.scene);
+  return stack.find((o) => o.type === 'group' && (o.children ?? []).some((c) => c.id === id)) ?? null;
+}
+// The render-view entry for an id — a member with its effective (group-resolved)
+// axes, or a top-level Object. The map-pick path reads this so a click on a
+// grouped member picks the member directly (the OBS model, ADR-0011) while a
+// locked Group still reads through as locked.
+function resolvedObject(id) {
+  return renderObjects(editingScene()?.scene).find((o) => !isFogLayer(o) && o.id === id);
+}
 function objectLocked(id) {
-  return findObject(id)?.locked === true;
+  return findAnyObject(id)?.locked === true;
 }
 // The unified selection's little vocabulary. Selection and the Camera pick are
 // exclusive: touching one drops the other, so the context section and handles
@@ -129,19 +169,27 @@ function objectLocked(id) {
 function clearSelection() {
   selection.clear();
   cameraSelected = false;
+  selectedGroupId = null;
 }
 function selectOnly(id) {
   selection.clear();
   selection.add(id);
   cameraSelected = false;
+  selectedGroupId = null;
 }
 function toggleSelected(id) {
   if (!selection.delete(id)) selection.add(id);
   cameraSelected = false;
+  selectedGroupId = null;
 }
 // The picked Objects in stack order — the working set every group action runs over.
 function selectedObjects() {
-  return sceneObjects(editingScene()?.scene).filter((o) => !isFogLayer(o) && selection.has(o.id));
+  // The picked set reads the render view (ADR-0011): a grouped member picked on
+  // the map is a real selection, carrying its effective (group-resolved) axes so
+  // a member of a locked Group reads locked and its handles stay inert. The
+  // Group entry itself never joins the selection — its list row picks it into
+  // selectedGroupId instead.
+  return renderObjects(editingScene()?.scene).filter((o) => !isFogLayer(o) && selection.has(o.id));
 }
 // The one picked Object when the selection is exactly one — the gate for resize
 // handles, endpoint grips and the rotation grabber (single-object only).
@@ -152,8 +200,14 @@ function singleSelected() {
 // Drop ids that no longer exist (an Object deleted from another window, or a
 // Scene switch) so a stale selection can't outline nothing.
 function pruneSelection() {
-  const live = new Set(sceneObjects(editingScene()?.scene).map((o) => o.id));
+  // Grouped members are live too (they're picked directly on the map), so the
+  // liveness check reads the render view, which includes them.
+  const live = new Set(renderObjects(editingScene()?.scene).map((o) => o.id));
   for (const id of selection) if (!live.has(id)) selection.delete(id);
+  // A Group Ungrouped or deleted from another window drops the Group pick too —
+  // its id is top-level, so it's checked against the raw stack.
+  const topLevel = new Set(sceneObjects(editingScene()?.scene).map((o) => o.id));
+  if (selectedGroupId && !topLevel.has(selectedGroupId)) selectedGroupId = null;
 }
 // A Measurement shape id as its display name ('ruler' → 'Ruler') — shape ids
 // double as the measure tools' ids, so this serves both.
@@ -176,6 +230,7 @@ function objectDisplayName(o) {
   if (o.type === 'light') return 'Light';
   if (o.type === 'wall') return 'Wall';
   if (o.type === 'door') return 'Door';
+  if (o.type === 'group') return 'Group';
   return shapeLabel(o.shape);
 }
 
@@ -196,8 +251,19 @@ let cameraHidden = false;
 // the canvas or clicking its list row. Shows the frame's resize handles and
 // highlights the pinned row; mutually exclusive with any Object selection.
 let cameraSelected = false;
+// The Group picked as the current selection (view-local): its list row grabs the
+// Group as one unit (the OBS model, ADR-0011) — the map never picks a Group.
+// Shows the Group panel (rename + the three override toggles, Ungroup, Delete);
+// mutually exclusive with an Object or Camera pick, so exactly one thing is
+// described at a time.
+let selectedGroupId = null;
 // The object-list accordion's fold, restored across the inspector's re-renders.
 let objectListOpen = true;
+// The Groups collapsed in the object list (view-local): a Set of Group ids whose
+// children rows are folded away. Collapse is view state, not Scene state
+// (ADR-0011); ticket 08 persists this per scene to localStorage by reassigning
+// the Set around this one variable, the activeTypeFilters idiom.
+let collapsedGroups = new Set();
 // The active type-filter toggles (ticket 04): a Set of type strings the DM has
 // lit. Empty = show everything. Ticket 08 persists this to localStorage: edit
 // here (load/save around this one variable) without touching the filter logic.
@@ -601,7 +667,7 @@ function objectStackLayers(scene, campaign) {
       }
       return '';
   };
-  const { lit, unlit, aboveFog } = partitionForLighting(sceneObjects(scene));
+  const { lit, unlit, aboveFog } = partitionForLighting(renderObjects(scene));
   const lightCanvas = lightingIdle(scene.lighting)
     ? ''
     : '<canvas class="light-layer" data-light aria-hidden="true"></canvas>';
@@ -799,7 +865,7 @@ function wallLineLayer(scene) {
   const bg = scene.background;
   // Doors ride the same chrome layer in their own amber (ticket 05), drawn
   // after the walls so a Door plugging a wall gap paints over the joint.
-  const chains = sceneObjects(scene)
+  const chains = renderObjects(scene)
     .filter((o) => (o.type === 'wall' || o.type === 'door') && o.visible !== false)
     .sort((a, b) => (a.type === 'door') - (b.type === 'door'))
     .map((o) => {
@@ -1304,8 +1370,14 @@ function contextSection(scene, campaign) {
     return singleSelected()?.type === 'door' ? doorSelectionBody() : doorBody(scene);
   }
   if (isSelectTool()) {
-    // One Object → its config; several → the group panel (shared controls for a
-    // same-type pick, the common axes for a mixed one) — ticket 03.
+    // A Group picked by its row → the Group panel (rename + the three override
+    // toggles, Ungroup, Delete) — the OBS model, ADR-0011.
+    if (selectedGroupId) {
+      const g = findObject(selectedGroupId);
+      if (g?.type === 'group') return groupSelectionBody(g);
+    }
+    // One Object → its config; several → the multi-select panel (shared controls
+    // for a same-type pick, the common axes for a mixed one) — ticket 03.
     const picked = selectedObjects();
     if (picked.length > 1) return multiSelectionBody(picked);
     if (picked.length === 1) {
@@ -1515,6 +1587,9 @@ const ICON_FRAME =
 // Staggered brickwork for a Wall row — masonry, unmistakably not a drawing.
 const ICON_WALL =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9.3h18M3 14.7h18M12 4v5.3M7.5 9.3v5.4M16.5 9.3v5.4M12 14.7V20"/></svg>';
+// A folder for a Group row — the one entry that gathers others (ADR-0011).
+const ICON_FOLDER =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -1530,6 +1605,7 @@ const TYPE_FILTER_ICONS = {
   light: ICON_FLAME,
   wall: ICON_WALL,
   door: ICON_DOOR,
+  group: ICON_FOLDER,
 };
 const TYPE_FILTER_LABELS = {
   overlay: 'Overlay images',
@@ -1539,6 +1615,7 @@ const TYPE_FILTER_LABELS = {
   light: 'Lights',
   wall: 'Walls',
   door: 'Doors',
+  group: 'Groups',
 };
 
 function typeFilterBarHtml() {
@@ -1614,7 +1691,62 @@ function objectRowHtml({ entry }, scene, campaign) {
         <span class="obj-name">Fog</span>
       </div>`;
   }
-  const o = entry;
+  // A Group is its own draggable row plus, when expanded, its members indented
+  // beneath in stack order (ADR-0011). The Group row picks the whole Group; a
+  // child row picks that member (the OBS model — the list, not the map, is
+  // where the Group is grabbed).
+  if (entry.type === 'group') return groupRowHtml(entry, scene, campaign);
+  return objectRowBody(entry, scene, campaign, false);
+}
+
+// The Group's own row: a folder glyph, a collapse chevron, the name, and the
+// three override toggles (eye/share/lock on the Group's own id). Its children
+// follow, indented, unless the Group is collapsed in this view.
+function groupRowHtml(g, scene, campaign) {
+  const collapsed = collapsedGroups.has(g.id);
+  const selected = selectedGroupId === g.id;
+  const children = filterChildRows(g.children ?? []);
+  const chevron = `<button class="btn btn--ghost btn--icon obj-collapse" data-group-collapse="${g.id}"
+        aria-expanded="${!collapsed}" title="${collapsed ? 'Expand group' : 'Collapse group'}"
+        aria-label="${collapsed ? 'Expand group' : 'Collapse group'}">${collapsed ? '▸' : '▾'}</button>`;
+  const share = `<button class="btn btn--ghost obj-share${g.shared ? ' is-shared' : ''}" data-obj-share="${g.id}" aria-pressed="${g.shared}"
+                title="${g.shared ? 'Shared — members can reach players' : 'DM-only — hides every member from players'}"
+                aria-label="Group shared to players">${g.shared ? 'Shared' : 'DM-only'}</button>`;
+  const row = `
+    <div class="obj-row obj-row--group${selected ? ' is-selected' : ''}${g.visible ? '' : ' is-hidden'}${g.locked ? ' is-locked' : ''}"
+         draggable="true" data-obj-id="${g.id}" data-group-select="${g.id}"
+         role="button" aria-pressed="${selected}" tabindex="0">
+      <span class="grip" aria-hidden="true">⠿</span>
+      ${chevron}
+      <span class="obj-glyph" aria-hidden="true">${ICON_FOLDER}</span>
+      <span class="obj-name"><span class="obj-name-text" data-obj-rename="${g.id}" title="Click to rename">${esc(objectDisplayName(g))}</span></span>
+      <span class="obj-actions">
+        ${share}
+        <button class="btn btn--ghost btn--icon obj-eye" data-obj-eye="${g.id}" aria-pressed="${g.visible}"
+                title="${g.visible ? 'Hide the whole group' : 'Show the group'}" aria-label="Group visible">${g.visible ? ICON_EYE : ICON_EYE_OFF}</button>
+        <button class="btn btn--ghost btn--icon obj-lock${g.locked ? ' is-on' : ''}" data-obj-lock="${g.id}" aria-pressed="${g.locked}"
+                title="${g.locked ? 'Unlock the group' : 'Lock the whole group'}" aria-label="Group locked">${g.locked ? ICON_LOCK : ICON_UNLOCK}</button>
+      </span>
+    </div>`;
+  const kids = collapsed ? '' : children.map((c) => objectRowBody(c, scene, campaign, true)).join('');
+  return row + kids;
+}
+
+// The active type filter, applied to a Group's members so the folder shows only
+// the children a lit filter keeps — mirroring the top-level list (ticket 04). A
+// child's own row is filtered by its type; the Group's presence is already
+// decided by filterObjectListRows.
+function filterChildRows(children) {
+  if (activeTypeFilters.size === 0) return children;
+  return children.filter((c) => activeTypeFilters.has(c.type) || activeTypeFilters.has('group'));
+}
+
+// One Object row — a top-level entry or a Group member (`child` indents it and
+// parks its drag for ticket 06). Carries the eye, the padlock and the shared
+// signal, and click-selects even when locked, the one way to reach a locked
+// Object. A member's own flags drive its buttons; the resolved (group-imposed)
+// state colours the map, not this row.
+function objectRowBody(o, scene, campaign, child) {
   const selected = selection.has(o.id);
   const glyph =
     o.type === 'overlay'
@@ -1639,9 +1771,12 @@ function objectRowHtml({ entry }, scene, campaign) {
       : `<button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
                 aria-label="Shared to players">${o.shared ? 'Shared' : 'DM-only'}</button>`;
+  // A child row parks its drag until ticket 06 wires drag in/out of a Group; a
+  // top-level row stays draggable for reorder.
+  const drag = child ? '' : ' draggable="true"';
   return `
-    <div class="obj-row${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
-         draggable="true" data-obj-id="${o.id}" data-obj-select="${o.id}"
+    <div class="obj-row${child ? ' obj-row--child' : ''}${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
+        ${drag} data-obj-id="${o.id}" data-obj-select="${o.id}"
          role="button" aria-pressed="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${glyph}
@@ -1709,6 +1844,35 @@ function measureSelectionBody(scene) {
     </div>`;
 }
 
+// The Group panel (a Group picked by its list row, ADR-0011): its name, the
+// three override toggles, and the two Group-only actions — Ungroup (dissolve in
+// place, members splice back into the stack) and Delete (the Group and every
+// member, after a modal confirm). The override axes are the same eye/share/lock
+// idiom the row carries (one delegated handler serves both); each button reads
+// the Group's own flag and says what the restrictive side does to members.
+function groupSelectionBody(g) {
+  const n = (g.children ?? []).length;
+  const count = `${n} ${n === 1 ? 'member' : 'members'}`;
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="obj-glyph" aria-hidden="true">${ICON_FOLDER}</span>
+        <span class="sel-focus-name">${esc(objectDisplayName(g))}</span>
+        <span class="chip sel-chip">${count}</span>
+      </div>
+      <p class="insp-sub">Its Show/Share/Lock override every member the restrictive way — hide, DM-only or lock the Group and each member follows; leave it permissive and each member keeps its own. Rename it on its row above. On the map you pick members directly; this panel picks the Group.</p>
+      <div class="multi-actions" role="group" aria-label="Group overrides">
+        <button class="btn btn--ghost btn--sm" data-obj-eye="${g.id}">${g.visible ? 'Hide group' : 'Show group'}</button>
+        <button class="btn btn--ghost btn--sm" data-obj-share="${g.id}">${g.shared ? 'Make DM-only' : 'Share group'}</button>
+        <button class="btn btn--ghost btn--sm" data-obj-lock="${g.id}">${g.locked ? 'Unlock group' : 'Lock group'}</button>
+      </div>
+      <div class="multi-actions" role="group" aria-label="Group actions">
+        <button class="btn btn--ghost btn--sm" data-group-action="ungroup" data-id="${g.id}">Ungroup</button>
+      </div>
+      <button class="btn btn--ghost sel-delete" data-group-action="delete" data-id="${g.id}">Delete group &amp; ${count}</button>
+    </div>`;
+}
+
 // The group panel for a multi-selection: the common axes every Object shares
 // (show/hide, share/unshare, lock/unlock, reorder, delete) applied to the whole
 // pick, plus the shared per-type controls when every member is the same type
@@ -1755,6 +1919,7 @@ function multiSelectionBody(picked) {
         <button class="btn btn--ghost btn--sm" data-multi="locked" data-value="${!allLocked}">${allLocked ? 'Unlock all' : 'Lock all'}</button>
         <button class="btn btn--ghost btn--sm" data-multi="front">Bring to front</button>
         <button class="btn btn--ghost btn--sm" data-multi="back">Send to back</button>
+        <button class="btn btn--ghost btn--sm" data-multi="group">Group</button>
       </div>
       ${
         measures
@@ -1798,6 +1963,14 @@ inspectorEl.addEventListener('click', (e) => {
       selection.delete(o.id);
       sendObject({ type: 'object/remove', objectId: o.id });
     }
+  } else if (action === 'group') {
+    // Gather the pick into one Group (ADR-0011). The server mints the Group's
+    // id, so clear the member selection — the members now live inside the Group,
+    // and the new Group row appears at the pick's frontmost slot to click.
+    if (picked.length < 2) return;
+    sendObject({ type: 'object/group', objectIds: picked.map((o) => o.id) });
+    clearSelection();
+    render();
   } else if (action === 'front' || action === 'back') {
     reorderSelection(action);
   } else {
@@ -1809,6 +1982,36 @@ inspectorEl.addEventListener('click', (e) => {
       if (current !== value) sendObject({ type: msg, objectId: o.id, [action]: value });
     }
   }
+});
+
+// The Group panel's two Group-only actions (ADR-0011): Ungroup dissolves the
+// Group in place (members splice back into the stack), Delete drops the Group
+// and every member after a modal confirm — the destructive counterpart, gated
+// like every other multi-delete. Both clear the Group pick so the panel steps
+// aside. The three override toggles reuse the row's eye/share/lock handlers.
+inspectorEl.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-group-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const g = findObject(id);
+  if (g?.type !== 'group') return;
+  if (btn.dataset.groupAction === 'ungroup') {
+    selectedGroupId = null;
+    sendObject({ type: 'object/ungroup', objectId: id });
+    return;
+  }
+  // Delete: confirm the whole slot goes — the Group and its members — before it
+  // does, since there's no undo for this (the fog-only undo rule).
+  const n = (g.children ?? []).length;
+  const ok = await confirmDialog({
+    title: `Delete “${objectDisplayName(g)}”?`,
+    body: `This removes the group and its ${n} ${n === 1 ? 'member' : 'members'}. This can’t be undone.`,
+    confirmLabel: 'Delete group',
+  });
+  if (!ok) return;
+  if (findObject(id)?.type !== 'group') return; // an echo may have dissolved it while the modal was up
+  selectedGroupId = null;
+  sendObject({ type: 'object/remove', objectId: id });
 });
 
 // The group panel's grid-effect switch: every Measurement in the pick follows it.
@@ -3233,7 +3436,7 @@ inspectorEl.addEventListener('click', (e) => {
   }
   const eye = e.target.closest('[data-obj-eye]');
   if (eye) {
-    const o = findObject(eye.dataset.objEye);
+    const o = findAnyObject(eye.dataset.objEye);
     if (o) sendObject({ type: 'object/set-visible', objectId: o.id, visible: !o.visible });
     return;
   }
@@ -3247,7 +3450,7 @@ inspectorEl.addEventListener('click', (e) => {
   }
   const share = e.target.closest('[data-obj-share]');
   if (share) {
-    const o = findObject(share.dataset.objShare);
+    const o = findAnyObject(share.dataset.objShare);
     if (o) sendObject({ type: 'object/set-shared', objectId: o.id, shared: !o.shared });
     return;
   }
@@ -3266,10 +3469,28 @@ inspectorEl.addEventListener('click', (e) => {
     selectCamera();
     return;
   }
+  // The Group's collapse chevron folds its children away (view-local, ticket 08
+  // persists it). Blur on a pointer click so the button can't trap Space+drag.
+  const collapse = e.target.closest('[data-group-collapse]');
+  if (collapse) {
+    if (e.detail > 0) collapse.blur();
+    const id = collapse.dataset.groupCollapse;
+    if (collapsedGroups.has(id)) collapsedGroups.delete(id);
+    else collapsedGroups.add(id);
+    renderInspector();
+    return;
+  }
   if (e.target.closest('.obj-name-input')) return; // the click that opened the editor — not a row pick
   const rename = e.target.closest('[data-obj-rename]');
   if (rename && !e.shiftKey) {
     beginObjectRename(rename); // reached by synthetic clicks only — a real press opened it on mousedown
+    return;
+  }
+  // The Group's own row grabs the Group as one unit (the OBS model, ADR-0011) —
+  // the map never picks a Group, its row does.
+  const groupRow = e.target.closest('[data-group-select]');
+  if (groupRow) {
+    selectGroupRow(groupRow.dataset.groupSelect);
     return;
   }
   // A shift-click extends the multi-selection even when it lands on the name.
@@ -3304,7 +3525,7 @@ function beginObjectRename(span) {
     span = inspectorEl.querySelector(`[data-obj-rename="${CSS.escape(id)}"]`); // …so re-find this row's span
     if (!span) return;
   }
-  const o = findObject(id);
+  const o = findAnyObject(id);
   if (!o) return;
   const row = span.closest('.obj-row');
   if (row) row.draggable = false;
@@ -3344,11 +3565,23 @@ function beginObjectRename(span) {
 // Object can still be selected (its canvas frame ignores the pointer).
 // Shift-click adds/removes the row from a multi-selection, like on the canvas.
 function selectObjectRow(id, additive = false) {
-  const o = findObject(id);
+  const o = findAnyObject(id);
   if (!o) return;
   activeTool = 'select';
   if (additive) toggleSelected(id);
   else selectOnly(id);
+  render();
+}
+
+// Selecting a Group from its list row grabs the Group as one unit (the OBS
+// model, ADR-0011): the map never picks a Group, its row does. Lands on the
+// neutral pointer with the Group panel showing (rename + the three override
+// toggles, Ungroup, Delete). Never additive — a Group is a single pick.
+function selectGroupRow(id) {
+  if (findObject(id)?.type !== 'group') return;
+  activeTool = 'select';
+  clearSelection();
+  selectedGroupId = id;
   render();
 }
 
@@ -3370,6 +3603,9 @@ inspectorEl.addEventListener('keydown', (e) => {
   if (t.matches?.('[data-cam-select]')) {
     e.preventDefault();
     selectCamera();
+  } else if (t.matches?.('[data-group-select]')) {
+    e.preventDefault();
+    selectGroupRow(t.dataset.groupSelect);
   } else if (t.matches?.('[data-obj-select]')) {
     e.preventDefault();
     selectObjectRow(t.dataset.objSelect, e.shiftKey);
@@ -3954,7 +4190,7 @@ function renderStatusbar() {
   // appear to do nothing; the stored choice waits for the tool to close.
   if (wallLinesEl) {
     const scene = editingScene()?.scene;
-    wallLinesEl.hidden = !sceneObjects(scene).some((o) => o.type === 'wall' || o.type === 'door');
+    wallLinesEl.hidden = !renderObjects(scene).some((o) => o.type === 'wall' || o.type === 'door');
     wallLinesEl.setAttribute('aria-pressed', String(wallLines));
     wallLinesEl.classList.toggle('is-on', wallLines);
     wallLinesEl.disabled = isWallTool() || isDoorTool();
@@ -4139,7 +4375,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   const frameEl = e.target.closest('.overlay-frame');
   const handle = e.target.closest('.handle')?.dataset.handle ?? null;
   const hit = frameEl
-    ? findObject(frameEl.dataset.overlay ?? frameEl.dataset.textFrame ?? frameEl.dataset.drawingFrame)
+    ? resolvedObject(frameEl.dataset.overlay ?? frameEl.dataset.textFrame ?? frameEl.dataset.drawingFrame)
     : objectAtPoint(e.clientX, e.clientY);
 
   if (!hit) {
@@ -4597,7 +4833,7 @@ function onMarqueeUp(e) {
   // A real drag (a few screen px) selects; anything less was the deselect click.
   if (d.box && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 3) {
     clearSelection();
-    for (const id of marqueeHits(sceneObjects(editingScene()?.scene), d.box)) selection.add(id);
+    for (const id of marqueeHits(renderObjects(editingScene()?.scene), d.box)) selection.add(id);
   }
   render();
 }
@@ -4849,6 +5085,36 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+// Ctrl/Cmd-G gathers the current multi-selection into a Group; Ctrl/Cmd-Shift-G
+// ungroups the picked Group (ADR-0011). Ignored while typing so the browser's
+// own shortcuts still work in a field. Grouping needs at least two picked
+// Objects; the server mints the Group id, so the pick is cleared after (the new
+// Group row appears at the pick's slot). Ungroup dissolves the Group in place.
+window.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  if (e.key.toLowerCase() !== 'g') return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+
+  if (e.shiftKey) {
+    // Ungroup the picked Group.
+    if (!selectedGroupId || findObject(selectedGroupId)?.type !== 'group') return;
+    e.preventDefault();
+    const id = selectedGroupId;
+    selectedGroupId = null;
+    sendObject({ type: 'object/ungroup', objectId: id });
+    return;
+  }
+
+  // Group the multi-selection.
+  const picked = selectedObjects();
+  if (picked.length < 2) return;
+  e.preventDefault();
+  sendObject({ type: 'object/group', objectIds: picked.map((o) => o.id) });
+  clearSelection();
+  render();
+});
+
 // Escape an id for use inside a CSS attribute selector (server ids are UUIDs, but
 // CSS.escape keeps the query robust regardless).
 function cssId(id) {
@@ -4896,7 +5162,7 @@ function dmIlluminationArgs(scene, lights) {
     background: scene.background,
     style: LIGHT_DM_STYLE,
     fullStrength: lightPreview,
-    blockers: blockingSegments(sceneObjects(scene)),
+    blockers: blockingSegments(renderObjects(scene)),
   };
 }
 
@@ -5183,7 +5449,7 @@ function objectAtPoint(clientX, clientY) {
       tagged?.dataset.wallId ||
       tagged?.dataset.doorId;
     if (!id) continue;
-    const o = sceneObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
+    const o = renderObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
     if (o && !o.locked) return o;
   }
   return null;
@@ -6647,7 +6913,7 @@ function paintWallObject(id, w) {
   if (canvas) {
     paintIllumination(canvas, {
       ...dmIlluminationArgs(scene, sceneLights(scene)),
-      blockers: blockingSegments(sceneObjects(scene).map((o) => (o.id === id ? { ...o, ...w } : o))),
+      blockers: blockingSegments(flattenResolved(sceneObjects(scene)).map((o) => (o.id === id ? { ...o, ...w } : o))),
     });
   }
 }

@@ -33,6 +33,7 @@
       import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
       import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
       import { blockingSegments } from "./wall.js";
+      import { flattenResolved } from "./objects.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -133,17 +134,21 @@
           // floaters and Pings paint after it at full strength. At full-white
           // ambient the multiply is an identity, so the image is skipped and
           // this renders exactly the pre-lighting stage.
-          const { lit, unlit, aboveFog } = partitionForLighting(p.scene.objects ?? []);
+          // Groups are dissolved into their members with effective axes before
+          // anything paints (ADR-0011): the Viewer never sees a Group, and a
+          // hidden/DM-only Group correctly silences its members here.
+          const stack = flattenResolved(p.scene.objects ?? []);
+          const { lit, unlit, aboveFog } = partitionForLighting(stack);
           const lightSvg = lightingIdle(p.scene.lighting)
             ? ""
             : `<image id="viewer-light" href="${illuminationDataURL({
                 lighting: p.scene.lighting,
-                lights: (p.scene.objects ?? []).filter((o) => o.type === "light"),
+                lights: stack.filter((o) => o.type === "light"),
                 grid,
                 background: p.scene.background,
                 style: LIGHT_VIEWER_STYLE,
                 onViewer: true,
-                blockers: blockingSegments(p.scene.objects ?? []),
+                blockers: blockingSegments(stack),
               })}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
@@ -196,7 +201,9 @@
           p?.scene.background &&
           !lightingIdle(p.scene.lighting) &&
           !reducedMotion?.matches &&
-          (p.scene.objects ?? []).some((o) => o.type === "light" && lightEmits(o, { onViewer: true }) && lightAnimates(o));
+          flattenResolved(p.scene.objects ?? []).some(
+            (o) => o.type === "light" && lightEmits(o, { onViewer: true }) && lightAnimates(o),
+          );
         if (!animate) {
           if (lightTimer) {
             clearInterval(lightTimer);
@@ -213,17 +220,18 @@
             lightTimer = null;
             return;
           }
+          const stackN = flattenResolved(pn.scene.objects ?? []);
           img.setAttribute(
             "href",
             illuminationDataURL({
               lighting: pn.scene.lighting,
-              lights: (pn.scene.objects ?? []).filter((o) => o.type === "light"),
+              lights: stackN.filter((o) => o.type === "light"),
               grid: normalizeGrid(pn.scene.grid),
               background: pn.scene.background,
               style: LIGHT_VIEWER_STYLE,
               onViewer: true,
               t: performance.now() / 1000,
-              blockers: blockingSegments(pn.scene.objects ?? []),
+              blockers: blockingSegments(stackN),
             }),
           );
         }, 42);

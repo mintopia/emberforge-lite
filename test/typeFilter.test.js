@@ -28,9 +28,26 @@ function fogRow() {
 
 test('FILTERABLE_TYPES lists every filterable object type exactly once', () => {
   assert.ok(Array.isArray(FILTERABLE_TYPES));
-  // All seven object types (Groups come in ticket 05)
-  const expected = ['overlay', 'text', 'drawing', 'measurement', 'light', 'wall', 'door'];
+  // All eight object types, Group included (ticket 05).
+  const expected = ['overlay', 'text', 'drawing', 'measurement', 'light', 'wall', 'door', 'group'];
   assert.deepEqual([...FILTERABLE_TYPES].sort(), [...expected].sort());
+});
+
+test('a Group row survives a filter when any child matches an active type', () => {
+  const groupRow = (children) => ({ entry: { id: 'g', type: 'group', children }, stackIndex: 0 });
+  const rows = [
+    groupRow([{ id: 'c1', type: 'light' }, { id: 'c2', type: 'wall' }]),
+    row('overlay'),
+  ];
+  // Filter to lights: the Group shows because it holds a light; the overlay hides.
+  const lit = filterObjectListRows(rows, new Set(['light']));
+  assert.deepEqual(lit.map((r) => r.entry.id), ['g']);
+  // Filter to text: the Group holds none, so it hides too.
+  const texts = filterObjectListRows(rows, new Set(['text']));
+  assert.deepEqual(texts.map((r) => r.entry.id), []);
+  // The Group's own 'group' toggle shows it whatever its children are.
+  const groups = filterObjectListRows(rows, new Set(['group']));
+  assert.deepEqual(groups.map((r) => r.entry.id), ['g']);
 });
 
 // --- filterObjectListRows: empty filter = show all ---------------------------

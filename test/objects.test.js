@@ -17,6 +17,7 @@ import {
   migrateLibrary,
   objectListRows,
   rowDropToStackIndex,
+  flattenResolved,
 } from '../public/objects.js';
 
 // --- normalizeObject ---------------------------------------------------------
@@ -104,7 +105,148 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door', 'group']);
+});
+
+// --- Group: the one-level nested stack (ADR-0011, ticket 05) ------------------
+
+test('a group Object carries the three axes and a normalized children array', () => {
+  const g = normalizeObject({
+    id: 'g1',
+    type: 'group',
+    name: 'Trap room',
+    visible: false,
+    shared: true,
+    locked: true,
+    children: [
+      { id: 'c1', type: 'light', x: 10, y: 20 },
+      { id: 'c2', type: 'wall', points: [{ x: 0, y: 0 }, { x: 50, y: 0 }] },
+    ],
+  });
+  assert.equal(g.type, 'group');
+  assert.equal(g.name, 'Trap room');
+  assert.equal(g.visible, false);
+  assert.equal(g.shared, true);
+  assert.equal(g.locked, true);
+  assert.equal(g.children.length, 2);
+  // Each child is run through the same gate as a stored Object.
+  assert.equal(g.children[0].type, 'light');
+  assert.equal(g.children[0].name, '');
+  assert.equal('shared' in g.children[1], false, 'a walled child keeps no shared axis');
+});
+
+test('a group defaults to an empty children array and the standard axes', () => {
+  const g = normalizeObject({ id: 'g1', type: 'group' });
+  assert.deepEqual(g, {
+    id: 'g1',
+    type: 'group',
+    name: '',
+    visible: true,
+    shared: false,
+    locked: false,
+    children: [],
+  });
+});
+
+test('a group rejects nesting: a Group, Fog, or Camera child is dropped (ADR-0011)', () => {
+  const g = normalizeObject({
+    id: 'g1',
+    type: 'group',
+    children: [
+      { id: 'inner', type: 'group', children: [{ id: 'deep', type: 'light', x: 1, y: 1 }] },
+      fogLayer(),
+      { id: 'cam', type: 'camera' },
+      { id: 'ok', type: 'text', text: 'hi', x: 5, y: 5 },
+    ],
+  });
+  assert.deepEqual(g.children.map((c) => c.id), ['ok'], 'only the plain Object survives');
+  assert.equal(g.children[0].type, 'text');
+});
+
+test('a group tolerates junk children — non-array clears to empty', () => {
+  assert.deepEqual(normalizeObject({ id: 'g1', type: 'group', children: 'nope' }).children, []);
+  assert.deepEqual(normalizeObject({ id: 'g1', type: 'group', children: [null, 42] }).children, []);
+});
+
+// --- flattenResolved: the render/hit-test view of the stack ------------------
+
+test('flattenResolved replaces a group with its children at the group slot', () => {
+  const stack = [
+    { id: 'a', type: 'overlay', file: 'a.png', x: 0, y: 0, w: 10, h: 10 },
+    {
+      id: 'g', type: 'group', visible: true, shared: true, locked: false,
+      children: [
+        { id: 'c1', type: 'light', x: 1, y: 1 },
+        { id: 'c2', type: 'light', x: 2, y: 2 },
+      ],
+    },
+    fogLayer(),
+    { id: 'b', type: 'overlay', file: 'b.png', x: 0, y: 0, w: 10, h: 10 },
+  ].map(normalizeObject);
+  const flat = flattenResolved(stack);
+  assert.deepEqual(flat.map((o) => o.id), ['a', 'c1', 'c2', 'fog', 'b']);
+  assert.equal(flat.some((o) => o.type === 'group'), false, 'the group itself is gone');
+});
+
+test('flattenResolved imposes a restrictive group on its members (restrictive-wins)', () => {
+  const stack = [
+    normalizeObject({
+      id: 'g', type: 'group', visible: false, shared: false, locked: true,
+      children: [
+        normalizeObject({ id: 'c1', type: 'light', x: 1, y: 1, visible: true, shared: true, locked: false }),
+      ],
+    }),
+  ];
+  const [c] = flattenResolved(stack);
+  assert.equal(c.visible, false, 'a hidden group hides its member');
+  assert.equal(c.shared, false, 'a DM-only group makes its member DM-only');
+  assert.equal(c.locked, true, 'a locked group locks its member');
+});
+
+test('flattenResolved defers a permissive group to each member (permissive defers)', () => {
+  const stack = [
+    normalizeObject({
+      id: 'g', type: 'group', visible: true, shared: true, locked: false,
+      children: [
+        normalizeObject({ id: 'c1', type: 'overlay', file: 'x.png', visible: false, shared: true, locked: true }),
+        normalizeObject({ id: 'c2', type: 'overlay', file: 'y.png', visible: true, shared: false, locked: false }),
+      ],
+    }),
+  ];
+  const [c1, c2] = flattenResolved(stack);
+  assert.equal(c1.visible, false, 'the member’s own Hidden still wins');
+  assert.equal(c1.locked, true, 'the member’s own Lock still wins');
+  assert.equal(c2.shared, false, 'the member’s own DM-only still wins');
+  assert.equal(c2.visible, true);
+});
+
+test('a hidden Group silences a walled member (blocks nothing) — the ADR guarantee', () => {
+  const stack = [
+    normalizeObject({
+      id: 'g', type: 'group', visible: false,
+      children: [
+        normalizeObject({ id: 'w', type: 'wall', points: [{ x: 0, y: 0 }, { x: 40, y: 0 }], visible: true }),
+        normalizeObject({ id: 'd', type: 'door', points: [{ x: 0, y: 0 }, { x: 40, y: 0 }], open: false, visible: true }),
+      ],
+    }),
+  ];
+  const flat = flattenResolved(stack);
+  // A hidden Group hides its wall and door; blockingSegments filters visible===false,
+  // so a hidden Group's wall/closed-door blocks nothing (checked at the render seam).
+  assert.equal(flat.every((o) => o.visible === false), true);
+  assert.equal('shared' in flat[0], false, 'a walled member never gains a Shared axis through resolution');
+});
+
+test('flattenResolved leaves a plain stack (no groups) untouched', () => {
+  const stack = [
+    normalizeObject({ id: 'a', type: 'overlay', file: 'a.png' }),
+    fogLayer(),
+  ];
+  assert.deepEqual(flattenResolved(stack), stack);
+});
+
+test('flattenResolved tolerates a missing stack', () => {
+  assert.deepEqual(flattenResolved(undefined), []);
 });
 
 test('a wall Object carries no shared axis at all — the gate strips one (ADR-0010)', () => {

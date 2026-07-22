@@ -14,8 +14,10 @@
 // localStorage via the scene-state seam in one place.
 
 // The ordered set of Object types that appear in the filter bar — one icon
-// each, in the same visual order as their typical row glyphs. Group is
-// deliberately absent: it arrives in ticket 05 and will append itself here.
+// each, in the same visual order as their typical row glyphs. Group (ticket 05)
+// is last: its own toggle shows every Group, and a Group also shows whenever a
+// child matches another active type (a folder is only useful with its contents
+// in view).
 export const FILTERABLE_TYPES = Object.freeze([
   'overlay',
   'text',
@@ -24,6 +26,7 @@ export const FILTERABLE_TYPES = Object.freeze([
   'light',
   'wall',
   'door',
+  'group',
 ]);
 
 // Filter `rows` (as returned by objectListRows()) by the Set of active type
@@ -44,6 +47,11 @@ export function filterObjectListRows(rows, activeTypes) {
   return list.filter(({ entry }) => {
     // Fog marker is never filtered out.
     if (entry.type === 'fog' || entry.id === 'fog') return true;
+    // A Group shows when its own toggle is lit, or when any member matches an
+    // active type — a folder is only useful with its contents in view (ADR-0011).
+    if (entry.type === 'group') {
+      return active.has('group') || (entry.children ?? []).some((c) => active.has(c.type));
+    }
     // Only known, active types pass.
     return active.has(entry.type);
   });

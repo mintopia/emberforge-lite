@@ -810,6 +810,242 @@ test('a pasted Wall keeps its chain and carries no Shared axis', () => {
   assert.equal('shared' in o, false, 'a Wall never gains a Shared axis, even from a stray paste');
 });
 
+// --- Group core (ADR-0011, ticket 05) --------------------------------------
+
+test('object/add lands a Group with its normalized children in the stack', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: {
+      type: 'group',
+      name: 'Trap room',
+      children: [
+        { id: 'c1', type: 'light', x: 10, y: 20 },
+        { id: 'c2', type: 'wall', points: [{ x: 0, y: 0 }, { x: 50, y: 0 }] },
+      ],
+    },
+  });
+  const objects = objectsOf(state);
+  assert.equal(objects.length, 1);
+  const g = objects[0];
+  assert.equal(g.type, 'group');
+  assert.equal(g.name, 'Trap room');
+  assert.ok(g.id, 'the Group gets a server-minted id');
+  assert.equal(g.children.length, 2);
+  assert.equal(g.children[0].type, 'light');
+});
+
+test('object/add rejects a nested Group, Fog, or Camera inside a Group (one level)', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: {
+      type: 'group',
+      children: [
+        { id: 'inner', type: 'group', children: [{ id: 'deep', type: 'light', x: 1, y: 1 }] },
+        { id: 'fog', type: 'fog' },
+        { id: 'cam', type: 'camera' },
+        { id: 'ok', type: 'text', text: 'hi', x: 5, y: 5 },
+      ],
+    },
+  });
+  const g = objectsOf(state)[0];
+  assert.deepEqual(g.children.map((c) => c.type), ['text'], 'only the plain Object survives the gate');
+});
+
+test('object/paste mints fresh ids into a Group’s children, not just the Group', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: {
+      id: PASTE_ID,
+      type: 'group',
+      name: 'Camp',
+      children: [
+        { id: 'child-a', type: 'light', x: 10, y: 10 },
+        { id: 'child-b', type: 'overlay', file: 'o.png', mime: 'image/png', x: 0, y: 0, w: 20, h: 20 },
+      ],
+    },
+  });
+  const g = objectsOf(state)[0];
+  assert.equal(g.id, PASTE_ID, 'the client-minted Group id is kept for pre-select');
+  assert.equal(g.children.length, 2);
+  assert.notEqual(g.children[0].id, 'child-a', 'a child gets a fresh id so two pastes never collide');
+  assert.notEqual(g.children[1].id, 'child-b');
+  assert.notEqual(g.children[0].id, g.children[1].id, 'the fresh child ids are distinct');
+});
+
+test('object/paste forces a pasted Group and its members unlocked', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: {
+      id: PASTE_ID,
+      type: 'group',
+      locked: true,
+      children: [{ id: 'c1', type: 'light', x: 1, y: 1, locked: true }],
+    },
+  });
+  const g = objectsOf(state)[0];
+  assert.equal(g.locked, false, 'the pasted Group arrives unlocked');
+  assert.equal(g.children[0].locked, false, 'its members arrive unlocked too');
+});
+
+test('object/group gathers the named members into one Group at the top member’s slot', () => {
+  const store = storeWithBackground();
+  // Three top-level objects, stacked a (back) … c (front).
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: '11111111-1111-4111-8111-111111111111', type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: '22222222-2222-4222-8222-222222222222', type: 'light', x: 2, y: 2 } },
+    { type: 'object/paste', id: 'id2', object: { id: '33333333-3333-4333-8333-333333333333', type: 'light', x: 3, y: 3 } },
+  ]);
+  const before = objectsOf(store.getState());
+  const [a, b, c] = before.map((o) => o.id);
+  // Group the back and front, leaving the middle alone.
+  const state = store.apply({ type: 'object/group', id: 'id2', objectIds: [a, c] });
+  const objects = objectsOf(state);
+  // Two top-level entries now: the untouched middle and the new Group.
+  assert.equal(objects.length, 2);
+  const g = objects.find((o) => o.type === 'group');
+  assert.ok(g, 'a Group is created');
+  assert.ok(g.id, 'the Group gets a server-minted id');
+  assert.deepEqual(g.children.map((m) => m.id), [a, c], 'members keep their stack order inside');
+  assert.equal(objects.some((o) => o.id === b), true, 'the ungrouped object stays top-level');
+});
+
+test('object/group refuses fewer than two members, or a Group/Fog member', () => {
+  const store = storeWithBackground();
+  const s = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: { id: '44444444-4444-4444-8444-444444444444', type: 'light', x: 1, y: 1 },
+  });
+  const lone = objectsOf(s)[0].id;
+  assert.equal(store.apply({ type: 'object/group', id: 'id2', objectIds: [lone] }), null, 'one member is nothing');
+  assert.equal(store.apply({ type: 'object/group', id: 'id2', objectIds: [lone, 'fog'] }), null, 'Fog can’t be grouped');
+  assert.equal(store.apply({ type: 'object/group', id: 'id2', objectIds: [] }), null);
+});
+
+test('object/ungroup dissolves a Group in place, its members back in stack order', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: '55555555-5555-4555-8555-555555555555', type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: '66666666-6666-4666-8666-666666666666', type: 'light', x: 2, y: 2 } },
+  ]);
+  const [a, b] = objectsOf(store.getState()).map((o) => o.id);
+  const grouped = store.apply({ type: 'object/group', id: 'id2', objectIds: [a, b] });
+  const gid = objectsOf(grouped)[0].id;
+  const state = store.apply({ type: 'object/ungroup', id: 'id2', objectId: gid });
+  const objects = objectsOf(state);
+  assert.equal(objects.some((o) => o.type === 'group'), false, 'the Group is gone');
+  assert.deepEqual(objects.map((o) => o.id), [a, b], 'members splice back in their order at the Group’s slot');
+});
+
+test('object/ungroup is a no-op on a non-Group id', () => {
+  const store = storeWithBackground();
+  const s = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: { id: '77777777-7777-4777-8777-777777777777', type: 'light', x: 1, y: 1 },
+  });
+  const lid = objectsOf(s)[0].id;
+  assert.equal(store.apply({ type: 'object/ungroup', id: 'id2', objectId: lid }), null);
+});
+
+test('object/set-visible flips a grouped member’s own flag (child-row buttons)', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'group', children: [{ id: 'c1', type: 'light', x: 1, y: 1 }] },
+  });
+  const gid = objectsOf(added)[0].id;
+  const cid = objectsOf(added)[0].children[0].id;
+  const state = store.apply({ type: 'object/set-visible', id: 'id2', objectId: cid, visible: false });
+  const g = objectsOf(state)[0];
+  assert.equal(g.id, gid);
+  assert.equal(g.children[0].visible, false, 'the member’s own visible flipped, the Group untouched');
+  assert.equal(g.visible, true);
+});
+
+test('object/set-lock and object/set-shared reach a grouped member too', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'group', children: [{ id: 'c1', type: 'overlay', file: 'o.png', mime: 'image/png', x: 0, y: 0, w: 10, h: 10 }] },
+  });
+  const cid = objectsOf(added)[0].children[0].id;
+  drive(store, [
+    { type: 'object/set-lock', id: 'id2', objectId: cid, locked: true },
+    { type: 'object/set-shared', id: 'id2', objectId: cid, shared: true },
+  ]);
+  const child = objectsOf(store.getState())[0].children[0];
+  assert.equal(child.locked, true);
+  assert.equal(child.shared, true);
+});
+
+test('object/rename relabels a grouped member', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'group', children: [{ id: 'c1', type: 'light', x: 1, y: 1 }] },
+  });
+  const cid = objectsOf(added)[0].children[0].id;
+  const state = store.apply({ type: 'object/rename', id: 'id2', objectId: cid, name: 'Brazier' });
+  assert.equal(objectsOf(state)[0].children[0].name, 'Brazier');
+});
+
+test('object/update edits a grouped member’s geometry', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'group', children: [{ id: 'c1', type: 'light', x: 1, y: 1 }] },
+  });
+  const cid = objectsOf(added)[0].children[0].id;
+  const state = store.apply({ type: 'object/update', id: 'id2', objectId: cid, patch: { x: 40, y: 60 } });
+  const child = objectsOf(state)[0].children[0];
+  assert.deepEqual([child.x, child.y], [40, 60]);
+});
+
+test('object/remove drops a grouped member, leaving the Group and its siblings', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: {
+      type: 'group',
+      children: [
+        { id: 'c1', type: 'light', x: 1, y: 1 },
+        { id: 'c2', type: 'light', x: 2, y: 2 },
+      ],
+    },
+  });
+  const cid = objectsOf(added)[0].children[0].id;
+  const state = store.apply({ type: 'object/remove', id: 'id2', objectId: cid });
+  const g = objectsOf(state)[0];
+  assert.equal(g.type, 'group');
+  assert.equal(g.children.length, 1, 'only the removed member is gone');
+});
+
+test('object/remove drops a Group and every member with it (one slot)', () => {
+  const store = storeWithBackground();
+  const added = store.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'group', children: [{ id: 'c1', type: 'light', x: 1, y: 1 }] },
+  });
+  const gid = objectsOf(added)[0].id;
+  const state = store.apply({ type: 'object/remove', id: 'id2', objectId: gid });
+  assert.deepEqual(objectsOf(state), [], 'the Group and its children are gone');
+});
+
 test('object/rename sets the DM’s label; empty clears it; a no-op returns null', () => {
   const store = storeWithBackground();
   const id = objectsOf(addDrawing(store, 'id2'))[0].id;

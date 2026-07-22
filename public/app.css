@@ -1595,6 +1595,36 @@ select.text-font {
   cursor: grab;
 }
 
+/* A Group row (ADR-0011): a folder that gathers others. The collapse chevron
+   sits where a nested row's indent would, so the fold control reads as "this
+   opens". Its members render indented beneath as .obj-row--child. */
+.obj-row--group .obj-glyph {
+  color: var(--ink);
+}
+.obj-row--group.is-hidden .obj-glyph,
+.obj-row--group.is-hidden .obj-name {
+  opacity: 0.45;
+}
+.obj-collapse {
+  flex: none;
+  color: var(--ink-faint);
+}
+.obj-collapse:hover {
+  color: var(--ink);
+}
+/* A Group's members, indented under it so the nesting is legible; a hairline on
+   the left ties the run to its folder. Drag is parked until ticket 06, so no
+   grip hover here. */
+.obj-row--child {
+  margin-left: var(--sp-4);
+  border-left: 1px solid var(--border);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.obj-row--child .grip {
+  visibility: hidden;
+}
+
 /* Type-filter bar (ticket 04): one icon toggle per filterable Object type,
    sitting between the pinned Camera row and the scrollable stack. The bar is
    always visible so the DM knows the filter state at a glance; when any toggle

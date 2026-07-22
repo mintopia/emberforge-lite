@@ -99,6 +99,20 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   mints, forces unlocked, lands on top — the ONE seam ticket 06 extends for Group paste. The
   paste pre-selects client-side and skips an optimistic render (render prunes ids absent from
   state; the echo carries them). No Ctrl+X. In-memory only, cross-scene, lost on reload.
+- **05 group-object-core**: `type:'group'` Object `{name,visible,shared,locked,children[]}` — one
+  slot in the stack, one level (normalizeObject drops a Group/Fog/Camera child). Pure
+  `flattenResolved(objects)` in `objects.js` dissolves each Group into its members with
+  restrictive-wins axes (`visible = g&&m`, `shared = g&&m`, `locked = g||m`; walls/doors keep no
+  shared) — the single render/hit-test/lighting view. DM view routes every paint/pick/light site
+  through `renderObjects(scene)` (flatten of `sceneObjects`) while list/selection/edit keep the raw
+  stack; the Viewer flattens `p.scene.objects` at the render entry. Store: `object/add`+`object/paste`
+  (recurses fresh child ids), `object/group` (gather ≥2 top-level into a Group at the frontmost slot),
+  `object/ungroup` (splice members back in place); a new `locateObject` one level deep lets
+  set-visible/shared/lock, update, rename and remove target a grouped member. List: Group row (folder,
+  collapse chevron, eye/share/lock on the Group id) + indented child rows; `selectedGroupId` shows the
+  Group panel (override toggles + Ungroup + Delete-with-modal). Create via multi-panel Group button +
+  Ctrl+G, Ungroup Ctrl+Shift+G. Collapse is view-local (`collapsedGroups` Set — 08 persists).
+  'group' added to FILTERABLE_TYPES/icons/labels; a Group row survives a filter when any child matches.
 - **04 type-filter**: pure `public/typeFilter.js` — `filterObjectListRows(rows, activeTypes)`
   + frozen `FILTERABLE_TYPES` array (10 tests). UI: `let activeTypeFilters = new Set()` in
   app.js is the single source; `typeFilterBarHtml()` renders the icon toggle row between the

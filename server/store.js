@@ -117,6 +117,46 @@ function locateScene(campaigns, sceneId) {
   return null;
 }
 
+// An Object's place in the stack, one level deep (ADR-0011): a top-level entry
+// or a Group member. Returns the current Object plus `apply(next)`, which
+// rebuilds the objects array with the match replaced (a null `next` removes it).
+// A replaced member re-normalises its Group so the container stays valid; a
+// removed member leaves the Group in place (even empty). Fog is never matched.
+// Returns null when the id names nothing — the caller reports "nothing changed".
+function locateObject(objects, id) {
+  const list = objects ?? [];
+  const top = list.findIndex((o) => !isFogLayer(o) && o.id === id);
+  if (top !== -1) {
+    return {
+      object: list[top],
+      apply(next) {
+        const out = list.slice();
+        if (next == null) out.splice(top, 1);
+        else out[top] = next;
+        return out;
+      },
+    };
+  }
+  for (let gi = 0; gi < list.length; gi++) {
+    const g = list[gi];
+    if (!g || g.type !== 'group' || !Array.isArray(g.children)) continue;
+    const ci = g.children.findIndex((c) => c.id === id);
+    if (ci === -1) continue;
+    return {
+      object: g.children[ci],
+      apply(next) {
+        const children = g.children.slice();
+        if (next == null) children.splice(ci, 1);
+        else children[ci] = next;
+        const out = list.slice();
+        out[gi] = normalizeObject({ ...g, children });
+        return out;
+      },
+    };
+  }
+  return null;
+}
+
 // Move the item with `id` to `toIndex` within `list`, returning a new array —
 // or null if the item is missing or already sits at that position (a no-op the
 // caller reports as "nothing changed").
@@ -473,6 +513,15 @@ export class Store {
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'door' });
           if (object.points.length === 0) return null;
           at = objects.length;
+        } else if (desc.type === 'group') {
+          // A Group gathers Objects into one slot (ADR-0011). normalizeObject
+          // recurses each child through the same gate and drops an illegal
+          // nest (a Group, Fog, or the Camera), so the one-level rule holds
+          // here for free. Its z-slot orders its members within the stack; a
+          // freshly created Group lands on top like a drawn annotation, and
+          // ticket 06's gather-selection reorders it into place.
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'group' });
+          at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
           if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
@@ -518,7 +567,18 @@ export class Store {
           typeof desc.id === 'string' && UUID_PATTERN.test(desc.id) && !objects.some((o) => o.id === desc.id)
             ? desc.id
             : this.#newId();
-        const object = normalizeObject({ ...desc, id, locked: false });
+        // A pasted Group is one Object with a nested stack: its members must get
+        // fresh ids too, or two pastes of the same Group would share child ids
+        // (ADR-0011 / ticket 05's paste-recursion note). Their lock is stripped
+        // like the Group's — a paste always arrives unlocked, top to bottom.
+        const pasteDesc =
+          desc.type === 'group' && Array.isArray(desc.children)
+            ? {
+                ...desc,
+                children: desc.children.map((c) => ({ ...c, id: this.#newId(), locked: false })),
+              }
+            : desc;
+        const object = normalizeObject({ ...pasteDesc, id, locked: false });
         // Refuse a shape that normalized to nothing — the same emptiness gates
         // object/add enforces per type, so a paste can't wedge an unpickable Object.
         if (object.type === 'overlay' && !isNonEmptyString(object.file)) return null;
@@ -545,9 +605,12 @@ export class Store {
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
         const objects = found.scene.objects ?? [];
-        const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
-        if (oi === -1) return null;
-        const current = normalizeObject(objects[oi]);
+        // The target may be a top-level Object or a Group member (ADR-0011); the
+        // Fog marker never matches. A grouped edit rewrites the member and
+        // re-normalises its Group through the same locator.
+        const located = locateObject(objects, message.objectId);
+        if (!located) return null;
+        const current = normalizeObject(located.object);
         const merged = { ...current };
         if (current.type === 'overlay') {
           // `rotation` is the spin about the rect's centre (ticket 03); x/y/w/h
@@ -627,8 +690,7 @@ export class Store {
         // Door's gate is the same shape — fewer than its two points empties.
         if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
-        const nextObjects = objects.slice();
-        nextObjects[oi] = object;
+        const nextObjects = located.apply(object);
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
@@ -657,14 +719,12 @@ export class Store {
         if (typeof message.name !== 'string') return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const objects = found.scene.objects ?? [];
-        const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
-        if (oi === -1) return null;
-        const current = normalizeObject(objects[oi]);
+        const located = locateObject(found.scene.objects ?? [], message.objectId);
+        if (!located) return null;
+        const current = normalizeObject(located.object);
         const object = normalizeObject({ ...current, name: message.name });
         if (object.name === current.name) return null;
-        const nextObjects = objects.slice();
-        nextObjects[oi] = object;
+        const nextObjects = located.apply(object);
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
@@ -693,9 +753,69 @@ export class Store {
         if (message.objectId === FOG_LAYER_ID) return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
+        // A top-level id drops that slot — and a Group takes its members with it,
+        // since they live inside the one entry (ADR-0011). A member id drops just
+        // that member, leaving the Group (even emptied) in place.
+        const located = locateObject(found.scene.objects ?? [], message.objectId);
+        if (!located) return null;
+        const nextObjects = located.apply(null);
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'object/group': {
+        // Gather the named top-level Objects into one new Group (ADR-0011). The
+        // members leave the main stack and become the Group's ordered children,
+        // and the Group lands at the frontmost member's slot so it keeps the
+        // pick's place in the stack. Needs at least two groupable members: Fog
+        // and an existing Group can't be gathered (one level only), so a request
+        // naming one is refused whole rather than silently dropping the bad id.
+        const ids = Array.isArray(message.objectIds) ? message.objectIds : [];
+        if (ids.length < 2) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
         const objects = found.scene.objects ?? [];
-        if (!objects.some((o) => !isFogLayer(o) && o.id === message.objectId)) return null;
-        const nextObjects = objects.filter((o) => isFogLayer(o) || o.id !== message.objectId);
+        // Every id must name a distinct, groupable top-level Object.
+        const seen = new Set();
+        const members = [];
+        for (const id of ids) {
+          if (seen.has(id)) return null;
+          seen.add(id);
+          const o = objects.find((x) => x.id === id);
+          if (!o || isFogLayer(o) || o.type === 'group') return null;
+          members.push(o);
+        }
+        // Keep the members in their stack order inside the Group, and drop the
+        // Group into the frontmost member's slot (the topmost index they hold).
+        const memberSet = new Set(ids);
+        const ordered = objects.filter((o) => memberSet.has(o.id));
+        let slot = 0;
+        for (let i = 0; i < objects.length; i++) if (memberSet.has(objects[i].id)) slot = i;
+        const group = normalizeObject({ id: this.#newId(), type: 'group', children: ordered });
+        // Rebuild the stack: everything not a member, with the Group inserted at
+        // the frontmost member's old position (counting the members removed
+        // before it so the slot lands where the pick's front sat).
+        const before = objects.slice(0, slot).filter((o) => !memberSet.has(o.id));
+        const after = objects.slice(slot + 1).filter((o) => !memberSet.has(o.id));
+        const nextObjects = [...before, group, ...after];
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'object/ungroup': {
+        // Dissolve a Group in place (ADR-0011): its members splice back into the
+        // main stack at the Group's slot, in their child order, and the Group
+        // entry disappears. The non-destructive counterpart to deleting a Group.
+        // A no-op on anything that isn't a Group.
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const objects = found.scene.objects ?? [];
+        const gi = objects.findIndex((o) => o.id === message.objectId && o.type === 'group');
+        if (gi === -1) return null;
+        const children = objects[gi].children ?? [];
+        const nextObjects = [...objects.slice(0, gi), ...children, ...objects.slice(gi + 1)];
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
@@ -754,14 +874,15 @@ export class Store {
     const state = this.#state;
     const found = locateScene(state.campaigns, message.id);
     if (!found) return null;
-    const objects = found.scene.objects ?? [];
-    const oi = objects.findIndex((o) => !isFogLayer(o) && o.id === message.objectId);
-    if (oi === -1) return null;
-    const current = normalizeObject(objects[oi]);
+    // A Group carries its own axes and a member carries its own — the child-row
+    // buttons flip the member's, the Group panel flips the Group's (ADR-0011).
+    // The locator reaches either, one level deep; the Fog marker never matches.
+    const located = locateObject(found.scene.objects ?? [], message.objectId);
+    if (!located) return null;
+    const current = normalizeObject(located.object);
     const object = normalizeObject({ ...current, [field]: value });
     if (JSON.stringify(object) === JSON.stringify(current)) return null;
-    const nextObjects = objects.slice();
-    nextObjects[oi] = object;
+    const nextObjects = located.apply(object);
     const scenes = found.campaign.scenes.slice();
     scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
     return { ...state, campaigns: withScenes(state.campaigns, found.ci, scenes) };

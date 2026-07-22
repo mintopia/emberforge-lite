@@ -104,6 +104,20 @@ const GEOMETRY = {
     const g = normalizeDoor(o);
     return { points: g.points, open: g.open };
   },
+  // A Group's "geometry" is its ordered members (ADR-0011): a stack within the
+  // stack, one level deep. Each child passes back through this same gate, and a
+  // child that can't be grouped — a Group (no nesting), the Fog layer, or the
+  // Camera — is dropped here, so the store can never wedge an illegal nest in.
+  group(o) {
+    const src = Array.isArray(o.children) ? o.children : [];
+    const children = [];
+    for (const c of src) {
+      if (!c || typeof c !== 'object') continue;
+      if (c.type === 'group' || c.type === 'camera' || isFogLayer(c)) continue;
+      children.push(normalizeObject(c));
+    }
+    return { children };
+  },
 };
 
 export const OBJECT_TYPES = Object.keys(GEOMETRY);
@@ -142,6 +156,42 @@ export function fogIndex(objects) {
   const list = Array.isArray(objects) ? objects : [];
   const i = list.findIndex(isFogLayer);
   return i === -1 ? list.length : i;
+}
+
+// The render / hit-test / lighting view of the stack (ADR-0011): every Group is
+// replaced in place by its members, so a Group draws nothing itself and its
+// children paint contiguously at the Group's slot (array order is z, ADR-0007).
+// Each member's effective axes resolve restrictive-wins against the Group —
+// a hidden / DM-only / locked Group imposes that on every member, a visible /
+// Shared / unlocked Group defers to the member's own flag — so a Wall inside a
+// hidden Group blocks nothing and a Light inside it emits nothing, without any
+// site reading a member's flags raw. Fog and plain Objects pass through
+// untouched. The list, selection and edit code keep reading the raw stack;
+// only this resolved view feeds the paint.
+export function flattenResolved(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const out = [];
+  for (const entry of list) {
+    if (entry && entry.type === 'group') {
+      const gVisible = entry.visible !== false;
+      const gShared = entry.shared === true;
+      const gLocked = entry.locked === true;
+      for (const child of entry.children ?? []) {
+        const resolved = {
+          ...child,
+          visible: gVisible && child.visible !== false,
+          locked: gLocked || child.locked === true,
+        };
+        // A Wall/Door child has no Shared axis to resolve (ADR-0010); leave the
+        // field absent rather than minting a false one.
+        if ('shared' in child) resolved.shared = gShared && child.shared === true;
+        out.push(resolved);
+      }
+      continue;
+    }
+    out.push(entry);
+  }
+  return out;
 }
 
 // The inspector object list's display order: top of the list = front of the
