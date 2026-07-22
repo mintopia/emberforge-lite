@@ -1,0 +1,79 @@
+# Usability round — clipboard, nudge, snap mode, filter, Groups, routing, remembered state, chrome fixes, Camera rotation
+
+Eleven usability features grilled with the user (`/grill-with-docs`,
+2026-07-22); this map is the confirmed design and phasing. Decisions live in
+**ADR-0011** (Group model) and **ADR-0012** (per-scene DM View state in
+localStorage); vocabulary in `CONTEXT.md` (new **Group** term; amended
+**Object** Locked/Hidden bullets; **Camera** gains 90° rotation).
+
+## Confirmed decisions (one line each — detail in the tickets)
+
+- **Copy/Paste**: internal in-memory clipboard, cross-scene, lost on reload;
+  Ctrl+C/V; paste at cursor on canvas, else DM view centre; all Object types;
+  multi-select keeps relative layout (bbox centre anchor); copies keep all
+  state **except lock — pastes always arrive unlocked**; land on top, become
+  the selection. No Ctrl+X.
+- **Arrow nudge**: arrows nudge the selection outright — the toolbar loses
+  arrow/Home/End navigation. Step follows snap mode: snap on → one snap step
+  (statusbar ½/¼/⅛ of a cell), off → 1 Scene Space px; Shift inverts. Mixed
+  selections nudge unlocked members only; Walls/Doors sit out (the
+  no-group-move ruling).
+- **Snap to Grid toggle**: statusbar; inverts the *default* of every snappable
+  gesture (move, resize, rotate 45°, Wall/Door vertex placement, nudge);
+  Shift always yields the opposite of the current mode; existing snap-size
+  fraction keeps defining the lattice. Default **off** (today's feel).
+- **Type filter**: icon row atop the object list, one icon per type,
+  independent toggles; none lit = all, several = union; list-only, never the
+  canvas; pinned Camera/Fog rows unaffected; group rows show when any child
+  matches; loud active-state so remembered filters can't silently hide rows.
+- **Groups**: ADR-0011 — one-level nested stack, OBS model (map picks the
+  member, list row picks the Group), restrictive-wins overrides, delete =
+  group + children after modal confirm, Ungroup dissolves in place. Create:
+  Group button on the multi-select panel + Ctrl+G; Ungroup Ctrl+Shift+G.
+- **Routing**: hash (`#/campaign/<id>/scene/<id>`) via the history API;
+  back/forward walk scene switches; stale ids fall back to today's reconcile;
+  zero server changes.
+- **Remembered per scene** (ADR-0012, localStorage by scene id): worklight,
+  darkness preview, wall lines, snap toggle + size, DM pan/zoom, group
+  collapse, type filter.
+- **Hidden Lights/Doors**: faded ghost marker in *all* tools (Doors still obey
+  the Walls toggle); hidden Walls stay unrendered.
+- **Locked Lights/Doors**: canvas-clickable to select (state access), still
+  immovable; every other locked type stays click-transparent.
+- **Light On/Off**: action chip top-right of the selection panel (Door
+  Open/Close idiom); switch row goes away; double-press on marker toggles.
+- **Camera rotation**: `rotation ∈ {0,90,180,270}` about the rect centre
+  (w/h swap at 90/270); CW/CCW chips in the Camera panel; frame marks the
+  Viewer's top edge; DM View never rotates; server clamp learns the swap.
+- **Undo**: none of this integrates with undo — fog-stroke undo stays as-is.
+
+## Tickets
+
+Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
+
+1. `01-snap-to-grid-toggle`
+2. `02-arrow-key-nudge` — needs 01
+3. `03-copy-paste`
+4. `04-object-list-type-filter`
+5. `05-group-object-core`
+6. `06-group-interactions` — needs 05 (and 03 for clipboard interplay)
+7. `07-hash-routing-scene-restore`
+8. `08-per-scene-view-state` — needs 01, 04, 05
+9. `09-hidden-light-door-ghosts`
+10. `10-locked-light-door-canvas-select`
+11. `11-light-on-off-chip`
+12. `12-camera-rotation`
+
+## Notes
+
+- Jess uses the live app while this ships: throwaway test objects only,
+  restart the server after `server/*` or shared-core edits; verify the Viewer
+  via the sandbox copy (:4599), never the live server.
+- Commit straight to `main`, one ticket per commit, tests green each ticket.
+- Standing rulings that bind this round: Walls/Doors never move as a unit and
+  sit out of group-move translation; group rotation does not exist and never
+  will; no new physical metaphors for state chrome — chips/markers/opacity.
+
+## Decisions-so-far
+
+(fill in as tickets resolve)

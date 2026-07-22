@@ -13,7 +13,7 @@ The separate popout window shown fullscreen on the TV/projector. A pure output s
 _Avoid_: player window, projector view, output
 
 **Camera**:
-The rectangle in scene space, controlled entirely from the DM View, that defines what the Viewer shows. Locked to the Viewer's 16:9 aspect ratio so players never see distortion or letterboxing. Moving it pans the players' view; resizing it zooms.
+The rectangle in scene space, controlled entirely from the DM View, that defines what the Viewer shows. Locked to the Viewer's 16:9 aspect ratio so players never see distortion or letterboxing. Moving it pans the players' view; resizing it zooms; it can also be rotated in fixed 90° steps — the Viewer turns the framed region accordingly (a 180° turn faces the map toward players across the table), and the frame in the DM View marks which edge is the Viewer's top.
 _Avoid_: viewport, frame, window
 
 **Campaign**:
@@ -26,9 +26,9 @@ _Avoid_: map, board, level
 
 **Object**:
 A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, a Measurement, a Light, a Wall, or a Door. Every Object carries a lock and up to two independent axes, whatever its type:
-- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer (for a Wall or Door, it also stops blocking light).
+- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer (for a Wall or Door, it also stops blocking light). A hidden Light or Door keeps a faded ghost of its marker in the DM View, whatever tool is active; a hidden Wall shows nothing.
 - **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal. Walls and Doors have no Shared axis: they are invisible to players by nature and always take effect on both views.
-- **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list.
+- **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list — except a locked Light or Door, whose marker can still be clicked on the map to reach its On/Off or Open/Closed control (locking pins geometry, not state).
 The Fog is a layer in the same stack but is not an Object: it can't be hidden, locked, or shared, only re-ordered.
 _Avoid_: item, element, shape, entity
 
@@ -75,6 +75,10 @@ _Avoid_: barrier, occluder, obstacle, line-of-sight blocker
 **Door**:
 An Object that is a single blocking segment with an **Open / Closed** state: Closed blocks light exactly like a Wall segment; Open blocks nothing while keeping its marker in the DM View. Like a Wall, it is invisible to players and has no Shared axis. Converting a Wall segment into a Door splits that Wall; a new Door starts Closed.
 _Avoid_: gate, portal, opening, passage
+
+**Group**:
+An Object that gathers other Objects into one named entry in a Scene's stack. One level deep — a Group never contains a Group; Fog and the Camera can never be grouped. Members keep their own order inside it, and the Group's Lock / Shared / Visible act as overrides: the restrictive side wins for every member (locked, DM-only, or hidden Group), the permissive side defers to each member's own setting. On the map a member is picked directly, as if ungrouped; the Group itself is picked by its row.
+_Avoid_: folder, container, layer group
 
 **Ping**:
 An ephemeral attention marker the DM drops on a point to draw players' eyes — an animated expanding ring that auto-expires after a couple of seconds. Always shared to the Viewer.
