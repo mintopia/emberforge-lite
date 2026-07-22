@@ -22,6 +22,8 @@ import {
   nearestOpenEnd,
   fuseDraw,
   nearestPointOnSegment,
+  wallVertices,
+  nearestWallVertex,
   insertWallVertex,
   removeWallVertex,
   moveWallVertex,
@@ -555,4 +557,38 @@ test('wallHitsRect: a rect inside a closed loop touches no segment — region is
 
 test('wallHitsRect: a shapeless Wall hits nothing', () => {
   assert.equal(wallHitsRect({ points: [{ x: 1, y: 1 }] }, { x: 0, y: 0, w: 100, h: 100 }), false);
+});
+
+// --- vertex snap targets (ticket 09) --------------------------------------------
+//
+// Joining an end onto ANY vertex of another wall: the draw snap offers every
+// vertex of every visible wall, so the landing is exact and the chains connect
+// with no light leak. Fusing stays endpoint-to-endpoint (ADR-0010) — landing
+// on an interior vertex welds coordinates, never merges Objects.
+
+test('wallVertices lists every vertex of every visible wall — loops and interiors included', () => {
+  const open = { id: 'o', type: 'wall', points: CHAIN };
+  const loop = { id: 'l', type: 'wall', points: CHAIN.map((p) => ({ x: p.x + 500, y: p.y })), closed: true };
+  const targets = wallVertices([open, loop]);
+  assert.equal(targets.length, 6);
+  // Interior vertex of the open chain is a target (not just its ends).
+  assert.ok(targets.some((t) => t.id === 'o' && t.x === 100 && t.y === 0));
+  // A closed loop has no open ends, but every corner is a target.
+  assert.equal(targets.filter((t) => t.id === 'l').length, 3);
+});
+
+test('hidden walls offer no vertices; locked walls offer all of theirs', () => {
+  assert.deepEqual(wallVertices([{ id: 'h', type: 'wall', points: CHAIN, visible: false }]), []);
+  // Aiming at a locked wall edits nothing on it — the weld is the new wall's.
+  assert.equal(wallVertices([{ id: 'k', type: 'wall', points: CHAIN, locked: true }]).length, 3);
+});
+
+test('nearestWallVertex picks the nearest inside the tolerance, ties keep the older', () => {
+  const a = { id: 'a', type: 'wall', points: CHAIN };
+  const b = { id: 'b', type: 'wall', points: [{ x: 104, y: 0 }, { x: 200, y: 0 }] };
+  const hit = nearestWallVertex({ x: 103, y: 0 }, [a, b], 10);
+  assert.equal(hit.id, 'b'); // (104,0) is nearer than (100,0)
+  const tie = nearestWallVertex({ x: 102, y: 0 }, [a, b], 10);
+  assert.equal(tie.id, 'a'); // dead heat (both 2 away) keeps the older wall
+  assert.equal(nearestWallVertex({ x: 50, y: 50 }, [a, b], 10), null);
 });

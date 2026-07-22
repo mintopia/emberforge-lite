@@ -24,7 +24,9 @@ amended Object entry).
   (future) reuses these occluders.
 - **Drawing**: click places vertices; double-click or clicking the start
   vertex closes the loop; **Enter** finishes open; **Escape** cancels. Shift
-  snaps to grid. ~10 screen-px endpoint snap to open wall ends + Door ends.
+  snaps to grid. ~10 screen-px snap: open wall ends + Door ends first (fuse
+  aim), then **any wall vertex** (ticket 09 — a weld: exact shared
+  coordinates, Objects stay separate; the schema can't branch at a T).
 - **Fusing (draw-finish only)**: an end landing on another wall's open end
   fuses the chains — older wall's id/name/axes survive; both ends onto the
   same wall's two open ends closes it. Endpoint-to-endpoint only (no
@@ -61,6 +63,8 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
 7. `07-show-wall-lines-toggle` — local chrome toggle.
 8. `08-no-whole-wall-move-segment-delete` — user ruling post-04: walls never
    move whole; Alt-click deletes a segment (loop opens / chain splits).
+9. `09-snap-to-any-wall-vertex` — user request: a drawn end lands exactly on
+   any wall vertex (weld, not merge); open ends still outrank (fuse).
 
 ## Notes
 
@@ -129,3 +133,9 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   segment → trim; interior → split (original keeps the head, tail lands as a
   new wall, update-then-add). The split plan is the machinery ticket 06's
   Door conversion will reuse.
+- 09 resolved: the trace snap cascade is open end → **any wall vertex** →
+  Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked
+  walls offer their vertices, hidden none). Landing on a vertex welds exact
+  coordinates; Objects stay separate (no T-branching in the schema, fuse
+  stays endpoint-to-endpoint). Open question parked with the user: should
+  vertex drags snap to other walls' vertices too?

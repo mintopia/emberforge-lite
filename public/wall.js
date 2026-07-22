@@ -204,6 +204,42 @@ export function openWallEnds(objects) {
   return ends;
 }
 
+// Every vertex of every visible Wall — open, closed, ends and interiors alike
+// (ticket 09: an end drawn onto ANY vertex of another wall should connect).
+// These are weld targets, not fuse targets: landing on one puts the exact same
+// coordinates in both chains, which is all occlusion needs — the flat points
+// array cannot branch at a T-junction, so the Objects stay separate
+// (ADR-0010). Locked walls offer all of theirs (the weld edits only the new
+// chain); hidden walls offer none — you cannot aim at what you cannot see.
+export function wallVertices(objects) {
+  const list = Array.isArray(objects) ? objects : [];
+  const targets = [];
+  list.forEach((o, stackIndex) => {
+    if (!o || typeof o !== 'object' || o.type !== 'wall' || o.visible === false) return;
+    normalizeWall(o).points.forEach((p, index) => {
+      targets.push({ id: o.id, stackIndex, index, x: p.x, y: p.y });
+    });
+  });
+  return targets;
+}
+
+// The nearest wall vertex within `tolerance` of `p`, or null — the weld snap
+// the Wall tool falls back to when no open end is in reach (open ends outrank
+// vertices: a fuse is the stronger connect). Same contract as nearestOpenEnd:
+// strictly nearer wins, a dead tie keeps the earlier (older) target.
+export function nearestWallVertex(p, objects, tolerance) {
+  let best = null;
+  let bestDist = tolerance;
+  for (const v of wallVertices(objects)) {
+    const d = Math.hypot(p.x - v.x, p.y - v.y);
+    if (best ? d < bestDist : d <= tolerance) {
+      best = v;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
 // The nearest open end within `tolerance` of `p`, or null — the snap the Wall
 // tool applies to a click (tolerance arrives in Scene pixels; the ~10 screen-px
 // feel is the caller's conversion, so the snap holds at any zoom).

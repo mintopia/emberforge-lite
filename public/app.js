@@ -39,6 +39,7 @@ import {
   wallSvg,
   blockingSegments,
   nearestOpenEnd,
+  nearestWallVertex,
   fuseDraw,
   normalizeWall,
   wallPathD,
@@ -1256,7 +1257,7 @@ function wallBody(scene) {
       <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line to edit it.'
+          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.'
           : 'Add a background first — walls are traced on the map.'
       }</p>
     </div>`;
@@ -5579,7 +5580,8 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
 // Enter finishes an open run; Escape cancels; a finish below the shape's floor
 // (2 open / 3 closed) cancels too. Every click resolves through the same
 // snap: an open wall end within reach wins (that is how a fuse is aimed),
-// then Shift's grid lattice, then the raw point.
+// then any wall vertex (a weld — exact shared coordinates, separate Objects,
+// ticket 09), then Shift's grid lattice, then the raw point.
 let wallDraw = null; // { sceneId, points } while a chain is being traced
 let wallHover = null; // { p, snap, closing } — the resolved cursor, for the preview
 
@@ -5601,6 +5603,11 @@ function resolveWallPoint(e, rect, scene) {
   }
   const end = nearestOpenEnd(raw, sceneObjects(scene), tol);
   if (end) return { p: { x: end.x, y: end.y }, snap: end, closing: false };
+  // No open end in reach: any wall vertex welds (ticket 09) — the click lands
+  // on the exact stored coordinates, so the chains connect with no light
+  // leak. Open ends outrank vertices because a fuse is the stronger connect.
+  const vertex = nearestWallVertex(raw, sceneObjects(scene), tol);
+  if (vertex) return { p: { x: vertex.x, y: vertex.y }, snap: vertex, closing: false };
   return { p: e.shiftKey ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw, snap: null, closing: false };
 }
 
@@ -5637,11 +5644,13 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   e.preventDefault();
   const hit = resolveWallPoint(e, rect, scene);
-  // Not mid-trace and not aiming at an open end (the fuse target always
-  // outranks a pick — it's how a fuse is begun): a press on an existing wall's
-  // line picks it for editing instead of opening a trace on top of it — the
-  // Wall tool picks its own kind, the Light-tool rule (ticket 04). Mid-trace,
-  // every click stays a vertex.
+  // Not mid-trace and not aiming at a snap target (an open end or any wall
+  // vertex — connecting always outranks a pick, it's how a join is begun): a
+  // press on an existing wall's line picks it for editing instead of opening
+  // a trace on top of it — the Wall tool picks its own kind, the Light-tool
+  // rule (ticket 04). So under the Wall tool, pick a wall by its segments'
+  // middles; near corners, a press starts a welded trace. Mid-trace, every
+  // click stays a vertex.
   if (!wallDraw && !hit.snap) {
     const lineEl = e.target.closest('[data-wall-id]');
     const wall = lineEl && sceneWalls(scene).find((o) => o.id === lineEl.dataset.wallId);
