@@ -133,6 +133,22 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   segment → trim; interior → split (original keeps the head, tail lands as a
   new wall, update-then-add). The split plan is the machinery ticket 06's
   Door conversion will reuse.
+- 05 resolved: Doors are live. `public/door.js` owns the gate (exactly two
+  points, born Closed, no `shared` — stripped in objects.js like a Wall's);
+  all other geometry rides the wall core, a Door being a 2-point open chain
+  to it. Occlusion is one line in `blockingSegments` (visible Closed Doors
+  block, Open/hidden don't) so the views can't disagree. Door ends joined
+  `wallVertices` — weld targets (second snap tier), never fuse targets. The
+  Door tool (`E`, Wall's toolbar group) press-drag-releases through the same
+  snap cascade; the whole Door moves by line drag (`door-body` on the
+  wallEdit gesture — doors still sit out group-move like walls, so a bulk
+  drag can't tear welded ends off a wall); endpoint grips weld. **The stage
+  toggle is a hand-rolled double-press** (`isDoorDoublePress`, the Text
+  idiom) — the tap's render() rebuilds the path mid-double, so native
+  dblclick never fires; it works from any selection size, and the header
+  chip sends the identical patch. A locked Door still opens via the chip
+  (locking pins geometry, not the hinge). Free-standing placement only —
+  segment conversion is 06's half of the tool.
 - 09 resolved: the trace snap cascade is open end → **any wall vertex** →
   Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked
   walls offer their vertices, hidden none). Landing on a vertex welds exact

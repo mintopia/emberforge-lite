@@ -105,16 +105,17 @@ export function wallBounds(w) {
 // --- occlusion (ticket 02) ---------------------------------------------------
 
 // Every blocking segment in a Scene's Object stack: a visible Wall occludes
-// both views alike (no Shared axis, ADR-0010), a hidden one blocks nothing.
-// Locked is a gesture guard, not an optical property. Visible Closed Doors
-// join this set in ticket 05 — this is the one place "what blocks light" is
-// decided, so the two views can never disagree.
+// both views alike (no Shared axis, ADR-0010), and a visible Closed Door
+// blocks exactly like a wall while an Open one doesn't exist for the light
+// math (ticket 05). Hidden blocks nothing; Locked is a gesture guard, not an
+// optical property. This is the one place "what blocks light" is decided, so
+// the two views can never disagree.
 export function blockingSegments(objects) {
   const list = Array.isArray(objects) ? objects : [];
   const segments = [];
   for (const o of list) {
     if (!o || typeof o !== 'object' || o.visible === false) continue;
-    if (o.type === 'wall') segments.push(...wallSegments(o));
+    if (o.type === 'wall' || (o.type === 'door' && o.open !== true)) segments.push(...wallSegments(o));
   }
   return segments;
 }
@@ -205,17 +206,20 @@ export function openWallEnds(objects) {
 }
 
 // Every vertex of every visible Wall — open, closed, ends and interiors alike
-// (ticket 09: an end drawn onto ANY vertex of another wall should connect).
+// (ticket 09: an end drawn onto ANY vertex of another wall should connect) —
+// plus both ends of every visible Door (ticket 05: a wall drawn to a doorway
+// should meet the Door exactly, and a Door dragged to a gap should plug it).
 // These are weld targets, not fuse targets: landing on one puts the exact same
 // coordinates in both chains, which is all occlusion needs — the flat points
 // array cannot branch at a T-junction, so the Objects stay separate
-// (ADR-0010). Locked walls offer all of theirs (the weld edits only the new
-// chain); hidden walls offer none — you cannot aim at what you cannot see.
+// (ADR-0010). Locked ones offer all of theirs (the weld edits only the new
+// chain); hidden ones offer none — you cannot aim at what you cannot see.
 export function wallVertices(objects) {
   const list = Array.isArray(objects) ? objects : [];
   const targets = [];
   list.forEach((o, stackIndex) => {
-    if (!o || typeof o !== 'object' || o.type !== 'wall' || o.visible === false) return;
+    if (!o || typeof o !== 'object' || o.visible === false) return;
+    if (o.type !== 'wall' && o.type !== 'door') return;
     normalizeWall(o).points.forEach((p, index) => {
       targets.push({ id: o.id, stackIndex, index, x: p.x, y: p.y });
     });

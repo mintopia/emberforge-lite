@@ -462,6 +462,16 @@ export class Store {
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'wall' });
           if (object.points.length === 0) return null;
           at = objects.length;
+        } else if (desc.type === 'door') {
+          // A Door is one segment that opens and closes (ticket 05). The
+          // normalizeDoor gate enforces exactly two points (junk drops,
+          // extras trim, fewer empties) — an empty Door is refused here like
+          // a shapeless Wall. Born Closed: the gate defaults `open` false, so
+          // a placed door seals its gap immediately. No Shared axis, like a
+          // Wall; z-slot inert, so it lands on top.
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'door' });
+          if (object.points.length === 0) return null;
+          at = objects.length;
         } else if (desc.type === 'overlay' || desc.type === undefined) {
           if (!isNonEmptyString(desc.file)) return null;
           if (![desc.w, desc.h].every(Number.isFinite) || desc.w <= 0 || desc.h <= 0) return null;
@@ -563,6 +573,12 @@ export class Store {
           // same patch. Type-checked here, value-checked by the gate below.
           if (Array.isArray(patch.points)) merged.points = patch.points;
           if (typeof patch.closed === 'boolean') merged.closed = patch.closed;
+        } else if (current.type === 'door') {
+          // Both endpoints replace wholesale like a wall's chain; the
+          // Open/Closed flip — the hottest edit a Door takes — rides the
+          // same patch (ticket 05).
+          if (Array.isArray(patch.points)) merged.points = patch.points;
+          if (typeof patch.open === 'boolean') merged.open = patch.open;
         }
         const object = normalizeObject(merged);
         // The strokeless gate, like the empty-Text one: a patch may not erase
@@ -570,8 +586,9 @@ export class Store {
         if (object.type === 'drawing' && object.strokes.length === 0) return null;
         // The shapeless gate for a Wall: normalizeWall empties a chain below
         // its floor (2 open / 3 closed), and with no undo a patch may not
-        // collapse a Wall into nothing (the client deletes it instead).
-        if (object.type === 'wall' && object.points.length === 0) return null;
+        // collapse a Wall into nothing (the client deletes it instead). A
+        // Door's gate is the same shape — fewer than its two points empties.
+        if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
         const nextObjects = objects.slice();
         nextObjects[oi] = object;

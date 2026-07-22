@@ -140,6 +140,14 @@
   --wall: oklch(0.68 0.18 35);
   --wall-bright: oklch(0.82 0.15 45);
 
+  /* Door — the wall that opens (ticket 05). Amber, warmer and lighter than the
+     wall's burnt red-orange, so a Door reads at a glance as "wall with a
+     hinge" — same structural family, different member — and still outside the
+     azure/violet shared-axis palette (a Door has no shared axis either). */
+  --door: oklch(0.78 0.14 75);
+  --door-bright: oklch(0.88 0.12 82);
+  --door-tint: oklch(0.78 0.14 75 / 0.16);
+
   --success: oklch(0.78 0.14 155);
   --warning: oklch(0.82 0.135 85);
   --danger: oklch(0.68 0.175 25);
@@ -723,10 +731,10 @@ body {
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit) {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit) {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit)
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit)
   .camera:not(.is-locked) {
   cursor: move;
 }
@@ -2158,6 +2166,22 @@ body.viewer {
   background: var(--dm-tint);
 }
 
+/* The Open/Closed chip on a Door's selection header (ticket 05) — the
+   sharedChip pattern in the door's own amber: a toggle, not a badge. Closed is
+   solid (the door blocks); Open hollows out with a dashed border, the same
+   language as the stage's gapped Open segment. */
+.chip--door {
+  color: var(--door-bright);
+  background: var(--door-tint);
+  border-color: transparent;
+  cursor: pointer;
+}
+
+.chip--door.is-open {
+  background: transparent;
+  border: 1px dashed var(--door);
+}
+
 .sel-chip {
   flex: none;
 }
@@ -2306,6 +2330,79 @@ body.viewer {
   pointer-events: auto;
   cursor: move;
   touch-action: none;
+}
+
+/* --- Doors (the wall that opens, ticket 05) --------------------------------- */
+
+/* A Door's segment rides the same DM-chrome layer as the walls, in the door
+   amber. Closed is solid — it blocks light like a wall; Open is the same
+   segment gapped into dashes — state legible from across the map without
+   selecting. The Viewer never renders any of this. */
+.door-object path {
+  fill: none;
+  stroke: var(--door);
+  vector-effect: non-scaling-stroke;
+  stroke-width: calc(3.5 / var(--zoom, 1));
+  stroke-linecap: round;
+}
+
+.door-object.is-open .door-line {
+  stroke-dasharray: calc(7 / var(--zoom, 1)) calc(7 / var(--zoom, 1));
+}
+
+/* Selection brightens, never recolours — the wall rule. */
+.door-object.is-selected path {
+  stroke: var(--door-bright);
+  filter: drop-shadow(0 0 calc(4px / var(--zoom, 1)) var(--door));
+}
+
+/* The invisible fat twin (the wall-hit idiom): armed under the tools that pick
+   Doors — Select and the Door tool. A locked Door is row-pick only. */
+.door-object path.door-hit {
+  stroke: transparent;
+  stroke-width: calc(14 / var(--zoom, 1));
+  stroke-dasharray: none;
+  filter: none;
+}
+
+.scene-canvas.is-select .door-object:not(.is-locked) path.door-hit,
+.scene-canvas.is-door-edit .door-object:not(.is-locked) path.door-hit {
+  pointer-events: stroke;
+}
+
+/* Move, not pointer: unlike a Wall, a whole Door drags (both points together),
+   so its line honestly wears the move cursor once it can be grabbed. */
+.scene-canvas.is-select .door-object:not(.is-locked) path.door-hit,
+.scene-canvas.is-door-edit .door-object:not(.is-locked) path.door-hit {
+  cursor: move;
+}
+
+/* Placing a Door: the map is the draw surface — crosshair, Camera steps aside
+   (the wall-trace idiom). */
+.scene-canvas.is-door-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.scene-canvas.is-door-edit .camera {
+  pointer-events: none;
+}
+
+/* The press-drag preview: one dashed segment in the bright door amber — draft,
+   not yet structure. Rides the wall-preview layer and snap ring. */
+.door-draft path {
+  fill: none;
+  stroke: var(--door-bright);
+  vector-effect: non-scaling-stroke;
+  stroke-width: calc(2.5 / var(--zoom, 1));
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+
+/* A picked Door's endpoint grips reuse the wall grip block, re-inked in the
+   door amber so the grip belongs to a Door. */
+.wall-grips.door-grips .wall-vertex {
+  background: var(--door-bright);
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */

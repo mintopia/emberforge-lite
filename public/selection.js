@@ -51,8 +51,9 @@ function objectRegion(o) {
   }
   // A Wall is its chain's extent — an infinitely thin line has no thickness
   // to pad, and walls never rotate at all (user decision, ticket 04) — their
-  // orientation is their points.
-  if (o.type === 'wall') {
+  // orientation is their points. A Door is a 2-point chain to this module
+  // (ticket 05), so it measures identically.
+  if (o.type === 'wall' || o.type === 'door') {
     const r = wallBounds(o);
     return { kind: 'rect', ...r, bbox: [r.x, r.y, r.x + r.w, r.y + r.h] };
   }
@@ -108,7 +109,7 @@ export function marqueeHits(objects, rect) {
         !isFogLayer(o) &&
         o.visible !== false &&
         o.locked !== true &&
-        (o.type === 'wall'
+        (o.type === 'wall' || o.type === 'door'
           ? wallHitsRect(o, rect)
           : regionHitsRect(objectRegion(o), rect.x, rect.y, rect.w, rect.h)),
     )

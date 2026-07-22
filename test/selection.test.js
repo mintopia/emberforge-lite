@@ -137,3 +137,12 @@ test('locked and hidden walls sit out of the marquee like every Object', () => {
   assert.deepEqual(marqueeHits([wall({ locked: true })], { x: 40, y: -10, w: 20, h: 20 }), []);
   assert.deepEqual(marqueeHits([wall({ visible: false })], { x: 40, y: -10, w: 20, h: 20 }), []);
 });
+
+test('a Door marquees and measures like a 2-point wall chain (ticket 05)', () => {
+  const door = { id: 'd1', type: 'door', points: [{ x: 100, y: 50 }, { x: 200, y: 50 }] };
+  assert.deepEqual(objectBounds(door), { x: 100, y: 50, w: 100, h: 0 });
+  assert.deepEqual(marqueeHits([door], { x: 140, y: 40, w: 20, h: 20 }), ['d1']);
+  // Off the segment (inside the bbox band but past the line): not caught.
+  assert.deepEqual(marqueeHits([door], { x: 140, y: 60, w: 20, h: 20 }), []);
+  assert.deepEqual(marqueeHits([{ ...door, locked: true }], { x: 140, y: 40, w: 20, h: 20 }), []);
+});

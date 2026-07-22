@@ -51,6 +51,7 @@ import {
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from './wall.js';
+import { normalizeDoor, doorSvg } from './door.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -110,6 +111,9 @@ function sceneLights(scene) {
 function sceneWalls(scene) {
   return sceneObjects(scene).filter((o) => o.type === 'wall');
 }
+function sceneDoors(scene) {
+  return sceneObjects(scene).filter((o) => o.type === 'door');
+}
 function findObject(id) {
   return sceneObjects(editingScene()?.scene).find((o) => o.id === id);
 }
@@ -168,6 +172,7 @@ function objectDisplayName(o) {
   if (o.type === 'drawing') return 'Drawing';
   if (o.type === 'light') return 'Light';
   if (o.type === 'wall') return 'Wall';
+  if (o.type === 'door') return 'Door';
   return shapeLabel(o.shape);
 }
 
@@ -759,18 +764,19 @@ function lightMarkerLayer(scene) {
 // Select and Wall tools (ticket 04) — that stroke is how a wall line is picked.
 function wallLineLayer(scene) {
   const bg = scene.background;
-  const walls = sceneWalls(scene)
-    .filter((o) => o.visible !== false)
-    .map((o) =>
-      wallSvg(
-        o,
-        [selection.has(o.id) ? 'is-selected' : '', o.locked ? 'is-locked' : ''].filter(Boolean).join(' '),
-      ),
-    )
+  // Doors ride the same chrome layer in their own amber (ticket 05), drawn
+  // after the walls so a Door plugging a wall gap paints over the joint.
+  const chains = sceneObjects(scene)
+    .filter((o) => (o.type === 'wall' || o.type === 'door') && o.visible !== false)
+    .sort((a, b) => (a.type === 'door') - (b.type === 'door'))
+    .map((o) => {
+      const cls = [selection.has(o.id) ? 'is-selected' : '', o.locked ? 'is-locked' : ''].filter(Boolean).join(' ');
+      return o.type === 'wall' ? wallSvg(o, cls) : doorSvg(o, cls);
+    })
     .join('');
-  return walls
+  return chains
     ? `<svg class="wall-layer" data-wall-layer viewBox="0 0 ${bg.w} ${bg.h}"
-         preserveAspectRatio="none" aria-hidden="true">${walls}</svg>`
+         preserveAspectRatio="none" aria-hidden="true">${chains}</svg>`
     : '';
 }
 
@@ -809,6 +815,27 @@ function wallPreviewContent(bg) {
   return `<svg class="wall-layer wall-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${path}</svg>${dots}${ring}`;
 }
 
+// The Door tool's drawing chrome (ticket 05): the press-drag segment as a
+// dashed amber draft, plus the snap ring over whatever wall end or corner the
+// nearest endpoint would land on exactly (the wall-preview idiom — rebuilt
+// from doorDraw/doorHover inside renderStage so an echo's re-render mid-drag
+// repaints it whole).
+function doorPreviewLayer(bg) {
+  if (!isDoorTool()) return '';
+  return `<div class="wall-preview" data-door-preview aria-hidden="true">${doorPreviewContent(bg)}</div>`;
+}
+
+function doorPreviewContent(bg) {
+  const d = doorDraw;
+  const h = doorHover;
+  if (!d && !h?.snap) return '';
+  const path = d?.b ? `<path d="M ${d.a.x} ${d.a.y} L ${d.b.x} ${d.b.y}" />` : '';
+  const ring = h?.snap
+    ? `<span class="wall-snap-ring" style="left:${(h.snap.x / bg.w) * 100}%;top:${(h.snap.y / bg.h) * 100}%"></span>`
+    : '';
+  return `<svg class="wall-layer door-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${path}</svg>${ring}`;
+}
+
 // Vertex grips for the single picked Wall (ticket 04) — the Google Maps
 // polygon idiom, identical under the Select and Wall tools: drag a grip to
 // move its corner, tap it to delete it, tap the line between to grow one
@@ -817,17 +844,23 @@ function wallPreviewContent(bg) {
 // renders topmost so a grip is never buried under an overlay's edit frame.
 function wallGripLayer(scene) {
   const o = singleSelected();
-  if (o?.type !== 'wall' || o.locked || o.visible === false) return '';
+  const isDoor = o?.type === 'door';
+  if ((o?.type !== 'wall' && !isDoor) || o.locked || o.visible === false) return '';
   const bg = scene.background;
-  const grips = normalizeWall(o)
-    .points.map(
+  // A Door's two endpoint grips are the same machinery re-inked amber; a tap
+  // can't delete one (the pure core refuses below two points), so its title
+  // only promises the drag.
+  const title = isDoor ? 'Drag to move this end' : 'Drag to move this corner — click to remove it';
+  const points = isDoor ? normalizeDoor(o).points : normalizeWall(o).points;
+  const grips = points
+    .map(
       (p, i) =>
         `<span class="handle wall-vertex" data-wall-vertex="${i}"
            style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"
-           title="Drag to move this corner — click to remove it"></span>`,
+           title="${title}"></span>`,
     )
     .join('');
-  return grips ? `<div class="wall-grips" data-wall-grips>${grips}</div>` : '';
+  return grips ? `<div class="wall-grips${isDoor ? ' door-grips' : ''}" data-wall-grips>${grips}</div>` : '';
 }
 
 // The edit surface for Overlays: a transparent frame over each overlay that the
@@ -1030,6 +1063,7 @@ function renderStage() {
     const freehandDrawing = isDrawTool();
     const placingLight = isLightTool();
     const tracingWall = isWallTool();
+    const placingDoor = isDoorTool();
     // The layer cake (DESIGN.md): background → grid → the Object stack with the
     // Fog canvas at its marker's slot → the draw preview → pings → the Camera
     // frame. The grid sits directly on the map — content covers it, fog swallows
@@ -1038,7 +1072,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${workLight ? ' is-work-light' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${workLight ? ' is-work-light' : ''}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -1048,13 +1082,14 @@ function renderStage() {
           ${cameraFrame(cam, scene.background)}
           ${wallLineLayer(scene)}
           ${wallPreviewLayer(scene.background)}
+          ${doorPreviewLayer(scene.background)}
           ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
           ${editingOverlays ? drawingEditLayer(scene) : ''}
           ${editingOverlays ? measureHandleLayer(scene) : ''}
           ${editingOverlays ? selectionLayer(scene) : ''}
-          ${editingOverlays || tracingWall ? wallGripLayer(scene) : ''}
+          ${editingOverlays || tracingWall || placingDoor ? wallGripLayer(scene) : ''}
         </div>
       </div>`;
     applyView();
@@ -1180,6 +1215,10 @@ function contextSection(scene, campaign) {
     // wins over the tool's teaching text — the Light-tool rule, in-tool.
     return singleSelected()?.type === 'wall' ? wallSelectionBody() : wallBody(scene);
   }
+  if (isDoorTool()) {
+    // The Door tool picks its own kind too (ticket 05).
+    return singleSelected()?.type === 'door' ? doorSelectionBody() : doorBody(scene);
+  }
   if (isSelectTool()) {
     // One Object → its config; several → the group panel (shared controls for a
     // same-type pick, the common axes for a mixed one) — ticket 03.
@@ -1196,7 +1235,9 @@ function contextSection(scene, campaign) {
               ? lightSelectionBody(scene)
               : picked[0].type === 'wall'
                 ? wallSelectionBody()
-                : measureSelectionBody(scene);
+                : picked[0].type === 'door'
+                  ? doorSelectionBody()
+                  : measureSelectionBody(scene);
     }
     // At rest (Select, nothing picked) say so quietly — paired with the lit
     // Select tab, the resting state reads as a state rather than a void.
@@ -1247,6 +1288,54 @@ function wallSelectionBody() {
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
     </div>`;
 }
+
+// The panel for a picked Door (Select or Door tool) — the wall panel's shape
+// with the one control that matters on top: the Open/Closed chip, the same
+// toggle as the stage's double-click (the sharedChip pattern — one data
+// attribute, one delegated handler). No Shared chip: a Door has no Shared
+// axis to flip (ADR-0010), like a Wall.
+function doorSelectionBody() {
+  const o = singleSelected();
+  if (o?.type !== 'door') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+        <button type="button" class="chip chip--door${o.open ? ' is-open' : ''} sel-chip" data-door-toggle="${o.id}"
+            aria-pressed="${!o.open}"
+            title="${o.open ? 'Open — light passes through. Click to close it.' : 'Closed — blocks light like a wall. Click to open it.'}">${o.open ? 'Open' : 'Closed'}</button>
+      </div>
+      <p class="insp-sub">Players never see the Door itself — Closed blocks placed Lights on both screens, Open lets them through. Show/hide and lock live on its row in the list below.</p>
+      <p class="hint grid-hint"><b>Double-click</b> it on the map (or click the chip above) to open and close it. Drag its line to move it whole; drag an end grip to re-aim it — ends stick to wall corners, or hold <b>Shift</b> for the Grid.</p>
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete door</button>
+    </div>`;
+}
+
+// The Door tool's inspector: like the Wall tool, the panel just teaches the
+// gestures — a Door is one amber segment with a hinge, nothing to configure.
+function doorBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">Drag a Door across a doorway gap. New Doors are <b>Closed</b> — they block placed Lights like a wall; open one and light floods through on both screens.</p>
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'Press, drag, release to place one — its ends snap to wall corners and open wall ends, so it plugs a gap exactly (hold <b>Shift</b> for the Grid). <b>Double-click</b> a Door to open or close it; single clicks only select. <b>Esc</b> cancels a drag.'
+          : 'Add a background first — doors are placed on the map.'
+      }</p>
+    </div>`;
+}
+
+// The header chip's flip — the same object/update the stage's double-click
+// sends, so the two stay in sync by construction. Locked is deliberately no
+// bar here: it pins the Door's geometry, not its hinge (a locked Door still
+// opens — like a locked Light still douses), and the stage's own dblclick is
+// disarmed on locked Doors by the hit-stroke CSS anyway.
+inspectorEl.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-door-toggle]');
+  if (!chip) return;
+  const o = findObject(chip.dataset.doorToggle);
+  if (o?.type === 'door') sendObject({ type: 'object/update', objectId: o.id, patch: { open: !o.open } });
+});
 
 // The Wall tool's inspector: nothing to configure — a Wall is bare geometry in
 // the one wall colour (ADR-0010), so like Ping the panel just teaches the
@@ -1406,11 +1495,14 @@ function objectRowHtml({ entry }, scene, campaign) {
             ? `<span class="obj-glyph" aria-hidden="true">${ICON_FLAME}</span>`
             : o.type === 'wall'
               ? `<span class="obj-glyph" aria-hidden="true">${ICON_WALL}</span>`
-              : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+              : o.type === 'door'
+                ? `<span class="obj-glyph" aria-hidden="true">${ICON_DOOR}</span>`
+                : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
   // A Wall has no Shared axis (ADR-0010), so its row carries no share button —
   // there is nothing to flip, and a dead "DM-only" chip would misread as state.
+  // A Door is the same kind of thing (ticket 05).
   const share =
-    o.type === 'wall'
+    o.type === 'wall' || o.type === 'door'
       ? ''
       : `<button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
@@ -1504,13 +1596,16 @@ function multiSelectionBody(picked) {
               ? 'drawings'
               : sameType === 'wall'
                 ? 'walls'
-                : 'measurements'
+                : sameType === 'door'
+                  ? 'doors'
+                  : 'measurements'
       }`
     : `${picked.length} objects`;
   const allVisible = picked.every((o) => o.visible !== false);
-  // Walls carry no Shared axis (ADR-0010): the share flip reads and drives
-  // only the members that have one, and an all-wall pick shows no button.
-  const shareable = picked.filter((o) => o.type !== 'wall');
+  // Walls and Doors carry no Shared axis (ADR-0010): the share flip reads and
+  // drives only the members that have one, and a pick of only walls/doors
+  // shows no button.
+  const shareable = picked.filter((o) => o.type !== 'wall' && o.type !== 'door');
   const allShared = shareable.length > 0 && shareable.every((o) => o.shared);
   const allLocked = picked.every((o) => o.locked);
   const measures = sameType === 'measurement';
@@ -1577,7 +1672,7 @@ inspectorEl.addEventListener('click', (e) => {
     const value = btn.dataset.value === 'true';
     const msg = { visible: 'object/set-visible', shared: 'object/set-shared', locked: 'object/set-lock' }[action];
     for (const o of picked) {
-      if (action === 'shared' && o.type === 'wall') continue; // no Shared axis to flip (ADR-0010)
+      if (action === 'shared' && (o.type === 'wall' || o.type === 'door')) continue; // no Shared axis to flip (ADR-0010)
       const current = action === 'visible' ? o.visible !== false : action === 'shared' ? o.shared === true : o.locked === true;
       if (current !== value) sendObject({ type: msg, objectId: o.id, [action]: value });
     }
@@ -1828,6 +1923,11 @@ const ICON_FLAME =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>';
 // The Wall tool wears the same brickwork as a Wall's list row (ICON_WALL,
 // declared with the row icons above).
+// A closed door in its frame for the Door tool and a Door's list row — the
+// lintel line and handle dot keep it unmistakably a door next to the wall's
+// brickwork.
+const ICON_DOOR =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 20V6a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v14"/><path d="M2 20h20"/><path d="M14 12v.01"/></svg>';
 // Select is a real tab, first in the rail: the neutral pointer the bar returns to
 // when the active tool is clicked again (or V is pressed). At rest its lit tab is
 // the "you are here" — the bar always shows exactly one active tool.
@@ -1849,6 +1949,9 @@ const TOOLS = [
   // Wall keeps its own group beside Light — the two halves of the lighting
   // story: trace a light-blocking chain click by click (ADR-0010, ticket 03).
   { id: 'wall', label: 'Wall', key: 'W', icon: ICON_WALL, group: 'wall' },
+  // Door shares the Wall group — the wall that opens (ticket 05): drag one
+  // across a doorway gap, double-click to swing it.
+  { id: 'door', label: 'Door', key: 'E', icon: ICON_DOOR, group: 'wall' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -1880,6 +1983,9 @@ const isLightTool = () => activeTool === 'light';
 // The Wall tool: trace a light-blocking chain on the map, click by click
 // (ADR-0010, ticket 03).
 const isWallTool = () => activeTool === 'wall';
+// The Door tool: press-drag-release a free-standing Door across a gap
+// (ticket 05); it picks its own kind, the Light-tool rule.
+const isDoorTool = () => activeTool === 'door';
 // The Select tool is the neutral pointer: it picks/moves Overlays and Measurements
 // on the map (the old Overlays tool collapsed into it — adding an image is an
 // upload action on the object list now, not a persistent mode).
@@ -1942,6 +2048,8 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     drawPass = null; // switching tools ends the drawing pass (ticket 05)
     wallDraw = null; // an in-progress wall trace cancels, uncommitted (ticket 03)
     wallHover = null;
+    doorDraw = null; // an in-progress door drag cancels too (ticket 05)
+    doorHover = null;
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
@@ -3890,6 +3998,27 @@ stageEl.addEventListener('pointerdown', (e) => {
     beginWallLinePress(e, hit, { canEdit: wasPicked });
     return;
   }
+  // A quick second press on a Door flips it Open/Closed — whatever the
+  // selection looks like (the spec's double-click carries no single-pick
+  // qualifier), so it's checked before the routing below: a Door riding a
+  // multi-pick toggles instead of silently arming a group move.
+  if (hit.type === 'door' && isDoorDoublePress(e, hit)) {
+    sendObject({ type: 'object/update', objectId: hit.id, patch: { open: !hit.open } });
+    return;
+  }
+  // A Door alone: the press picks it and, unlike a Wall, dragging its line
+  // moves the whole Door (both points together, ticket 05). A still release
+  // is just the pick — toggling takes the second press of a quick double, so
+  // a single click can never swing it.
+  if (hit.type === 'door' && (!selection.has(hit.id) || selection.size === 1)) {
+    if (!(!cameraSelected && singleSelected()?.id === hit.id)) {
+      selectOnly(hit.id);
+      renderStage();
+      renderInspector();
+    }
+    beginDoorLinePress(e, hit);
+    return;
+  }
   if (!selection.has(hit.id) || cameraSelected) {
     selectOnly(hit.id);
     renderStage();
@@ -3991,8 +4120,10 @@ function beginDrawingScale(e, rect, scene, dObj, handle) {
 function beginGroupMove(e, scene) {
   // A Wall never moves as a unit (user ruling, ticket 08) — not by body drag,
   // not riding a group. It stays in the selection for bulk delete/hide/lock;
-  // a group drag just leaves its points where they stand.
-  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall');
+  // a group drag just leaves its points where they stand. A Door sits out the
+  // group ride the same way (ticket 05): it moves whole, but only by its own
+  // line drag — welded ends must not silently tear off a wall in a bulk move.
+  const movable = selectedObjects().filter((o) => !o.locked && o.type !== 'wall' && o.type !== 'door');
   if (!movable.length) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const sel = (cls, id) => stageEl.querySelector(`${cls}[data-overlay="${cssId(id)}"]`);
@@ -4401,7 +4532,7 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool()) && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool() || isDoorTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
@@ -4739,9 +4870,13 @@ function paintMeasureObject(id, m) {
 function objectAtPoint(clientX, clientY) {
   const scene = editingScene()?.scene;
   for (const el of document.elementsFromPoint(clientX, clientY)) {
-    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id], [data-wall-id]');
+    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id], [data-wall-id], [data-door-id]');
     const id =
-      tagged?.dataset.measureId || tagged?.dataset.textId || tagged?.dataset.drawingId || tagged?.dataset.wallId;
+      tagged?.dataset.measureId ||
+      tagged?.dataset.textId ||
+      tagged?.dataset.drawingId ||
+      tagged?.dataset.wallId ||
+      tagged?.dataset.doorId;
     if (!id) continue;
     const o = sceneObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
     if (o && !o.locked) return o;
@@ -5825,15 +5960,18 @@ function beginWallLinePress(e, wall, { canEdit }) {
 
 // A press on a vertex grip arms the other half: drag moves the corner, a tap
 // deletes it. Grips only exist on the single unlocked pick, so the guards are
-// belt-and-braces against a stale layer.
+// belt-and-braces against a stale layer. A Door's endpoint grips ride the
+// same gesture (ticket 05): the drag re-aims an end (weld and Shift-grid
+// included), and a tap deletes nothing — the pure core refuses below two
+// points, exactly the floor a Door lives at.
 stageEl.addEventListener('pointerdown', (e) => {
-  if (!(isSelectTool() || isWallTool()) || isPanGesture(e) || e.button !== 0) return;
+  if (!(isSelectTool() || isWallTool() || isDoorTool()) || isPanGesture(e) || e.button !== 0) return;
   const grip = e.target.closest('[data-wall-vertex]');
   if (!grip) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
   const o = singleSelected();
-  if (!canvas || !scene?.background || o?.type !== 'wall' || o.locked) return;
+  if (!canvas || !scene?.background || (o?.type !== 'wall' && o?.type !== 'door') || o.locked) return;
   e.preventDefault();
   wallEdit = {
     kind: 'vertex',
@@ -5861,6 +5999,27 @@ function onWallEditMove(e) {
   // a tap. Once past it, the gesture is a drag for good.
   if (!d.moved && Math.hypot(e.clientX - d.startX, e.clientY - d.startY) <= WALL_TAP_PX) return;
   d.moved = true;
+  // A Door's line drag moves the whole Door (ticket 05) — the one chain that
+  // does move as a unit, because a Door is a placed prop, not traced
+  // structure. Both points ride the same Scene-Space delta from the pristine
+  // start geometry; Shift lands the first end on the Grid and the other
+  // keeps its offset, so the Door's length and angle never drift mid-drag.
+  if (d.kind === 'door-body') {
+    let dx = (e.clientX - d.startX) * (d.scene.w / d.rect.width);
+    let dy = (e.clientY - d.startY) * (d.scene.h / d.rect.height);
+    if (e.shiftKey) {
+      const lead = d.w.points[0];
+      const snapped = snapPointToGrid(d.grid, { x: lead.x + dx, y: lead.y + dy }, snapFraction);
+      dx = snapped.x - lead.x;
+      dy = snapped.y - lead.y;
+    }
+    const points = d.w.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+    d.live = { ...d.w, points };
+    d.patch = { points };
+    paintWallObject(d.id, d.live);
+    scheduleWallEditSend();
+    return;
+  }
   // Dragging the line goes nowhere — a Wall never moves as a unit (ticket
   // 08); the movement only cancels the tap on release.
   if (d.kind !== 'vertex') return;
@@ -5921,6 +6080,171 @@ function onWallEditUp() {
   render();
 }
 
+// --- doors (ticket 05) -------------------------------------------------------
+
+// The Door tool: press-drag-release one free-standing amber segment across a
+// doorway gap (the Measurement idiom for two-point shapes). Both ends resolve
+// through the wall trace's snap cascade — open wall end → any wall or door
+// vertex → Shift grid → raw (resolveWallPoint, whose mid-trace branches are
+// dormant here since wallDraw is null) — so a Door plugs a gap exactly.
+// Toggling Open/Closed is the double-click's job alone (plus the header
+// chip): a single click only selects, so a misclick can never swing a door.
+let doorDraw = null; // { sceneId, a, b } while a Door is being press-dragged
+let doorHover = null; // { p, snap } — the resolved cursor, for the snap ring
+
+function paintDoorPreview() {
+  const layer = stageEl.querySelector('[data-door-preview]');
+  const bg = editingScene()?.scene.background;
+  if (layer && bg) layer.innerHTML = doorPreviewContent(bg);
+}
+
+// The snap ring follows the bare pointer — no button held (the wall-hover
+// idiom). Mid-drag the window move handler paints instead.
+stageEl.addEventListener('pointermove', (e) => {
+  if (!isDoorTool() || doorDraw) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  const inside =
+    e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  doorHover = inside ? resolveWallPoint(e, rect, scene) : null;
+  paintDoorPreview();
+});
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isDoorTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a draw
+  if (e.target.closest('[data-wall-vertex]')) return; // a grip press is the endpoint gesture's
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places
+  }
+  e.preventDefault();
+  // A press on an existing Door's line picks it for moving — the Door tool
+  // picks its own kind, the Light-tool rule. Walls stay inert chrome here
+  // (their hit strokes are unarmed under this tool's CSS).
+  const lineEl = e.target.closest('[data-door-id]');
+  const door = lineEl && sceneDoors(scene).find((o) => o.id === lineEl.dataset.doorId);
+  if (door && !door.locked) {
+    doorHover = null;
+    paintDoorPreview();
+    if (isDoorDoublePress(e, door)) {
+      sendObject({ type: 'object/update', objectId: door.id, patch: { open: !door.open } });
+      return;
+    }
+    if (singleSelected()?.id !== door.id) {
+      selectOnly(door.id);
+      renderStage();
+      renderInspector();
+    }
+    beginDoorLinePress(e, door);
+    return;
+  }
+  if (selection.size) {
+    // Drawing on the open map drops a stale pick — the grips go with it.
+    clearSelection();
+    renderStage();
+    renderInspector();
+  }
+  const hit = resolveWallPoint(e, rect, scene);
+  doorDraw = { sceneId: scene.id, a: hit.p, b: null };
+  doorHover = hit;
+  paintDoorPreview();
+  window.addEventListener('pointermove', onDoorDrawMove);
+  window.addEventListener('pointerup', onDoorDrawUp, { once: true });
+});
+
+// The dragged end resolves through the same snap cascade per event, against
+// the live canvas rect (the measure-rects-after-render rule) — never
+// pointer-captured, so an echo's re-render mid-drag can't strand the gesture.
+function onDoorDrawMove(e) {
+  const d = doorDraw;
+  if (!d) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background || scene.id !== d.sceneId) return;
+  const hit = resolveWallPoint(e, canvas.getBoundingClientRect(), scene);
+  d.b = hit.p;
+  doorHover = hit;
+  paintDoorPreview();
+}
+
+// Commit on release. Born Closed — the store's gate defaults `open` false, so
+// the placed Door seals its gap the moment the echo lands. A zero-length draw
+// (a click that never moved, or both ends snapped to the same corner) commits
+// nothing, the Measurement rule.
+function onDoorDrawUp() {
+  window.removeEventListener('pointermove', onDoorDrawMove);
+  const d = doorDraw;
+  doorDraw = null;
+  doorHover = null;
+  const scene = editingScene()?.scene;
+  if (d?.b && Math.hypot(d.b.x - d.a.x, d.b.y - d.a.y) > 0 && scene && scene.id === d.sceneId) {
+    sendObject({ type: 'object/add', object: { type: 'door', points: [d.a, d.b] } });
+  }
+  render();
+}
+
+// Escape cancels an in-progress placement, dropping the preview uncommitted.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && doorDraw) {
+    window.removeEventListener('pointermove', onDoorDrawMove);
+    doorDraw = null;
+    doorHover = null;
+    render();
+  }
+});
+
+// Arm the line press on `door` (Select or Door tool): movement past the tap
+// threshold drags the whole Door — the wallEdit gesture's door-body kind — and
+// a still release is just the pick. Never pointer-captured (the Light-drag
+// rule); the window listeners track.
+function beginDoorLinePress(e, door) {
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  wallEdit = {
+    kind: 'door-body',
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect: canvas.getBoundingClientRect(),
+    id: door.id,
+    w: { ...door },
+    startX: e.clientX,
+    startY: e.clientY,
+    moved: false,
+    live: null,
+    patch: null,
+  };
+  window.addEventListener('pointermove', onWallEditMove);
+  window.addEventListener('pointerup', onWallEditUp, { once: true });
+}
+
+// Double-click swings the Door — the one stage gesture that flips Open/Closed
+// (single clicks only select, so a slip can never unseal a room). The flip is
+// the same object/update the header chip sends, so the two can never drift.
+// Detected by hand in the press handlers (the isTextDoublePress idiom), NOT
+// via the native dblclick event: the first press's tap ends in a render(),
+// which rebuilds the door's path element mid-double — the browser then sees
+// two clicks on two different elements and never fires dblclick at all.
+let lastDoorPress = { id: null, time: 0, x: 0, y: 0 };
+function isDoorDoublePress(e, door) {
+  const again =
+    lastDoorPress.id === door.id &&
+    e.timeStamp - lastDoorPress.time < 450 &&
+    Math.hypot(e.clientX - lastDoorPress.x, e.clientY - lastDoorPress.y) < 6;
+  lastDoorPress = again
+    ? { id: null, time: 0, x: 0, y: 0 }
+    : { id: door.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
+  return again;
+}
+
 let wallEditSendScheduled = false; // rAF-coalesced send, at most one per frame
 function scheduleWallEditSend() {
   if (wallEditSendScheduled) return;
@@ -5933,13 +6257,15 @@ function scheduleWallEditSend() {
   });
 }
 
-// Repaint one Wall in place mid-drag — its two SVG paths (line and hit
-// stroke), its vertex grips, and the light its chain blocks, with the patched
-// geometry substituted into the blocker set (the paintLightChrome idiom).
-// renderStage bows out while wallEdit / objDrag is set, so nothing here is
-// rebuilt under the pointer.
+// Repaint one Wall (or Door — same layer, same gesture, ticket 05) in place
+// mid-drag — its two SVG paths (line and hit stroke), its vertex grips, and
+// the light its chain blocks, with the patched geometry substituted into the
+// blocker set (the paintLightChrome idiom). renderStage bows out while
+// wallEdit / objDrag is set, so nothing here is rebuilt under the pointer.
 function paintWallObject(id, w) {
-  const g = stageEl.querySelector(`[data-wall-layer] [data-wall-id="${cssId(id)}"]`);
+  const g = stageEl.querySelector(
+    `[data-wall-layer] [data-wall-id="${cssId(id)}"], [data-wall-layer] [data-door-id="${cssId(id)}"]`,
+  );
   const s = normalizeWall(w);
   const d = wallPathD(s);
   if (g && d) {

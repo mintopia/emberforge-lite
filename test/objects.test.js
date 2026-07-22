@@ -104,7 +104,7 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door']);
 });
 
 test('a wall Object carries no shared axis at all — the gate strips one (ADR-0010)', () => {
@@ -126,6 +126,26 @@ test('a wall Object carries no shared axis at all — the gate strips one (ADR-0
     closed: true,
   });
   assert.equal('shared' in w, false, 'not shared:false — the field is absent');
+});
+
+test('a door Object carries no shared axis either, and is born Closed (ticket 05)', () => {
+  const d = normalizeObject({
+    id: 'd1',
+    type: 'door',
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }],
+    shared: true, // a stray message says Shared — the axis doesn't exist for doors
+  });
+  assert.deepEqual(d, {
+    id: 'd1',
+    type: 'door',
+    name: '',
+    visible: true,
+    locked: false,
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }],
+    open: false,
+  });
+  assert.equal('shared' in d, false, 'not shared:false — the field is absent');
+  assert.equal(normalizeObject({ type: 'door', points: [], open: true }).open, true);
 });
 
 test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {

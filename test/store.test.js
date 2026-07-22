@@ -1385,6 +1385,88 @@ test('the common axes and list plumbing treat a Wall like any Object — minus s
   assert.equal(objectsOf(removed).length, 0);
 });
 
+// --- Doors (ADR-0010, ticket 05) ---------------------------------------------
+
+const DOOR_POINTS = [
+  { x: 100, y: 0 },
+  { x: 100, y: 80 },
+];
+
+function addDoor(store, sceneId, d = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'door', points: DOOR_POINTS, ...d },
+  });
+}
+
+test('an added Door persists born Closed, with no shared axis at all', () => {
+  const store = storeWithBackground();
+  const state = addDoor(store, 'id2', { shared: true, open: 'yes' }); // stray fields ride in…
+  const door = objectsOf(state)[0];
+  assert.equal(door.type, 'door');
+  assert.deepEqual(door.points, DOOR_POINTS);
+  assert.equal(door.open, false, '…and a Door is born Closed whatever the junk says');
+  assert.equal(door.visible, true);
+  assert.equal(door.locked, false);
+  assert.equal('shared' in door, false, '…and the normalizer strips shared (ADR-0010)');
+});
+
+test('a Door needs exactly two good points: fewer refuse, extras trim, junk drops', () => {
+  const store = storeWithBackground();
+  assert.equal(addDoor(store, 'id2', { points: [{ x: 1, y: 1 }] }), null);
+  assert.equal(addDoor(store, 'id2', { points: 'gap' }), null);
+  assert.equal(
+    addDoor(store, 'id2', { points: [{ x: 0, y: 0 }, { x: NaN, y: 2 }] }),
+    null,
+    'a junk point drops and the segment falls below two',
+  );
+  const trimmed = addDoor(store, 'id2', { points: [...DOOR_POINTS, { x: 500, y: 500 }] });
+  assert.deepEqual(objectsOf(trimmed)[0].points, DOOR_POINTS, 'a third point trims away');
+});
+
+test('object/update toggles a Door open and repositions it; shapeless patches refuse', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addDoor(store, 'id2'))[0].id;
+
+  const opened = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { open: true } });
+  assert.equal(objectsOf(opened)[0].open, true);
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { open: true } }), null, 're-opening changes nothing');
+  const shut = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { open: false } });
+  assert.equal(objectsOf(shut)[0].open, false);
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { open: 'yes' } }), null, 'a non-boolean never lands');
+
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { points: [{ x: 10, y: 10 }, { x: 10, y: 90 }] },
+  });
+  assert.deepEqual(objectsOf(moved)[0].points, [{ x: 10, y: 10 }, { x: 10, y: 90 }]);
+  // A patch may not collapse the Door below its two points (no undo exists).
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { points: [{ x: 1, y: 1 }] } }), null);
+});
+
+test('object/set-shared on a Door is a no-op — the axis does not exist', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addDoor(store, 'id2'))[0].id;
+  assert.equal(store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: true }), null);
+  assert.equal('shared' in objectsOf(store.getState())[0], false, 'nothing landed');
+});
+
+test('the common axes and list plumbing treat a Door like any Object — minus shared', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addDoor(store, 'id2'))[0].id;
+  const hidden = store.apply({ type: 'object/set-visible', id: 'id2', objectId: id, visible: false });
+  assert.equal(objectsOf(hidden)[0].visible, false);
+  const locked = store.apply({ type: 'object/set-lock', id: 'id2', objectId: id, locked: true });
+  assert.equal(objectsOf(locked)[0].locked, true);
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'Keep gate' });
+  assert.equal(objectsOf(named)[0].name, 'Keep gate');
+  const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });
+  assert.equal(objectsOf(removed).length, 0);
+});
+
 test('a hand-edited save with shared on a Wall loses it on load (migration re-normalises)', () => {
   const store = seededStore({
     campaigns: [
