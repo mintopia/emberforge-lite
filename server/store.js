@@ -157,6 +157,26 @@ function locateObject(objects, id) {
   return null;
 }
 
+// Drop every id in `movingIds` out of the stack in one pass — from its
+// top-level slot and from every Group's children alike — returning a new array
+// with the survivors in place (a re-normalised Group when a member left). The
+// batch counterpart to locateObject().apply(null): the multi-select move lifts
+// the whole selection out before splicing the block back in at the drop.
+function liftObjects(objects, movingIds) {
+  const list = objects ?? [];
+  const out = [];
+  for (const o of list) {
+    if (movingIds.has(o.id)) continue;
+    if (o && o.type === 'group' && Array.isArray(o.children) && o.children.some((c) => movingIds.has(c.id))) {
+      const children = o.children.filter((c) => !movingIds.has(c.id));
+      out.push(normalizeObject({ ...o, children }));
+    } else {
+      out.push(o);
+    }
+  }
+  return out;
+}
+
 // Move the item with `id` to `toIndex` within `list`, returning a new array —
 // or null if the item is missing or already sits at that position (a no-op the
 // caller reports as "nothing changed").
@@ -822,21 +842,35 @@ export class Store {
       }
 
       case 'object/move': {
-        // Relocate an Object across the two stacks the list drag spans (ADR-0011):
-        // out of wherever it lives now (a top-level slot or some Group's children)
-        // and into a new home — the main stack when `toGroupId` is null, or a
-        // Group's children when it names one. This is the one splice-between-two-
-        // stacks move drag-in / drag-out / child-reorder all funnel through;
-        // `object/reorder` still owns a pure top-level shuffle.
+        // Relocate one or a whole selection of Objects across the two stacks the
+        // list drag spans (ADR-0011): out of wherever each lives now (a top-level
+        // slot or some Group's children) and into a new home — the main stack when
+        // `toGroupId` is null, or a Group's children when it names one. This is the
+        // one splice-between-two-stacks move drag-in / drag-out / child-reorder all
+        // funnel through; `object/reorder` still owns a pure top-level shuffle.
+        //
+        // `objectIds` (a multi-select drag) moves the set as one contiguous block,
+        // spliced in array order at the destination; the client sends them in
+        // stack order (back→front), so the selection's on-screen z-order survives
+        // the move. `objectId` is the one-id path. A Group in the batch, or Fog
+        // anywhere, refuses the *whole* move into a Group — the drop snaps back
+        // rather than land part of the selection wrong.
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
         const objects = found.scene.objects ?? [];
-        // Fog is a layer, never an Object — it re-orders (object/reorder) but is
-        // never picked up into a Group or moved by this command.
-        if (message.objectId === FOG_LAYER_ID) return null;
-        const located = locateObject(objects, message.objectId);
-        if (!located) return null;
-        const moving = located.object;
+        const ids = Array.isArray(message.objectIds) ? message.objectIds : [message.objectId];
+        // Resolve each id to its live Object, in the order given, skipping unknowns
+        // and Fog (a layer, never an Object — it re-orders but never joins a move).
+        const moving = [];
+        const movingIds = new Set();
+        for (const id of ids) {
+          if (id === FOG_LAYER_ID || movingIds.has(id)) return null; // Fog can't move; a dup id is malformed
+          const located = locateObject(objects, id);
+          if (!located) continue;
+          movingIds.add(id);
+          moving.push(located.object);
+        }
+        if (moving.length === 0) return null;
         // The destination Group, or null for the main stack. A non-Group target,
         // or a Group that no longer exists, is nothing.
         const toGroupId = message.toGroupId ?? null;
@@ -845,25 +879,27 @@ export class Store {
           if (!dest || dest.type !== 'group') return null;
           // One level only: a Group never nests inside a Group (ADR-0011). (Fog
           // and the Camera are already refused — Fog above, a Camera isn't in the
-          // stack.)
-          if (moving.type === 'group') return null;
+          // stack.) One bad member refuses the whole block.
+          if (moving.some((o) => o.type === 'group')) return null;
         }
         const toIndex = message.toIndex | 0;
-        // Lift the moving Object out first, then insert it into the destination —
-        // computed on the lifted stack so the drop index counts the Object's own
-        // slot as already gone (the flat-list drop measures it that way).
-        const lifted = located.apply(null);
+        // Lift the whole moving set out first, then insert it as a block at the
+        // destination — computed on the lifted stack so the drop index counts the
+        // moved Objects' own slots as already gone (the flat-list drop measures it
+        // that way). Lifting drops every moving id from its top-level slot and
+        // from every Group's children in one pass.
+        const lifted = liftObjects(objects, movingIds);
         let nextObjects;
         if (toGroupId === null) {
           const at = Math.max(0, Math.min(lifted.length, toIndex));
-          nextObjects = [...lifted.slice(0, at), moving, ...lifted.slice(at)];
+          nextObjects = [...lifted.slice(0, at), ...moving, ...lifted.slice(at)];
         } else {
           const gi = lifted.findIndex((o) => o.id === toGroupId);
-          if (gi === -1) return null; // the Group was the thing lifted — nothing to drop into
+          if (gi === -1) return null; // the Group was itself in the lifted set — nothing to drop into
           const g = lifted[gi];
           const kids = (g.children ?? []).slice();
           const at = Math.max(0, Math.min(kids.length, toIndex));
-          kids.splice(at, 0, moving);
+          kids.splice(at, 0, ...moving);
           const out = lifted.slice();
           out[gi] = normalizeObject({ ...g, children: kids });
           nextObjects = out;

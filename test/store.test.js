@@ -1031,6 +1031,76 @@ test('object/move is a no-op on a missing object, a non-Group target, or an unch
   assert.equal(store.apply({ type: 'object/move', id: 'id2', objectId: m1, toGroupId: gid, toIndex: 0 }), null);
 });
 
+// --- object/move with a set of ids (the multi-select list drag) --------------
+
+test('object/move drags a whole selection into a Group as one contiguous block', () => {
+  // Loose stack back→front: [a, b, G]. Drag {a, b} into G at child index 1.
+  const { store, a, b, gid } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectIds: [b, a], toGroupId: gid, toIndex: 1 });
+  const objects = objectsOf(state);
+  assert.equal(objects.some((o) => o.id === a || o.id === b), false, 'both left the main stack');
+  const g = objects.find((o) => o.id === gid);
+  // The block lands at the drop index in the given order: [m1, b, a, m2].
+  assert.deepEqual(g.children.map((c) => c.id), ['seed-m1', b, a, 'seed-m2']);
+});
+
+test('object/move drags a whole selection out to the main stack, preserving its order', () => {
+  // Move both Group members out to the front of the main stack, in list order.
+  const { store, m1, m2, gid } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectIds: [m1, m2], toGroupId: null, toIndex: 0 });
+  const objects = objectsOf(state);
+  assert.deepEqual([objects[0].id, objects[1].id], [m1, m2], 'the block spliced in at the drop index in order');
+  const g = objects.find((o) => o.id === gid);
+  assert.equal(g.children.length, 0, 'the Group emptied');
+});
+
+test('object/move with a set refuses the whole batch when any member cannot land', () => {
+  const { store, gid, a, b } = sceneWithGroupAndLoose();
+  // A second Group can't nest — a batch naming it into another Group is refused whole.
+  store.apply({ type: 'object/group', id: 'id2', objectIds: [a, b] });
+  const g2 = objectsOf(store.getState()).find((o) => o.type === 'group' && o.id !== gid);
+  const before = objectsOf(store.getState());
+  assert.equal(
+    store.apply({ type: 'object/move', id: 'id2', objectIds: [g2.id], toGroupId: gid, toIndex: 0 }),
+    null,
+    'a Group in the batch refuses the move into a Group',
+  );
+  // Fog can never enter a Group, even alongside movable ids.
+  const m1 = objectsOf(store.getState()).find((o) => o.id === gid).children[0].id;
+  assert.equal(
+    store.apply({ type: 'object/move', id: 'id2', objectIds: [m1, 'fog'], toGroupId: gid, toIndex: 0 }),
+    null,
+    'Fog in the batch refuses the move into a Group',
+  );
+  assert.deepEqual(objectsOf(store.getState()), before, 'nothing changed');
+});
+
+test('object/move with a set is a no-op when the block already sits at the drop', () => {
+  const { store, gid, m1, m2 } = sceneWithGroupAndLoose();
+  // m1, m2 are already the Group's children 0,1 in that order; moving them there changes nothing.
+  assert.equal(store.apply({ type: 'object/move', id: 'id2', objectIds: [m1, m2], toGroupId: gid, toIndex: 0 }), null);
+});
+
+test('object/move with a set ignores unknown ids but still moves the rest', () => {
+  const { store, a, gid } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectIds: ['ghost', a], toGroupId: gid, toIndex: 0 });
+  assert.ok(state, 'the move applied for the real id');
+  const g = objectsOf(state).find((o) => o.id === gid);
+  assert.equal(g.children[0].id, a, 'the known id landed; the ghost was dropped');
+});
+
+test('object/move with a set keeps the block’s relative z-order when it lands', () => {
+  // Loose stack back→front: [a, b, G]. a sits below b (b nearer the front).
+  // Move {a, b} — passed in stack order [a, b] — to the very back (toIndex 0).
+  // Their relative order must survive: a still below b.
+  const { store, a, b } = sceneWithGroupAndLoose();
+  const state = store.apply({ type: 'object/move', id: 'id2', objectIds: [a, b], toGroupId: null, toIndex: 0 });
+  const ids = objectsOf(state).map((o) => o.id);
+  assert.ok(ids.indexOf(a) < ids.indexOf(b), 'a stayed below b in the stack');
+  assert.equal(ids.indexOf(a), 0, 'the block landed at the back');
+  assert.equal(ids.indexOf(b), 1);
+});
+
 test('object/set-visible flips a grouped member’s own flag (child-row buttons)', () => {
   const store = storeWithBackground();
   const added = store.apply({

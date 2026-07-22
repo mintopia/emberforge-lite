@@ -1890,17 +1890,48 @@ function objectRowBody(o, scene, campaign, child) {
 function wireObjectListReorder() {
   const list = inspectorEl.querySelector('[data-obj-list]');
   if (!list) return;
-  enableReorder(list, '.obj-row[draggable]', 'objId', (id, rowIndex) => {
-    const objects = sceneObjects(editingScene()?.scene);
-    const target = objectListDropTarget(objects, collapsedGroups, id, rowIndex);
-    if (!target) return; // an illegal drop (a Group into a Group, Fog into a Group)
-    if ('reorder' in target) {
-      sendObject({ type: 'object/reorder', objectId: id, toIndex: target.reorder });
-    } else {
-      sendObject({ type: 'object/move', objectId: id, toGroupId: target.toGroupId, toIndex: target.toIndex });
-    }
-  });
+  enableReorder(
+    list,
+    '.obj-row[draggable]',
+    'objId',
+    (id, rowIndex, block) => {
+      const objects = sceneObjects(editingScene()?.scene);
+      // `block` is the grabbed row plus its companions (list order). A grab on a
+      // multi-selected row drags the whole selection as one; a grab elsewhere is
+      // the one row. The resolver measures with every block row lifted out.
+      const dragging = block && block.length > 1 ? block : id;
+      const target = objectListDropTarget(objects, collapsedGroups, dragging, rowIndex);
+      if (!target) return; // an illegal drop (a Group into a Group, Fog into a Group)
+      if ('reorder' in target) {
+        sendObject({ type: 'object/reorder', objectId: id, toIndex: target.reorder });
+      } else if (block && block.length > 1) {
+        sendObject({ type: 'object/move', objectIds: block, toGroupId: target.toGroupId, toIndex: target.toIndex });
+      } else {
+        sendObject({ type: 'object/move', objectId: id, toGroupId: target.toGroupId, toIndex: target.toIndex });
+      }
+    },
+    listDragCompanions,
+  );
   wireCollapsedGroupDrops(list);
+}
+
+// The rows that ride along when a list drag grabs `id`: when the grabbed row is
+// part of a multi-selection, the whole selection moves together and keeps its
+// relative order. The block is returned in *stack* order (back→front) — the
+// order object/move splices it in, which is what keeps the on-screen z-order of
+// the selection intact (the list is the stack reversed, so display order alone
+// would flip the block). A grab on an unselected row, or a lone selection, drags
+// just that row (today's behaviour). A Group-row grab (selectedGroupId) is a
+// single unit move — never a member-selection block.
+function listDragCompanions(id) {
+  if (!selection.has(id) || selection.size < 2) return [id];
+  const objects = sceneObjects(editingScene()?.scene);
+  const ids = [];
+  for (const o of objects) {
+    if (selection.has(o.id)) ids.push(o.id);
+    if (o.type === 'group') for (const c of o.children ?? []) if (selection.has(c.id)) ids.push(c.id);
+  }
+  return ids;
 }
 
 // A collapsed Group's row is itself a drop target (ticket 06): with no child
@@ -1912,10 +1943,19 @@ function wireObjectListReorder() {
 function wireCollapsedGroupDrops(list) {
   for (const row of list.querySelectorAll('[data-group-drop]')) {
     const gid = row.dataset.groupDrop;
+    // The block that would land here: the whole multi-selection (list drag) or the
+    // one grabbed row. A block holding a Group, Fog, or the target Group itself
+    // can't land inside — one bad member refuses the whole drop.
+    const blockOf = () => (dragged?.block?.length ? dragged.block : dragged ? [dragged.id] : []);
+    const legal = () => {
+      const block = blockOf();
+      if (!dragged || dragged.container !== list || block.includes(gid) || block.length === 0) return null;
+      const objs = block.map((id) => findAnyObject(id));
+      if (objs.some((o) => !o || o.type === 'group' || isFogLayer(o))) return null;
+      return block;
+    };
     row.addEventListener('dragover', (e) => {
-      if (!dragged || dragged.container !== list || dragged.id === gid) return;
-      const drag = findAnyObject(dragged.id);
-      if (!drag || drag.type === 'group' || isFogLayer(drag)) return;
+      if (!legal()) return;
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = 'move';
@@ -1924,12 +1964,12 @@ function wireCollapsedGroupDrops(list) {
     row.addEventListener('dragleave', () => row.classList.remove('is-drop-into'));
     row.addEventListener('drop', (e) => {
       row.classList.remove('is-drop-into');
-      if (!dragged || dragged.container !== list || dragged.id === gid) return;
-      const drag = findAnyObject(dragged.id);
-      if (!drag || drag.type === 'group' || isFogLayer(drag)) return;
+      const block = legal();
+      if (!block) return;
       e.preventDefault();
       e.stopPropagation();
-      sendObject({ type: 'object/move', objectId: dragged.id, toGroupId: gid, toIndex: 0 });
+      if (block.length > 1) sendObject({ type: 'object/move', objectIds: block, toGroupId: gid, toIndex: 0 });
+      else sendObject({ type: 'object/move', objectId: block[0], toGroupId: gid, toIndex: 0 });
     });
   }
 }
@@ -6405,7 +6445,11 @@ function wireDragAndDrop() {
 // `idAttr` is the dataset key holding the row's id ('id' for scenes, 'campaign'
 // for campaigns). onDrop(id, toIndex) receives the dragged id and its target
 // index among its siblings — exactly the store's reorder semantics.
-function enableReorder(container, itemSelector, idAttr, onDrop) {
+// `companions(id)` (optional) returns the other row ids that move together with
+// the grabbed one — a multi-select list drag. They're marked `dragging` too so
+// the insertion index is measured with the whole block lifted out, and the ids
+// ride along to onDrop as its third argument.
+function enableReorder(container, itemSelector, idAttr, onDrop, companions = null) {
   const rows = () => [...container.children].filter((el) => el.matches?.(itemSelector));
 
   // Where a drop at `clientY` would land among the non-dragged rows: the index
@@ -6439,12 +6483,18 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
   for (const el of rows()) {
     el.addEventListener('dragstart', (e) => {
       e.stopPropagation(); // don't also start a drag in the outer campaign scope
-      dragged = { id: el.dataset[idAttr], container };
-      el.classList.add('dragging');
+      const id = el.dataset[idAttr];
+      // A multi-select drag carries the whole block `companions(id)` returns —
+      // already in the order the drop should splice it (the grabbed row sits in
+      // its own place in that order, not forced to the front). Mark every block
+      // row `dragging` so the insertion index is measured with the block lifted.
+      const block = companions ? companions(id) : [id];
+      dragged = { id, container, block };
+      for (const el2 of rows()) if (block.includes(el2.dataset[idAttr])) el2.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
     });
     el.addEventListener('dragend', () => {
-      el.classList.remove('dragging');
+      for (const el2 of rows()) el2.classList.remove('dragging');
       hideLine();
       dragged = null;
     });
@@ -6473,7 +6523,7 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
     e.preventDefault();
     e.stopPropagation();
     hideLine();
-    onDrop(dragged.id, insertionAt(e.clientY).toIndex);
+    onDrop(dragged.id, insertionAt(e.clientY).toIndex, dragged.block);
   });
 }
 

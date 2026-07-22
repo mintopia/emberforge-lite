@@ -143,3 +143,14 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   0). Clipboard: `objectBounds`/`translateObject` gained a group case (union bounds, recurse children);
   Ctrl+C of a `selectedGroupId` snapshots the whole Group, paste re-selects it into `selectedGroupId`
   (store `object/paste` already fans fresh child ids). Suite 488 → 503.
+- **06 follow-up multi-select list drag**: dragging one row of a multi-selection now moves the WHOLE
+  selection as one contiguous block, relative order kept. `object/move` (store.js) grew an optional
+  `objectIds` array — resolves each id (skips unknowns, refuses Fog and a dup id), refuses the whole
+  batch if any member is a Group/Fog into a Group, lifts the set out via new `liftObjects(objects, movingIds)`
+  and splices it in array order at the drop. `objectListDropTarget` (objects.js) takes a Set/array of drag
+  ids (measures with every block row lifted; a multi-drag always resolves to `object/move`, never a plain
+  reorder). Client: `enableReorder` gained an optional `companions(id)` hook — `listDragCompanions` returns
+  the selection in STACK order (back→front) so the block's z-order survives the splice; the block marks every
+  row `dragging` and rides to `onDrop`. Collapsed-group drop (`wireCollapsedGroupDrops`) also takes the block.
+  Verified in-browser (sandbox :4599): drag into a group, out to top level, into a collapsed group, and a
+  z-order edge case (grab the non-backmost selected row). Suite 536 → 546.

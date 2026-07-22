@@ -553,6 +553,36 @@ test('objectListDropTarget returns null for an unknown drag id', () => {
   assert.equal(objectListDropTarget(stackWithGroup(), new Set(), 'ghost', 0), null);
 });
 
+test('a multi-select drag of two top-level rows resolves to one object/move block', () => {
+  // Display front-first: fog, B, G, m1, m2, A. Drag {A, B} (both top-level).
+  // Rows with A and B lifted: fog, G, m1, m2. Drop before G's first child (m1,
+  // rowIndex 2) → into G at child index 0. A multi-drag is always object/move.
+  const objects = stackWithGroup();
+  const target = objectListDropTarget(objects, new Set(), new Set(['A', 'B']), 2);
+  assert.deepEqual(target, { toGroupId: 'G', toIndex: 0 });
+});
+
+test('a multi-select drag of top-level rows to a top slot is a move, not a reorder', () => {
+  // Rows with A and B lifted: fog, G, m1, m2. Drop before G (rowIndex 1).
+  // remaining top-level = [G, fog]; before G → G's index (0) + 1 = 1.
+  const objects = stackWithGroup();
+  const target = objectListDropTarget(objects, new Set(), new Set(['A', 'B']), 1);
+  assert.deepEqual(target, { toGroupId: null, toIndex: 1 });
+});
+
+test('a multi-select drag refuses the whole block when it holds a Group or Fog', () => {
+  // Rows with A and G lifted: fog, B, m1, m2. A drop before a child (m2, rowIndex 3)
+  // would nest the Group G — refused whole.
+  const objects = stackWithGroup();
+  assert.equal(objectListDropTarget(objects, new Set(), new Set(['A', 'G']), 3), null);
+  // Fog in the batch, dropped before a child, is refused the same way.
+  assert.equal(objectListDropTarget(objects, new Set(), new Set(['A', FOG_LAYER_ID]), 3), null);
+});
+
+test('a multi-select drag returns null when any dragged id is unknown', () => {
+  assert.equal(objectListDropTarget(stackWithGroup(), new Set(), new Set(['A', 'ghost']), 0), null);
+});
+
 test('a cross-fog drop re-parents the Object above the Fog marker', () => {
   // Stack [a, fog, b] displays [b, fog, a]; dragging a to the top of the list
   // must land it at stack index 2 — above fog, so the Viewer no longer occludes it.
