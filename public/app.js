@@ -1243,7 +1243,7 @@ function wallSelectionBody() {
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
       </div>
       <p class="insp-sub">Its line is DM chrome — players never see it. Show/hide and lock live on its row in the list below.</p>
-      <p class="hint grid-hint">Drag a corner to move it; click a corner to remove it. Click the line to add a corner there; <b>Alt</b>-click a segment to delete it — a loop opens, a chain splits in two. Walls never move whole; hold <b>Shift</b> while dragging a corner to snap to the Grid.</p>
+      <p class="hint grid-hint">Drag a corner to move it — it sticks to nearby wall corners; hold <b>Shift</b> for the Grid. Click a corner to remove it. Click the line to add a corner there; <b>Alt</b>-click a segment to delete it — a loop opens, a chain splits in two. Walls never move whole.</p>
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete wall</button>
     </div>`;
 }
@@ -5644,14 +5644,18 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   e.preventDefault();
   const hit = resolveWallPoint(e, rect, scene);
-  // Not mid-trace and not aiming at a snap target (an open end or any wall
-  // vertex — connecting always outranks a pick, it's how a join is begun): a
-  // press on an existing wall's line picks it for editing instead of opening
-  // a trace on top of it — the Wall tool picks its own kind, the Light-tool
-  // rule (ticket 04). So under the Wall tool, pick a wall by its segments'
-  // middles; near corners, a press starts a welded trace. Mid-trace, every
-  // click stays a vertex.
-  if (!wallDraw && !hit.snap) {
+  // Not mid-trace and not aiming at an open end (the fuse aim always outranks
+  // a pick — it's how a fuse is begun): a press on an existing wall's line
+  // picks it for editing instead of opening a trace on top of it — the Wall
+  // tool picks its own kind, the Light-tool rule (ticket 04). A plain vertex
+  // weld deliberately does NOT outrank the pick: on a hand-traced wall dense
+  // with corners, nearly every point of the line is within snap reach of one,
+  // and the wall would become unpickable (ticket 09 hard lesson). To start a
+  // welded trace at a corner, press just OFF the line — the weld snap reaches
+  // 10px while the line's hit stroke is only 7 wide. Mid-trace, every click
+  // stays a vertex, weld snap included.
+  const fuseAim = hit.snap && 'which' in hit.snap; // open-end targets carry `which`; vertex welds don't
+  if (!wallDraw && !fuseAim) {
     const lineEl = e.target.closest('[data-wall-id]');
     const wall = lineEl && sceneWalls(scene).find((o) => o.id === lineEl.dataset.wallId);
     if (wall && !wall.locked) {
@@ -5861,10 +5865,15 @@ function onWallEditMove(e) {
   // 08); the movement only cancels the tap on release.
   if (d.kind !== 'vertex') return;
   // The dragged corner follows the pointer absolutely, resolved from the
-  // pristine start geometry; Shift lands it on the Grid. Never an endpoint
-  // fuse — snapping and merging are draw-time moves (ADR-0010).
+  // pristine start geometry. It sticks to other walls' vertices within the
+  // draw-snap reach (ticket 09 follow-up: a weld — exact shared coordinates,
+  // never a fuse; merging stays a draw-finish move, ADR-0010); past that,
+  // Shift lands it on the Grid.
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
+  const others = sceneObjects(editingScene()?.scene).filter((o) => o.id !== d.id);
+  const weld = nearestWallVertex(p, others, (WALL_SNAP_PX * d.scene.w) / d.rect.width);
+  if (weld) p = { x: weld.x, y: weld.y };
+  else if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
   const next = moveWallVertex(d.w, d.index, p);
   if (!next) return;
   d.live = { ...d.w, ...next };

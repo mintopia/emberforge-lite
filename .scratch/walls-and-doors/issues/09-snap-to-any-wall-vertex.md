@@ -30,15 +30,23 @@ connect). ADR-0010's snap clause ("~10-screen-pixel endpoint snapping")
 widens in practice to all vertices; the ADR's object-model decisions are
 untouched.
 
-Known consequence, same shape as the open-end rule: under the Wall tool a
-press near any wall corner starts a welded trace rather than picking the
-wall — pick walls by their segments' middles (the tool hint says so), or
-with Select.
-
-Open follow-up for the user: should *vertex drags* also snap to other walls'
-vertices (to re-join after moving)? Left as-is for now — drag snap is Shift
-grid only.
-
 3 new tests, 397 green. Verified on a sandbox copy: a click ~4 screen px off
 a loop's corner stored the weld byte-identical to the corner
 (2363.92, 2053.6), Objects separate, console clean.
+
+## Comments
+
+**Drag welds too (user: "Yes", 2026-07-22).** A dragged vertex now sticks to
+other walls' vertices within the same 10-screen-px reach (own wall excluded);
+weld first, Shift grid as the fallback. Still never a fuse — merging stays a
+draw-finish move (ADR-0010).
+
+**Pick-priority hard lesson (same day).** The first cut let any vertex snap
+outrank the Wall tool's pick. On a hand-traced wall dense with corners
+(Icespire's 73-vertex perimeter), nearly every point of the line is within
+snap reach of some corner — the wall became unpickable and presses spawned
+phantom traces. Now only an **open end** (fuse aim, carries `which`) outranks
+the pick; a plain vertex weld doesn't. To start a welded trace at a corner,
+press just OFF the line — the weld reaches 10px, the hit stroke only 7.
+Verified: dense wall picks fine mid-line; drag released ~6px from another
+wall's end stored byte-identical coordinates.

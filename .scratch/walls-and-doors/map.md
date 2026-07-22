@@ -137,5 +137,9 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   Shift grid → raw (`wallVertices`/`nearestWallVertex` in the core; locked
   walls offer their vertices, hidden none). Landing on a vertex welds exact
   coordinates; Objects stay separate (no T-branching in the schema, fuse
-  stays endpoint-to-endpoint). Open question parked with the user: should
-  vertex drags snap to other walls' vertices too?
+  stays endpoint-to-endpoint). Follow-up (user: yes): **vertex drags weld
+  too** — dragged corners stick to other walls' vertices (own wall excluded),
+  Shift grid as fallback. Hard lesson: only the open-end fuse aim outranks
+  the Wall tool's pick — a plain vertex weld doesn't, or dense hand-traced
+  walls (73 corners) become unpickable; start a welded trace by pressing
+  just off the line.
