@@ -1383,8 +1383,15 @@ function selectionLayer(scene) {
   // at all (user decision, ticket 04): its orientation is its points, and
   // reshaping happens vertex by vertex — so no gizmo either. A Door is the
   // same ruling (and rotationPivot would read an origin it doesn't have).
+  // A Token is a point like a Light — chip ring for chrome, no arm (and the
+  // same origin trap in rotationPivot).
   const arm =
-    single && !single.locked && single.type !== 'light' && single.type !== 'wall' && single.type !== 'door'
+    single &&
+    !single.locked &&
+    single.type !== 'light' &&
+    single.type !== 'wall' &&
+    single.type !== 'door' &&
+    single.type !== 'token'
       ? rotationArm(single, bg)
       : '';
   if (!outline && !arm) return '';
@@ -5391,10 +5398,12 @@ function beginGroupMove(e, scene) {
                 d: { ...o },
                 frame: stageEl.querySelector(`.drawing-frame[data-drawing-frame="${cssId(o.id)}"]`),
               }
-            : o.type === 'light'
+            : o.type === 'light' || o.type === 'token'
               ? {
+                  // A Token rides the Light item shape: both are a point at
+                  // x/y, so the move loop, snap ref, and patch stay shared.
                   id: o.id,
-                  type: 'light',
+                  type: o.type,
                   startL: { ...o },
                   l: { ...o },
                 }
@@ -5455,7 +5464,7 @@ function onObjMove(e) {
             ? { x: ref.startT.x, y: ref.startT.y }
             : ref.type === 'drawing'
               ? (({ x, y }) => ({ x, y }))(drawingRect(ref.startD))
-              : ref.type === 'light'
+              : ref.type === 'light' || ref.type === 'token'
                 ? { x: ref.startL.x, y: ref.startL.y }
                 : ref.startOrigin;
       const snapped = snapPointToGrid(d.grid, { x: base.x + dx, y: base.y + dy }, snapFraction);
@@ -5469,7 +5478,7 @@ function onObjMove(e) {
         item.t = { ...item.startT, x: item.startT.x + dx, y: item.startT.y + dy };
       } else if (item.type === 'drawing') {
         item.d = { ...item.startD, ...translateDrawing(item.startD, dx, dy) };
-      } else if (item.type === 'light') {
+      } else if (item.type === 'light' || item.type === 'token') {
         item.l = { ...item.startL, x: item.startL.x + dx, y: item.startL.y + dy };
       } else {
         item.m = {
@@ -5481,8 +5490,8 @@ function onObjMove(e) {
       paintObjItem(item);
     }
     // A single pick's grips and rotation arm travel with the shape. (A Light
-    // has neither — its marker chrome repaints in paintObjItem.)
-    if (d.items.length === 1 && d.items[0].type !== 'light') {
+    // or Token has neither — its marker chrome repaints in paintObjItem.)
+    if (d.items.length === 1 && d.items[0].type !== 'light' && d.items[0].type !== 'token') {
       const it = d.items[0];
       paintObjectChrome(
         it.type === 'overlay'
@@ -5549,6 +5558,10 @@ function paintObjItem(item) {
         dmIlluminationArgs(scene, sceneEmitters(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
       );
     }
+  } else if (item.type === 'token') {
+    // The chip, its glow, and (with Player Vision on) the party's sight all
+    // travel with the group move — the same paint the dedicated chip drag uses.
+    paintTokenChrome({ id: item.id, token: item.l });
   } else {
     paintMeasureObject(item.id, item.m);
   }
@@ -5572,7 +5585,7 @@ function sendObjDrag() {
           ? { x: item.t.x, y: item.t.y, w: item.t.w, size: item.t.size }
           : item.type === 'drawing'
             ? { strokes: item.d.strokes, thickness: item.d.thickness }
-            : item.type === 'light'
+            : item.type === 'light' || item.type === 'token'
               ? { x: item.l.x, y: item.l.y }
               : { origin: item.m.origin, end: item.m.end };
     sync.send({ type: 'object/update', id: objDrag.sceneId, objectId: item.id, patch });
@@ -5809,7 +5822,7 @@ window.addEventListener('keydown', (e) => {
       patch = { x: o.x + dx, y: o.y + dy };
     } else if (o.type === 'drawing') {
       patch = { strokes: translateDrawing(o, dx, dy).strokes, thickness: o.thickness };
-    } else if (o.type === 'light') {
+    } else if (o.type === 'light' || o.type === 'token') {
       patch = { x: o.x + dx, y: o.y + dy };
     } else {
       // measurement
