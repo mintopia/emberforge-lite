@@ -7805,7 +7805,7 @@ stageEl.addEventListener('pointerdown', (e) => {
   // (their hit strokes are unarmed under this tool's CSS).
   const lineEl = e.target.closest('[data-door-id]');
   const door = lineEl && sceneDoors(scene).find((o) => o.id === lineEl.dataset.doorId);
-  if (door && !door.locked) {
+  if (door) {
     doorHover = null;
     paintDoorPreview();
     if (isDoorDoublePress(e, door)) {
@@ -7817,7 +7817,9 @@ stageEl.addEventListener('pointerdown', (e) => {
       renderStage();
       renderInspector();
     }
-    beginDoorLinePress(e, door);
+    // Locked pins geometry, not the hinge: the press above still selects and
+    // the double-press still toggles — only the line drag is refused.
+    if (!door.locked) beginDoorLinePress(e, door);
     return;
   }
   // A press on a wall's line converts the touched segment to a Door in place

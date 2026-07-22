@@ -2554,16 +2554,23 @@ body.viewer {
   filter: none;
 }
 
-.scene-canvas.is-select .door-object:not(.is-locked) path.door-hit,
-.scene-canvas.is-door-edit .door-object:not(.is-locked) path.door-hit {
+/* Locked Doors stay armed: locking pins geometry, not the hinge — the line
+   still answers for select and the double-press toggle on both tools. */
+.scene-canvas.is-select .door-object path.door-hit,
+.scene-canvas.is-door-edit .door-object path.door-hit {
   pointer-events: stroke;
 }
 
 /* Move, not pointer: unlike a Wall, a whole Door drags (both points together),
-   so its line honestly wears the move cursor once it can be grabbed. */
+   so its line honestly wears the move cursor once it can be grabbed. A locked
+   Door can't be grabbed — its line wears the pointer instead. */
 .scene-canvas.is-select .door-object:not(.is-locked) path.door-hit,
 .scene-canvas.is-door-edit .door-object:not(.is-locked) path.door-hit {
   cursor: move;
+}
+.scene-canvas.is-select .door-object.is-locked path.door-hit,
+.scene-canvas.is-door-edit .door-object.is-locked path.door-hit {
+  cursor: pointer;
 }
 
 /* Under the Door tool a wall's line is a conversion target (ticket 06): its
@@ -2618,7 +2625,7 @@ body.viewer {
    the light-marker idiom — counter-scaled to constant screen size, floating
    above the wall chrome, never on the Viewer. It's the pick surface that
    survives the Open state's faded line, armed under the tools that pick
-   Doors (a locked one is pointer-inert, the door-hit rule); its border
+   Doors, locked or not (locking pins geometry, not the hinge); its border
    echoes the header chip — solid Closed, dashed hollow Open. */
 .door-markers {
   position: absolute;
@@ -2648,12 +2655,15 @@ body.viewer {
   border-style: dashed;
   color: var(--door-bright);
 }
-/* All door markers are clickable under Select — the handler refuses drag for
-   locked ones. Locked Door markers are click-transparent under the Door tool
-   (the door-hit rule keeps their toggle off that surface). */
+/* All door markers are clickable under Select AND the Door tool — locking
+   pins geometry, not the hinge, so the handlers refuse drag for locked ones
+   but selection and the double-press toggle still answer. */
 .scene-canvas.is-select .door-marker,
-.scene-canvas.is-door-edit .door-marker:not(.is-locked) {
+.scene-canvas.is-door-edit .door-marker {
   pointer-events: auto;
+}
+.door-marker.is-locked {
+  cursor: pointer; /* it can't drag — don't promise move */
 }
 /* Selection brightens, never recolours — the wall rule, on the chip. */
 .door-marker.is-selected {
