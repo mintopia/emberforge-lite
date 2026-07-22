@@ -1,7 +1,7 @@
 # Group interactions: create, ungroup, drag in/out, move as a unit, delete
 
 Type: feature
-Status: open
+Status: resolved
 Needs: 05 (and 03 for clipboard interplay)
 
 ## Confirmed design

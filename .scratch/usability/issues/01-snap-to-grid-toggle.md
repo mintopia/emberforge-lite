@@ -1,7 +1,7 @@
 # Snap to Grid: a statusbar mode that inverts the snap default
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Have a Snap to Grid option in statusbar. With it
 enabled, by default, all movement, rotation, etc. is snapped to the grid

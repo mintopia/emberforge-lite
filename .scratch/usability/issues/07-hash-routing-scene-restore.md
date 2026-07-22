@@ -1,7 +1,7 @@
 # Hash routing: refresh returns to the scene you were editing
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Browser navigation API should be used so
 refreshing the page goes to the scene the user was already on."

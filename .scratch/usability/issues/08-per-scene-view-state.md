@@ -1,7 +1,7 @@
 # Per-scene DM View state remembered in localStorage
 
 Type: feature
-Status: open
+Status: resolved
 Needs: 01, 04, 05
 
 User request (2026-07-22): "Remember the state per-scene of worklight, snap

@@ -1,7 +1,7 @@
 # Copy/Paste: internal clipboard, paste at the cursor, cross-scene
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Copy selected item, paste it where mouse cursor
 currently is (if on the canvas)."

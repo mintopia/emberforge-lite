@@ -1,7 +1,7 @@
 # Arrow keys nudge the selection; the toolbar loses arrow navigation
 
 Type: feature
-Status: open
+Status: resolved
 Needs: 01
 
 User request (2026-07-22): "With an unlocked item selected, arrow keys should

@@ -1,7 +1,7 @@
 # Group core: the Object type, overrides, and the nested list
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): OBS-style grouping — select multiple items, group
 under a nameable folder with its own lock/share/visible that override

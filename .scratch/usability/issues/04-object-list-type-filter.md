@@ -1,7 +1,7 @@
 # Object list type filter: an icon row of independent toggles
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Ability to apply a filter to the item list based
 on type (icons at the top to use for the filtering — matching the icon each
