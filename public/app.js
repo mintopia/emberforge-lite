@@ -55,6 +55,7 @@ import {
 } from './wall.js';
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
+import { parseHash, formatHash } from './hashRoute.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -403,6 +404,15 @@ const FOG_UNDO_MAX = 40;
 const sync = connectSync({
   onState(next) {
     state = next;
+    // On first load editingSceneId is null; if the URL carries a hash route,
+    // try to honour it before reconcileEditing picks its own fallback.
+    if (editingSceneId === null) {
+      const route = parseHash(window.location.hash);
+      if (route) {
+        const found = findScene(route.sceneId);
+        if (found) editingSceneId = route.sceneId;
+      }
+    }
     render();
   },
   onStatus(link) {
@@ -513,6 +523,11 @@ function openForEditing(sceneId) {
   clearSelection();
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
+  // Push a history entry so back/forward walk the DM's scene-switch history.
+  const found = findScene(sceneId);
+  if (found) {
+    history.pushState({ sceneId }, '', formatHash(found.campaign.id, sceneId));
+  }
   render();
 }
 
@@ -7002,3 +7017,19 @@ function paintWallObject(id, w) {
     });
   }
 }
+
+// Back/forward navigation: the browser has already updated location, so we
+// read the hash and switch scenes without pushing another history entry.
+// Stale or unknown ids fall back to the existing reconcileEditing behaviour.
+window.addEventListener('popstate', (e) => {
+  const sceneId = e.state?.sceneId ?? parseHash(window.location.hash)?.sceneId ?? null;
+  if (!sceneId || !findScene(sceneId)) return; // stale id — reconcileEditing handles it on next render
+  if (editingSceneId === sceneId) return;
+  commitTextEdit();
+  drawPass = null;
+  editingSceneId = sceneId;
+  clearSelection();
+  activeTool = 'select';
+  resetView();
+  render();
+});

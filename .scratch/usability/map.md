@@ -76,6 +76,8 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
 
 ## Decisions-so-far
 
+- **07 hash-routing**: pure `public/hashRoute.js` exports `parseHash`/`formatHash` (11 tests); `openForEditing` pushes `history.pushState({sceneId}, '', formatHash(campaignId, sceneId))`; `onState` reads the hash on first load (`editingSceneId === null`) to restore the scene before `reconcileEditing` picks a fallback; `popstate` handler mirrors `openForEditing` body without pushing — no loop; stale/unknown ids fall through to existing reconcile.
+
 - **01 snap-to-grid-toggle**: statusbar `#snap-mode` toggle flips the default of
   every snappable gesture. The gate is one pure fn `snapActive(snapMode, shiftKey)`
   (XOR) in `grid.js`, wrapped by `shouldSnap(e)` in app.js reading the module-level
