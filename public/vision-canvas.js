@@ -7,11 +7,12 @@
 //
 // The output is a visibility buffer shaped exactly like the reduced-resolution
 // Fog mask (fog.js): one byte per mask cell, 255 where the party can currently
-// see that cell, 0 where it can't. fogToRGBAWithVision (fog.js) then folds it
-// against the painted mask into the three-state fog both views render. Building
-// it in mask space keeps the whole feature at the fog mask's cheap resolution —
-// the vision solve is the mask's tens of thousands of cells, not the map's
-// millions — and the buffer drops straight into the same PNG-free display path.
+// see that cell, 0 where it can't. fogToRGBA (fog.js), given this buffer, then
+// folds it against the painted mask into the three-state fog both views render.
+// Building it in mask space keeps the whole feature at the fog mask's cheap
+// resolution — the vision solve is the mask's tens of thousands of cells, not
+// the map's millions — and the buffer drops straight into the same PNG-free
+// display path.
 
 import { createFogMask } from './fog.js';
 import { visionRegions } from './vision.js';
@@ -86,8 +87,8 @@ export function paintVisibility(canvas, { objects, lighting, grid, scene, mask }
 
 // The visibility buffer as a fog-mask-shaped { w, h, data } (data: 255 visible,
 // 0 not) — read back from the painted canvas' alpha channel. Fed to
-// fogToRGBAWithVision (fog.js) beside the painted mask to render three-state
-// fog, and (on the DM client only) to stampVisionReveal to stamp Explored into
+// fogToRGBA (fog.js) beside the painted mask to render three-state fog, and (on
+// the DM client only) to stampVisionReveal to stamp Explored into
 // the live mask. A module-level canvas is kept warm: a fresh one per recompute
 // is churn on a path that also runs (throttled) during token drags.
 let visCanvas = null;

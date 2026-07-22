@@ -19,6 +19,7 @@ import {
   feetToPixels,
   gridPath,
   snapPointToGrid,
+  snapPointToCell,
   snapLengthToGrid,
   snapActive,
 } from '../public/grid.js';
@@ -219,6 +220,26 @@ test('snapPointToGrid takes a lattice fraction of the cell — the DM snap-size 
 test('a hex grid ignores the fraction — centres are the only honest lattice', () => {
   const g = { type: 'hex', orientation: 'pointy', cell: 70, offsetX: 0, offsetY: 0 };
   assert.deepEqual(snapPointToGrid(g, { x: 72, y: 62 }, 0.125), snapPointToGrid(g, { x: 72, y: 62 }));
+});
+
+test('snapPointToCell lands a square-grid point on the CENTRE of its cell, offset-aware', () => {
+  const g = { type: 'square', cell: 70, offsetX: 10, offsetY: 0 };
+  // (47, 30) sits in the first cell (10..80 on x, 0..70 on y): centre (45, 35).
+  assert.deepEqual(snapPointToCell(g, { x: 47, y: 30 }), { x: 45, y: 35 });
+  // A point in the next cell along lands on that cell's centre, never a corner.
+  assert.deepEqual(snapPointToCell(g, { x: 100, y: 100 }), { x: 115, y: 105 });
+});
+
+test('snapPointToCell never lands a chip on a cell corner (the straddle a Token must avoid)', () => {
+  const g = { type: 'square', cell: 80, offsetX: 0, offsetY: 0 };
+  // Exactly on a corner: the cell to the upper-right owns it → its centre.
+  assert.deepEqual(snapPointToCell(g, { x: 80, y: 80 }), { x: 120, y: 120 });
+});
+
+test('snapPointToCell reuses hex centres on hex grids', () => {
+  const g = { type: 'hex', orientation: 'pointy', cell: 70, offsetX: 0, offsetY: 0 };
+  // Same result as snapPointToGrid, which already snaps hexes to centres.
+  assert.deepEqual(snapPointToCell(g, { x: 72, y: 62 }), snapPointToGrid(g, { x: 72, y: 62 }));
 });
 
 test('snapLengthToGrid follows the fraction, still never collapsing below one step', () => {

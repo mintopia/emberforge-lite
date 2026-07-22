@@ -160,3 +160,14 @@ test('a Door marquees and measures like a 2-point wall chain (ticket 05)', () =>
   assert.deepEqual(marqueeHits([door], { x: 140, y: 60, w: 20, h: 20 }), []);
   assert.deepEqual(marqueeHits([{ ...door, locked: true }], { x: 140, y: 40, w: 20, h: 20 }), []);
 });
+
+test('a Token joins the marquee on its chip centre, like a Light (ticket 01)', () => {
+  const token = { id: 't1', type: 'token', x: 300, y: 200, label: 'P', color: '#e08a3c' };
+  // Sweep over the centre: caught.
+  assert.deepEqual(marqueeHits([token], { x: 290, y: 190, w: 20, h: 20 }), ['t1']);
+  // The chip's disc is chrome, not a footprint — a sweep near but off the centre misses.
+  assert.deepEqual(marqueeHits([token], { x: 320, y: 220, w: 20, h: 20 }), []);
+  // Locked and hidden Tokens sit out, like every Object.
+  assert.deepEqual(marqueeHits([{ ...token, locked: true }], { x: 290, y: 190, w: 20, h: 20 }), []);
+  assert.deepEqual(marqueeHits([{ ...token, visible: false }], { x: 290, y: 190, w: 20, h: 20 }), []);
+});

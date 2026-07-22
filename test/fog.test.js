@@ -19,7 +19,6 @@ import {
   stampFog,
   sceneStampToMask,
   fogToRGBA,
-  fogToRGBAWithVision,
   stampVisionReveal,
 } from '../public/fog.js';
 
@@ -155,7 +154,7 @@ test('fogToRGBA honours a partial max alpha (the DM sees a translucent tint)', (
 
 // --- three-state fog (ADR-0013, Player Vision on) ----------------------------
 
-test('fogToRGBAWithVision: the three states from one mask and a visibility buffer', () => {
+test('fogToRGBA with a visibility buffer renders the three states from one mask', () => {
   // Three cells: unexplored (FOGGED), Explored-and-visible, Explored-unseen.
   const mask = createFogMask(3, 1);
   mask.data[0] = FOGGED; // unexplored
@@ -165,25 +164,42 @@ test('fogToRGBAWithVision: the three states from one mask and a visibility buffe
   vis.data[0] = 0;
   vis.data[1] = 255; // cell 1 is currently visible
   vis.data[2] = 0; // cell 2 explored but not currently visible
-  const rgba = fogToRGBAWithVision(mask, vis, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 });
+  const rgba = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 }, vis);
   assert.equal(rgba[3], 255, 'unexplored → full black (unchanged)');
   assert.equal(rgba[7], 0, 'explored + currently visible → clear');
   assert.equal(rgba[11], 153, 'explored + unseen → semi-opaque');
 });
 
-test('fogToRGBAWithVision with no visible cells shows Explored everywhere, never clear', () => {
+test('fogToRGBA with an all-zero buffer (no visible Token) shows Explored everywhere, never clear', () => {
   const mask = createFogMask(2, 1);
   mask.data[0] = REVEALED;
   mask.data[1] = REVEALED;
-  const rgba = fogToRGBAWithVision(mask, null, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 });
-  assert.equal(rgba[3], 153, 'no visibility buffer → every Explored cell is semi-opaque');
+  const vis = createFogMask(2, 1);
+  vis.data.fill(0); // no cell currently visible — the "no visible Token" buffer
+  const rgba = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 }, vis);
+  assert.equal(rgba[3], 153, 'nothing currently visible → every Explored cell is semi-opaque');
   assert.equal(rgba[7], 153);
 });
 
-test('fogToRGBAWithVision feathers a soft fog edge between the floor and the ceiling', () => {
+test('fogToRGBA with no buffer degenerates to the classic single-tint rendering', () => {
+  // Player Vision off: no visMask passed. A REVEALED cell is clear, a FOGGED one
+  // full — the exact pre-feature behaviour, and exploredAlpha in the style is ignored.
+  const mask = createFogMask(2, 1);
+  mask.data[0] = FOGGED;
+  mask.data[1] = REVEALED;
+  const withExplored = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 });
+  const plain = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255 });
+  assert.equal(withExplored[3], 255, 'FOGGED → full');
+  assert.equal(withExplored[7], 0, 'REVEALED → clear (no Explored band without a buffer)');
+  assert.deepEqual([...withExplored], [...plain], 'exploredAlpha is inert with no visibility buffer');
+});
+
+test('fogToRGBA feathers a soft fog edge between the Explored floor and the ceiling', () => {
   const mask = createFogMask(1, 1);
   mask.data[0] = Math.round(FOGGED / 2); // a half-strength (soft-ring) fog value
-  const rgba = fogToRGBAWithVision(mask, null, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 100 });
+  const vis = createFogMask(1, 1);
+  vis.data[0] = 0; // Explored but not currently visible → the exploredAlpha floor
+  const rgba = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 100 }, vis);
   // Half-way between the Explored floor (100) and the full ceiling (255).
   assert.ok(Math.abs(rgba[3] - (100 + (255 - 100) * 0.5)) <= 1, 'partial fog interpolates');
 });

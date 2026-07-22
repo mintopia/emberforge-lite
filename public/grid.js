@@ -130,6 +130,22 @@ export function snapPointToGrid(grid, p, fraction = 0.5) {
   };
 }
 
+// Snap a Scene-Space point to the nearest cell CENTRE — what placing or dragging
+// a Token does when snap is on (ticket 01/map). A one-cell chip must sit inside a
+// cell, not straddle four, so this ignores the corner/half-cell lattice
+// snapPointToGrid offers and always lands on centres. Hex grids already snap to
+// centres (snapToHexCentre), so those reuse it; a square grid lands on the middle
+// of whatever cell the point falls in, offset-aware.
+export function snapPointToCell(grid, p) {
+  const g = normalizeGrid(grid);
+  if (g.type === 'hex') return snapToHexCentre(g, p);
+  const c = g.cell;
+  return {
+    x: g.offsetX + (Math.floor((p.x - g.offsetX) / c) + 0.5) * c,
+    y: g.offsetY + (Math.floor((p.y - g.offsetY) / c) + 0.5) * c,
+  };
+}
+
 // Does this gesture snap to the Grid? The single gate every snappable gesture
 // asks (move, resize, rotate 45°, Wall/Door vertex placement, nudge). The
 // statusbar Snap-to-Grid toggle sets the default via `snapMode`; Shift always

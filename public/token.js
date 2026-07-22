@@ -1,8 +1,8 @@
 // The pure Token core (Seam A). No DOM, no network, no disk — just the shape of
-// a Token Object (a party marker with an embedded light and a Vision), the
-// vision presets ticket 02's picker offers, the DM-View chip markup, and the
-// emitter projection that folds a Token's light into the lighting pipeline
-// (ADR-0013, CONTEXT.md "Token").
+// a Token Object (a chip standing where the party stands, with an embedded light
+// and a Vision), the vision presets ticket 02's picker offers, the DM-View chip
+// markup, and the emitter projection that folds a Token's light into the
+// lighting pipeline (ADR-0013, CONTEXT.md "Token").
 //
 // A Token's stored shape is (the common visible/locked axes are owned by
 // objects.js; a Token, like a Wall or Door, carries NO Shared axis):
@@ -17,7 +17,7 @@
 import { normalizeLight, DEFAULT_LIGHT_COLOR } from './light.js';
 
 // A distinct default from the Light marker's white (DEFAULT_LIGHT_COLOR) so a
-// freshly-placed chip reads as a party marker, not a light: the ember brand
+// freshly-placed chip reads as a Token, not a Light: the ember brand
 // hue (DESIGN.md --ember, as sRGB hex).
 export const DEFAULT_TOKEN_COLOR = '#e08a3c';
 export const DEFAULT_TOKEN_LABEL = 'P';
@@ -124,10 +124,10 @@ function round(x) {
 // chip is DM chrome players never see (CONTEXT.md), so the Viewer renders none
 // of this — the whole presentation is keyed off the classes here, the Wall/Door
 // idiom, with the ghost (hidden) and selection states carried as classes. Pure
-// string building, no DOM. `background` sizes nothing itself here; `cellPx` (the
-// Grid's cell size in Scene-Space pixels) sets the chip diameter, so a chip is
-// always one cell whatever the map. `selected` adds the pick outline class.
-export function tokenSvg(t, background, { cellPx = 70, selected = false } = {}) {
+// string building, no DOM. `cellPx` (the Grid's cell size in Scene-Space pixels)
+// sets the chip diameter, so a chip is always one cell whatever the map.
+// `selected` adds the pick outline class.
+export function tokenSvg(t, { cellPx = 70, selected = false } = {}) {
   const s = normalizeToken(t);
   const r = Math.max(1, cellPx / 2);
   const hidden = t && t.visible === false;

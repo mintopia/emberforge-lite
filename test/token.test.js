@@ -205,7 +205,7 @@ test('lightEmitters keeps Lights and Tokens together, drops everything else', ()
 
 test('tokenSvg renders a circular chip with the colour fill and centred label', () => {
   const t = normalizeToken({ id: 'tk1', x: 100, y: 200, label: 'A1', color: '#4aa3ff' });
-  const svg = tokenSvg(t, { w: 1600, h: 1000 }, { cellPx: 70 });
+  const svg = tokenSvg(t, { cellPx: 70 });
   assert.match(svg, /data-token-id="tk1"/);
   assert.match(svg, /A1/, 'the label renders');
   assert.match(svg, /#4aa3ff/, 'the colour fills the chip');
@@ -214,15 +214,15 @@ test('tokenSvg renders a circular chip with the colour fill and centred label', 
 
 test('a hidden Token keeps a faded ghost chip (the class carries it)', () => {
   const t = normalizeToken({ id: 'tk1', x: 10, y: 20, label: 'P' });
-  const ghost = tokenSvg({ ...t, visible: false }, { w: 1600, h: 1000 }, { cellPx: 70 });
+  const ghost = tokenSvg({ ...t, visible: false }, { cellPx: 70 });
   assert.match(ghost, /is-hidden/);
-  const sel = tokenSvg({ ...t }, { w: 1600, h: 1000 }, { cellPx: 70, selected: true });
+  const sel = tokenSvg({ ...t }, { cellPx: 70, selected: true });
   assert.match(sel, /is-selected/);
 });
 
 test('the label is HTML-escaped so a stray character cannot break the markup', () => {
   const t = normalizeToken({ id: 'tk1', x: 0, y: 0, label: '<>' });
-  const svg = tokenSvg(t, { w: 100, h: 100 }, { cellPx: 70 });
+  const svg = tokenSvg(t, { cellPx: 70 });
   assert.doesNotMatch(svg, /<>/, 'raw angle brackets never reach the markup');
   assert.match(svg, /&lt;|&gt;/);
 });

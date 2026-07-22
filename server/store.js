@@ -558,8 +558,8 @@ export class Store {
           if (object.points.length === 0) return null;
           at = objects.length;
         } else if (desc.type === 'token') {
-          // A Token is a party marker at a point in Scene Space (ADR-0013);
-          // everything else has a sane default in the normalizeToken gate
+          // A Token is a chip at a point in Scene Space where the party stands
+          // (ADR-0013); everything else has a sane default in the normalizeToken gate
           // (label "P", the ember chip colour, light None, darkvision 0). Like
           // a Light it needs a placement, and like a Wall/Door it has no Shared
           // axis (stripped by the normalizeObject gate). Its z-slot never

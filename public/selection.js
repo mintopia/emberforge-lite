@@ -49,6 +49,13 @@ function objectRegion(o) {
   if (o.type === 'light') {
     return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
   }
+  // A Token is a chip centred on its point, like a Light marker — a marquee
+  // picks it when its centre is swept. The chip disc is chrome sized off the
+  // grid, not a footprint, so (as with a Light's glow radius) the region stays
+  // the point, not the disc.
+  if (o.type === 'token') {
+    return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
+  }
   // A Wall is its chain's extent — an infinitely thin line has no thickness
   // to pad, and walls never rotate at all (user decision, ticket 04) — their
   // orientation is their points. A Door is a 2-point chain to this module

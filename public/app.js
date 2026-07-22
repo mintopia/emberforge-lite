@@ -5,7 +5,7 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, rotateCamera, defaultCamera, maxCameraWidth, viewerTopEdge } from './camera.js';
-import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapPointToCell, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
@@ -13,7 +13,7 @@ import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
-import { loadFogMask, drawFogMask, drawFogMaskWithVision, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
+import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
 import { visibilityBuffer } from './vision-canvas.js';
 import { AMBIENT_LIT_THRESHOLD } from './vision.js';
 import {
@@ -1148,7 +1148,7 @@ function tokenChipLayer(scene) {
   const cellPx = normalizeGrid(scene.grid).cell;
   const single = singleSelected();
   const chips = sceneTokens(scene)
-    .map((o) => tokenSvg(o, bg, { cellPx, selected: selection.has(o.id) && single?.id === o.id }))
+    .map((o) => tokenSvg(o, { cellPx, selected: selection.has(o.id) && single?.id === o.id }))
     .join('');
   return chips
     ? `<svg class="token-layer" data-token-layer viewBox="0 0 ${bg.w} ${bg.h}"
@@ -2541,7 +2541,7 @@ function lightingTabBody(scene) {
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </span>
       </label>
-      <p class="hint grid-hint">On, the Viewer shows only what your Tokens currently see — live sight clear, Explored memory under semi-opaque fog, the unknown solid black — and their sight stamps Explored permanently into the Fog you paint. Off, the Viewer behaves classically (Tokens still shine, nothing gates or stamps). Ambient counts as lit at ≥ 50%: this Scene is at ${Math.round(lighting.level * 100)}%, ${aboveThreshold ? 'so Tokens see everywhere they have line of sight' : 'so Tokens see only lit ground and their darkvision'}.</p>
+      <p class="hint grid-hint">On, the Viewer shows only what your Tokens currently see — live sight clear, the unknown solid black, and Explored areas players can't currently see under semi-opaque fog — and their sight stamps Explored permanently into the Fog you paint. Off, the Viewer behaves classically (Tokens still shine, nothing gates or stamps). Ambient counts as lit at ≥ 50%: this Scene is at ${Math.round(lighting.level * 100)}%, ${aboveThreshold ? 'so Tokens see everywhere they have line of sight' : 'so Tokens see only lit ground and their darkvision'}.</p>
     </div>`;
 }
 
@@ -5122,9 +5122,13 @@ let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
-  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-wall-vertex], .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-wall-vertex], .token-chip, .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
     return; // those surfaces run their own gestures
   }
+  // A Token chip is SVG, not a <button> like a Light marker, so it isn't caught
+  // by the guard above on its markup alone — `.token-chip` is listed there so a
+  // press on a chip yields to the dedicated Token handler (pick/drag, or reach
+  // On/Off when locked) and never arms the marquee (the Light-marker idiom).
   // A press on the Camera frame belongs to its own handler — except on its body
   // over a Measurement, which the Camera yields to (it paints over the shape).
   if (e.target.closest('.camera') && (e.target.closest('.handle') || !objectAtPoint(e.clientX, e.clientY))) {
@@ -6059,17 +6063,17 @@ function paintDmFogCanvas(override = null) {
     mask: dmFog.mask,
   });
   // Stamp the party's current Vision into the live mask as Explored — permanent
-  // reveal, streamed and persisted (throttled) so the Viewer's Explored memory
+  // reveal, streamed and persisted (throttled) so the Viewer's Explored region
   // and a reload both keep it. The hide brush still wins: it runs on the same
   // mask and a later vision pass only re-reveals what is currently visible.
   if (stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
-  drawFogMaskWithVision(canvas, dmFog.mask, visMask, FOG_DM_VISION_STYLE);
+  drawFogMask(canvas, dmFog.mask, FOG_DM_VISION_STYLE, visMask);
 }
 
 // Persisting Explored reveals is throttled: a token wandering a lit room reveals
 // new cells every frame, but the authoritative PNG only needs to catch up a few
 // times a second (the Viewer computes currently-visible itself, so the party's
-// live sight is never waiting on this — only the Explored memory is). The PUT
+// live sight is never waiting on this — only the Explored region is). The PUT
 // bumps fog.rev and every client re-fetches, converging the Explored mask.
 let visionPersistTimer = null;
 function scheduleVisionPersist() {
@@ -6297,13 +6301,14 @@ function paintMeasureObject(id, m) {
 function objectAtPoint(clientX, clientY) {
   const scene = editingScene()?.scene;
   for (const el of document.elementsFromPoint(clientX, clientY)) {
-    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id], [data-wall-id], [data-door-id]');
+    const tagged = el.closest?.('[data-measure-id], [data-text-id], [data-drawing-id], [data-wall-id], [data-door-id], [data-token-id]');
     const id =
       tagged?.dataset.measureId ||
       tagged?.dataset.textId ||
       tagged?.dataset.drawingId ||
       tagged?.dataset.wallId ||
-      tagged?.dataset.doorId;
+      tagged?.dataset.doorId ||
+      tagged?.dataset.tokenId;
     if (!id) continue;
     const o = renderObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
     if (o && !o.locked) return o;
@@ -7044,9 +7049,10 @@ stageEl.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   if (selection.size) clearSelection(); // placing on empty map drops a stale pick (the echo repaints)
   let at = scenePoint(rect, scene.background, e.clientX, e.clientY);
-  // Snap mode honoured: a placed chip lands on the grid centre (the Light idiom
-  // reads the same snap fraction the drag does).
-  if (shouldSnap(e)) at = snapPointToGrid(normalizeGrid(scene.grid), at, snapFraction);
+  // Snap mode honoured: a placed chip lands on the cell CENTRE (ticket 01/map) —
+  // a one-cell chip sits in a cell, not straddling four — so it snaps to centres,
+  // not the corner/half-cell lattice a Measurement or Overlay uses.
+  if (shouldSnap(e)) at = snapPointToCell(normalizeGrid(scene.grid), at);
   const { label, color, light, vision } = tokenTool;
   sendObject({ type: 'object/add', object: { type: 'token', x: at.x, y: at.y, label, color, light, vision } });
 });
@@ -7098,7 +7104,9 @@ function onTokenDrag(e) {
   const d = tokenDrag;
   if (!d) return;
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+  // A dragged chip snaps to the cell CENTRE too (ticket 01/map), matching where
+  // placement drops it — never the corner/half-cell lattice.
+  if (shouldSnap(e)) p = snapPointToCell(d.grid, p);
   if (p.x === d.token.x && p.y === d.token.y) return;
   d.token = { ...d.token, x: p.x, y: p.y };
   d.patch = { x: p.x, y: p.y };

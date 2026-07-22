@@ -169,6 +169,42 @@ test('with no walls a lit region has no clip polygon (the whole disc is lit)', (
   assert.equal(r.poly, null);
 });
 
+// --- visibility-polygon cache (ticket 02, the lighting-cache pattern) ---------
+
+test('a re-solve with the same emitter position and walls reuses the cached sight polygon', () => {
+  const objects = [light({ id: 'l1', x: 400, y: 400 }), wallBox()];
+  const first = litRegions(objects, GRID, BG)[0].poly;
+  // A light-animation frame changes intensity/radius, never the position or the
+  // occluders — so the polygon must be the very same object, not a re-solve.
+  const flickered = [light({ id: 'l1', x: 400, y: 400, radius: 40, intensity: 0.5 }), wallBox()];
+  const second = litRegions(flickered, GRID, BG)[0].poly;
+  assert.strictEqual(second, first, 'unchanged position + walls ⇒ cached polygon reused');
+});
+
+test('moving an emitter or changing the walls re-solves (a fresh polygon)', () => {
+  const walls = wallBox();
+  litRegions([light({ id: 'l1', x: 400, y: 400 }), walls], GRID, BG); // seed the cache
+  const moved = litRegions([light({ id: 'l1', x: 450, y: 400 }), walls], GRID, BG)[0].poly;
+  const back = litRegions([light({ id: 'l1', x: 400, y: 400 }), walls], GRID, BG)[0].poly;
+  // Moving the light invalidates its entry, so the moved solve is a different
+  // polygon than the seeded one; moving back re-solves again (position changed).
+  const movedAgain = litRegions([light({ id: 'l1', x: 450, y: 400 }), walls], GRID, BG)[0].poly;
+  assert.notStrictEqual(moved, back);
+  assert.notStrictEqual(movedAgain, moved, 'a changed key never returns a stale poly');
+});
+
+test('a Token sight polygon and a Token light region cache apart under one id', () => {
+  // A Token owns both a sight source and (when it emits) a lit-region emitter,
+  // both keyed by the Token id — the role prefix keeps them from colliding.
+  const objects = [token({ id: 'tok', x: 400, y: 400, light: { radius: 20, lit: true } }), wallBox()];
+  const regions = visionRegions(objects, DARK, GRID, BG);
+  assert.ok(regions[0].sight, 'the source has a wall-clipped sight polygon');
+  assert.ok(regions[0].lit[0].poly, 'the Token light has its own wall-clipped region');
+  // They are distinct solves (source at the chip vs the light at the chip share a
+  // position here, but are separate cache entries), so neither clobbers the other.
+  assert.notStrictEqual(regions[0].sight, regions[0].lit[0].poly);
+});
+
 // --- pointLit ----------------------------------------------------------------
 
 test('pointLit: the whole Scene is lit above the ambient threshold', () => {

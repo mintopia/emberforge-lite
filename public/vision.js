@@ -60,6 +60,30 @@ export function visionSources(objects) {
   return sources;
 }
 
+// Per-source visibility polygons, memoised across recomputes exactly like the
+// lighting pipeline's (light-canvas.js visCache): a source's sight solve re-runs
+// only when it moves or the blocking geometry changes, never for a light-animation
+// frame (which changes intensity/radius but not positions or occluders). Keyed by
+// `role:id` — a Token owns both a lit-region emitter and a sight source under one
+// object id, so the role namespaces them apart — with the segment set fingerprinted
+// by its coordinates (`key`); the radius is deliberately NOT in the key (the
+// polygon is bounded by the Scene rect, so radius never changes it, ADR-0013).
+const visCache = new Map();
+function cachedVisibility(cacheKey, x, y, segments, key, bounds) {
+  const hit = visCache.get(cacheKey);
+  if (hit && hit.x === x && hit.y === y && hit.key === key) return hit.poly;
+  if (visCache.size > 256) visCache.clear(); // scenes come and go; never hoard
+  const poly = visibilityPolygon({ x, y }, segments, bounds);
+  visCache.set(cacheKey, { x, y, key, poly });
+  return poly;
+}
+
+// A blocking-segment set fingerprinted by its coordinates — the cache key's
+// occluder half, cheap next to a visibility solve (light-canvas.js segsKey).
+function segmentsKey(segments) {
+  return segments.map((s) => `${s.a.x},${s.a.y},${s.b.x},${s.b.y}`).join(';');
+}
+
 // Every lit region as a wall-clipped light disc: for each emitting Light (placed
 // or a Token's own, via lightEmitters), its line-of-sight polygon from the
 // light's position intersected with a disc of its radius. A point is lit iff it
@@ -67,16 +91,21 @@ export function visionSources(objects) {
 // lighting clip) so radius animation never changes it; the radius disc is the
 // falloff-inclusive full reach (ADR-0013: "full radius incl. falloff rim"). When
 // the Scene is fully lit (ambient >= threshold) the caller skips this entirely —
-// everything is lit — so this is only built for the dark-scene case.
+// everything is lit — so this is only built for the dark-scene case. Each
+// emitter's sight polygon rides the shared per-source cache, so a recompute that
+// only moved one Token re-solves that one, not the whole rig.
 export function litRegions(objects, grid, background) {
   const segments = blockingSegments(objects);
   const bounds = { x: 0, y: 0, w: background?.w || 1, h: background?.h || 1 };
+  const key = segments.length ? segmentsKey(segments) : '';
   const regions = [];
   for (const emitter of lightEmitters(objects)) {
     if (!lightEmits(emitter)) continue; // Off or Hidden emits no light, lights nothing
     const radius = lightRadiusPixels(grid, emitter);
     if (!(radius > 0)) continue;
-    const poly = segments.length ? visibilityPolygon({ x: emitter.x, y: emitter.y }, segments, bounds) : null;
+    const poly = segments.length
+      ? cachedVisibility(`lit:${emitter.id}`, emitter.x, emitter.y, segments, key, bounds)
+      : null;
     regions.push({ x: emitter.x, y: emitter.y, radius, poly });
   }
   return regions;
@@ -128,10 +157,14 @@ export function pointLit(point, context) {
 // lighting visibility cache (light-canvas.js).
 export function visionContext(objects, lighting, grid, background) {
   const fullyLit = sceneFullyLit(lighting);
+  const segments = blockingSegments(objects);
   return {
     fullyLit,
     lit: fullyLit ? [] : litRegions(objects, grid, background),
-    segments: blockingSegments(objects),
+    segments,
+    // The occluder fingerprint each source's sight solve keys its cache on,
+    // built once per context so a whole-mask sweep pays for it a single time.
+    segmentsKey: segments.length ? segmentsKey(segments) : '',
     bounds: { x: 0, y: 0, w: background?.w || 1, h: background?.h || 1 },
     grid,
     sources: visionSources(objects),
@@ -144,7 +177,7 @@ export function visionContext(objects, lighting, grid, background) {
 // the polygon test exactly as the lighting pipeline does).
 function sightPolygon(source, context) {
   return context.segments.length
-    ? visibilityPolygon({ x: source.x, y: source.y }, context.segments, context.bounds)
+    ? cachedVisibility(`sight:${source.id}`, source.x, source.y, context.segments, context.segmentsKey, context.bounds)
     : null;
 }
 

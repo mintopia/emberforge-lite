@@ -105,7 +105,8 @@ const GEOMETRY = {
     const g = normalizeDoor(o);
     return { points: g.points, open: g.open };
   },
-  // A Token is a party marker with an embedded light and a Vision (ADR-0013).
+  // A Token is a chip standing where the party stands, with an embedded light
+  // and a Vision (ADR-0013).
   // Like a Wall/Door it carries no Shared axis — the chip is DM chrome players
   // never see, while its light illuminates both views; the strip below drops a
   // stray one. The geometry gate owns position, label, colour, the None-or-

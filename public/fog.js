@@ -149,36 +149,29 @@ export function sceneStampToMask(stamp, scene, mask) {
 // canvas: a fixed colour with per-cell alpha driven by the fog opacity. The DM
 // passes a cool tint at partial `maxAlpha` (prep through it); the Viewer passes
 // black at full alpha (players learn nothing). Same mask, two renderings.
-export function fogToRGBA(mask, { r, g, b, maxAlpha = 255 }) {
-  const { data, w, h } = mask;
-  const out = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < data.length; i++) {
-    const j = i * 4;
-    out[j] = r;
-    out[j + 1] = g;
-    out[j + 2] = b;
-    out[j + 3] = Math.round((data[i] / FOGGED) * maxAlpha);
-  }
-  return out;
-}
-
-// The three-state Fog rendering (ADR-0013, Player Vision on): the same mask, but
-// each REVEALED (Explored) cell splits on whether it is currently visible — the
-// party can see it right now (union of visible Tokens' Vision, rasterised into
-// `visMask`, 255 = visible). Three outcomes per cell, driven by the fog value
-// and the visibility byte:
+//
+// `visMask` (optional) turns on the three-state Fog rendering (ADR-0013, Player
+// Vision on): the same mask, but each REVEALED (Explored) cell splits on whether
+// it is currently visible — the party can see it right now (union of visible
+// Tokens' Vision, rasterised into `visMask`, 255 = visible). Three outcomes per
+// cell, driven by the fog value and the visibility byte:
 //   FOGGED (unexplored)            → full `style` (solid black on the Viewer,
 //                                    the cool tint in the DM View) — unchanged.
 //   REVEALED & currently visible   → clear (alpha 0) — the party sees it now.
-//   REVEALED & not visible now     → `style.exploredAlpha` — Explored memory
-//                                    under semi-opaque fog (Viewer) / reduced
-//                                    tint (DM View).
+//   REVEALED & not visible now     → `style.exploredAlpha` — an Explored area
+//                                    the party can't currently see, under
+//                                    semi-opaque fog (Viewer) / reduced tint
+//                                    (DM View).
 // Partial fog values between REVEALED and FOGGED (the soft brush ring) scale
 // their alpha between the visible/explored floor and the full fogged ceiling, so
 // a feathered edge stays feathered. With `visMask` all-zero (no visible Token)
 // every Explored cell reads as not-visible — Explored-everywhere, never clear —
 // which is exactly the "no visible Token ⇒ nothing currently visible" rule.
-export function fogToRGBAWithVision(mask, visMask, { r, g, b, maxAlpha = 255, exploredAlpha = 255 }) {
+//
+// With no `visMask` (Player Vision off) the floor is 0 everywhere, so the alpha
+// is simply the fog value scaled to `maxAlpha` — the classic single-tint
+// rendering, byte-for-byte.
+export function fogToRGBA(mask, { r, g, b, maxAlpha = 255, exploredAlpha = 255 }, visMask = null) {
   const { data, w, h } = mask;
   const vis = visMask?.data ?? null;
   const out = new Uint8ClampedArray(w * h * 4);
@@ -187,12 +180,12 @@ export function fogToRGBAWithVision(mask, visMask, { r, g, b, maxAlpha = 255, ex
     out[j] = r;
     out[j + 1] = g;
     out[j + 2] = b;
-    // The floor a fully-REVEALED cell renders at: clear where currently visible,
-    // the Explored (semi-opaque) alpha otherwise. The full fog alpha is the
-    // ceiling at FOGGED; the cell's fog value interpolates between them, so an
-    // unexplored cell is full and a soft-brush edge fades cleanly.
-    const visible = vis ? vis[i] >= 128 : false;
-    const floor = visible ? 0 : exploredAlpha;
+    // The floor a fully-REVEALED cell renders at: 0 (clear) with no visibility
+    // buffer or where currently visible, the Explored (semi-opaque) alpha for an
+    // Explored-but-unseen cell. The full fog alpha is the ceiling at FOGGED; the
+    // cell's fog value interpolates between them, so an unexplored cell is full
+    // and a soft-brush edge fades cleanly.
+    const floor = vis && vis[i] < 128 ? exploredAlpha : 0;
     const t = data[i] / FOGGED; // 0 at REVEALED, 1 at FOGGED
     out[j + 3] = Math.round(floor + (maxAlpha - floor) * t);
   }

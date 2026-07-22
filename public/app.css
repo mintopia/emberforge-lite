@@ -2671,7 +2671,7 @@ body.viewer {
    the Light markers it's DM chrome the Viewer never renders. It never eats
    pointer events itself — each chip's disc does, armed under the tools that
    pick a chip. The chip is genuinely one grid cell across (Scene-Space units,
-   no counter-scaling), so it sits on the map like a mini, not a floating UI
+   no counter-scaling), so it sits in a cell on the map, not as a floating UI
    marker. */
 .token-layer {
   position: absolute;
@@ -2711,12 +2711,18 @@ body.viewer {
   cursor: grab;
 }
 
-/* Selection brightens with an ember ring rather than recolouring — a selected
-   chip must still read as its party colour, just picked (the wall/light rule). */
+/* Selection rings the chip with ember rather than recolouring — a selected chip
+   must still read as its party colour, just picked (the wall/light rule). The
+   default chip fill is itself ember (#e08a3c), so a bare ember stroke would
+   vanish into it; a dark separating halo sits under the ember ring (the
+   --ring-focus "bg gap + ember ring" idiom, DESIGN.md) so the pick reads on any
+   fill, ember included. */
 .token-chip.is-selected .token-disc {
-  stroke: var(--ember);
+  stroke: var(--ember-bright);
   stroke-width: 3;
-  filter: drop-shadow(0 0 calc(6px / var(--zoom, 1)) var(--ember-glow));
+  filter:
+    drop-shadow(0 0 calc(1.5px / var(--zoom, 1)) var(--bg))
+    drop-shadow(0 0 calc(6px / var(--zoom, 1)) var(--ember-glow));
 }
 
 /* A hidden Token keeps a faded ghost chip whatever tool is active, so it stays
