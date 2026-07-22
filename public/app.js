@@ -1611,33 +1611,6 @@ const ICON_WALL =
 const ICON_FOLDER =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/></svg>';
 
-// The type-filter icon bar: one toggle button per filterable type, using the
-// same glyphs as their list rows. None lit = show all (the default); lit =
-// active (ember highlight so the filter state is unmissable — ticket 08 will
-// persist this per scene and a silent filter would make rows "vanish").
-// Measurement gets the ruler icon as its representative glyph.
-// This map stays in sync with FILTERABLE_TYPES from typeFilter.js.
-const TYPE_FILTER_ICONS = {
-  overlay: ICON_IMAGE,
-  text: ICON_TYPE,
-  drawing: ICON_PEN,
-  measurement: ICON_RULER,
-  light: ICON_FLAME,
-  wall: ICON_WALL,
-  door: ICON_DOOR,
-  group: ICON_FOLDER,
-};
-const TYPE_FILTER_LABELS = {
-  overlay: 'Overlay images',
-  text: 'Text',
-  drawing: 'Drawings',
-  measurement: 'Measurements',
-  light: 'Lights',
-  wall: 'Walls',
-  door: 'Doors',
-  group: 'Groups',
-};
-
 function typeFilterBarHtml() {
   const buttons = FILTERABLE_TYPES.map((t) => {
     const on = activeTypeFilters.has(t);
@@ -2323,6 +2296,35 @@ const ICON_FLAME =
 // brickwork.
 const ICON_DOOR =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 20V6a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v14"/><path d="M2 20h20"/><path d="M14 12v.01"/></svg>';
+
+// The type-filter icon bar: one toggle button per filterable type, using the
+// same glyphs as their list rows. None lit = show all (the default); lit =
+// active (ember highlight so the filter state is unmissable — ticket 08 will
+// persist this per scene and a silent filter would make rows "vanish").
+// Measurement gets the ruler icon as its representative glyph.
+// This map stays in sync with FILTERABLE_TYPES from typeFilter.js.
+// Defined after the ICON_* consts it references so its object literal does not
+// read them in their temporal dead zone at module evaluation.
+const TYPE_FILTER_ICONS = {
+  overlay: ICON_IMAGE,
+  text: ICON_TYPE,
+  drawing: ICON_PEN,
+  measurement: ICON_RULER,
+  light: ICON_FLAME,
+  wall: ICON_WALL,
+  door: ICON_DOOR,
+  group: ICON_FOLDER,
+};
+const TYPE_FILTER_LABELS = {
+  overlay: 'Overlay images',
+  text: 'Text',
+  drawing: 'Drawings',
+  measurement: 'Measurements',
+  light: 'Lights',
+  wall: 'Walls',
+  door: 'Doors',
+  group: 'Groups',
+};
 // Select is a real tab, first in the rail: the neutral pointer the bar returns to
 // when the active tool is clicked again (or V is pressed). At rest its lit tab is
 // the "you are here" — the bar always shows exactly one active tool.
