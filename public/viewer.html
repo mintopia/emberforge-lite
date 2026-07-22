@@ -34,6 +34,7 @@
       import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
       import { blockingSegments } from "./wall.js";
       import { flattenResolved } from "./objects.js";
+      import { lightEmitters } from "./token.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -143,7 +144,7 @@
             ? ""
             : `<image id="viewer-light" href="${illuminationDataURL({
                 lighting: p.scene.lighting,
-                lights: stack.filter((o) => o.type === "light"),
+                lights: lightEmitters(stack),
                 grid,
                 background: p.scene.background,
                 style: LIGHT_VIEWER_STYLE,
@@ -207,8 +208,8 @@
           p?.scene.background &&
           !lightingIdle(p.scene.lighting) &&
           !reducedMotion?.matches &&
-          flattenResolved(p.scene.objects ?? []).some(
-            (o) => o.type === "light" && lightEmits(o, { onViewer: true }) && lightAnimates(o),
+          lightEmitters(flattenResolved(p.scene.objects ?? [])).some(
+            (o) => lightEmits(o, { onViewer: true }) && lightAnimates(o),
           );
         if (!animate) {
           if (lightTimer) {
@@ -231,7 +232,7 @@
             "href",
             illuminationDataURL({
               lighting: pn.scene.lighting,
-              lights: stackN.filter((o) => o.type === "light"),
+              lights: lightEmitters(stackN),
               grid: normalizeGrid(pn.scene.grid),
               background: pn.scene.background,
               style: LIGHT_VIEWER_STYLE,

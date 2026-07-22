@@ -142,7 +142,11 @@ export function partitionForLighting(objects) {
       afterFog = true;
       continue;
     }
-    if (o.type === 'light') continue;
+    // A Light paints no stack pixels — its glow lives in the lighting buffer.
+    // A Token is the same: its chip is DM-View chrome (its own marker layer,
+    // never the Viewer), and its embedded light joins the buffer via
+    // lightEmitters (token.js), so it darkens nothing and floats nowhere here.
+    if (o.type === 'light' || o.type === 'token') continue;
     if (afterFog) aboveFog.push(o);
     else if (o.type === 'overlay' || ((o.type === 'text' || o.type === 'drawing') && o.litBy === true)) lit.push(o);
     else unlit.push(o);

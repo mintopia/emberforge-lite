@@ -25,6 +25,7 @@ import {
   DEFAULT_LIGHT_FALLOFF,
 } from '../public/light.js';
 import { defaultGrid } from '../public/grid.js';
+import { normalizeToken, lightEmitters } from '../public/token.js';
 
 // --- normalizeLight ----------------------------------------------------------
 
@@ -176,6 +177,39 @@ test('the stack splits into lit / unlit / above-fog per the exemption matrix', (
   assert.deepEqual(unlit.map((o) => o.id), ['t1', 'm1'], 'signals render over the lighting canvas');
   assert.deepEqual(aboveFog.map((o) => o.id), ['o2', 'm2'], 'floaters over fog escape darkening');
   assert.ok(![...lit, ...unlit, ...aboveFog].some((o) => o.type === 'light'), 'a Light paints no stack pixels');
+});
+
+test('a Token paints no stack pixels — like a Light, it never buckets', () => {
+  // The chip is DM-View chrome (its own marker layer); its embedded light joins
+  // the lighting buffer via lightEmitters, not the stack paint. So a Token must
+  // fall out of every partition bucket, exactly as a Light does.
+  const stack = [
+    { id: 'o1', type: 'overlay' },
+    { id: 'tk1', type: 'token', light: null },
+    { id: 'tk2', type: 'token', light: { radius: 20, lit: true } },
+    { id: 'fog', type: 'fog' },
+    { id: 'o2', type: 'overlay' },
+  ];
+  const { lit, unlit, aboveFog } = partitionForLighting(stack);
+  assert.ok(![...lit, ...unlit, ...aboveFog].some((o) => o.type === 'token'), 'no Token in any bucket');
+  assert.deepEqual(lit.map((o) => o.id), ['o1']);
+  assert.deepEqual(aboveFog.map((o) => o.id), ['o2']);
+});
+
+test('an emitting Token comes out of the emits path lighting BOTH views', () => {
+  // The crux of ticket 01: a Token has no Shared axis, yet its torch must light
+  // the Viewer like a Shared Light. lightEmitters folds it in as shared.
+  const token = { ...normalizeToken({ id: 'tk1', x: 5, y: 6, light: { radius: 20, lit: true } }), type: 'token', visible: true };
+  const [e] = lightEmitters([token]);
+  assert.equal(lightEmits(e), true, 'DM View');
+  assert.equal(lightEmits(e, { onViewer: true }), true, 'Viewer');
+  // Off / None / Hidden emit nothing on either view.
+  const off = { ...token, light: { ...token.light, lit: false } };
+  assert.equal(lightEmitters([off]).some((x) => lightEmits(x)), false);
+  const none = { ...token, light: null };
+  assert.equal(lightEmitters([none]).length, 0);
+  const hidden = { ...token, visible: false };
+  assert.equal(lightEmitters([hidden]).some((x) => lightEmits(x, { onViewer: true })), false);
 });
 
 test('a stack with no Fog marker treats everything as below fog', () => {

@@ -18,7 +18,7 @@ import { defaultGrid, normalizeGrid } from '../public/grid.js';
 import { defaultOverlay } from '../public/overlays.js';
 import { measurementPixels } from '../public/measure.js';
 import { fogMaskSize } from '../public/fog.js';
-import { defaultLighting, normalizeLighting } from '../public/light.js';
+import { defaultLighting, normalizeLighting, normalizeLight } from '../public/light.js';
 import {
   normalizeObject,
   isFogLayer,
@@ -536,6 +536,16 @@ export class Store {
           object = normalizeObject({ ...desc, id: this.#newId(), type: 'door' });
           if (object.points.length === 0) return null;
           at = objects.length;
+        } else if (desc.type === 'token') {
+          // A Token is a party marker at a point in Scene Space (ADR-0013);
+          // everything else has a sane default in the normalizeToken gate
+          // (label "P", the ember chip colour, light None, darkvision 0). Like
+          // a Light it needs a placement, and like a Wall/Door it has no Shared
+          // axis (stripped by the normalizeObject gate). Its z-slot never
+          // affects its light, so it just lands on top.
+          if (![desc.x, desc.y].every(Number.isFinite)) return null;
+          object = normalizeObject({ ...desc, id: this.#newId(), type: 'token' });
+          at = objects.length;
         } else if (desc.type === 'group') {
           // A Group gathers Objects into one slot (ADR-0011). normalizeObject
           // recurses each child through the same gate and drops an illegal
@@ -702,6 +712,31 @@ export class Store {
           // same patch (ticket 05).
           if (Array.isArray(patch.points)) merged.points = patch.points;
           if (typeof patch.open === 'boolean') merged.open = patch.open;
+        } else if (current.type === 'token') {
+          // Position (a chip drag), the 1–2 char label, the chip colour, and
+          // the darkvision Vision — each type-checked here, value-checked by
+          // the normalizeToken gate below (an over-long label, a junk colour or
+          // a negative distance fall back there).
+          for (const k of ['x', 'y']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          if (typeof patch.label === 'string') merged.label = patch.label;
+          if (typeof patch.color === 'string') merged.color = patch.color;
+          if (patch.vision && typeof patch.vision === 'object' && Number.isFinite(patch.vision.darkvision)) {
+            merged.vision = { darkvision: patch.vision.darkvision };
+          }
+          // The embedded light rides the same patch (ADR-0013). `null` is None
+          // (the preset picker's None chip, or clearing the light). An object
+          // merges onto the current light — a preset chip sends the whole
+          // slice, a knob or the On/Off chip a single field — over a default
+          // Light when the Token was None, so turning one on from None works.
+          // The normalizeToken gate re-runs the Light field logic below.
+          if ('light' in patch) {
+            if (patch.light === null) merged.light = null;
+            else if (patch.light && typeof patch.light === 'object') {
+              merged.light = { ...(current.light ?? normalizeLight({})), ...patch.light };
+            }
+          }
         }
         const object = normalizeObject(merged);
         // The strokeless gate, like the empty-Text one: a patch may not erase

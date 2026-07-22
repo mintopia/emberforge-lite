@@ -749,6 +749,82 @@ test('updating a Drawing replaces strokes and restyles through the gate', () => 
   assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
 });
 
+// --- Token (ADR-0013, ticket 01) ---------------------------------------------
+
+function addToken(store, sceneId, t = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'token', x: 100, y: 200, ...t },
+  });
+}
+
+test('object/add lands a Token on top, born with the default chip and no light', () => {
+  const store = storeWithBackground();
+  const state = addToken(store, 'id2', { label: 'A1', color: '#4aa3ff' });
+  const objects = state.campaigns[0].scenes[0].objects;
+  assert.deepEqual(objects.map((o) => o.type), ['fog', 'token'], 'a Token lands above Fog like a Light');
+  const tk = objects[1];
+  assert.deepEqual([tk.x, tk.y], [100, 200]);
+  assert.deepEqual([tk.label, tk.color], ['A1', '#4aa3ff']);
+  assert.equal(tk.light, null, 'a new Token emits nothing — None');
+  assert.deepEqual(tk.vision, { darkvision: 0 });
+  assert.equal('shared' in tk, false, 'a Token has no Shared axis');
+  assert.equal(tk.visible, true);
+});
+
+test('a Token add needs a placement (x/y finite) like a Light', () => {
+  const store = storeWithBackground();
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'token' } }), null);
+  assert.equal(store.apply({ type: 'object/add', id: 'id2', object: { type: 'token', x: 'a', y: 1 } }), null);
+});
+
+test('object/update moves a Token, relabels, recolours and sets darkvision through the gate', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addToken(store, 'id2'))[0].id;
+  const next = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { x: 300, y: 400, label: 'PARTY', color: '#00ff88', vision: { darkvision: 60 } },
+  });
+  const tk = objectsOf(next)[0];
+  assert.deepEqual([tk.x, tk.y], [300, 400]);
+  assert.equal(tk.label, 'PA', 'the label clamps to two chars through the gate');
+  assert.equal(tk.color, '#00ff88');
+  assert.deepEqual(tk.vision, { darkvision: 60 });
+  // A negative distance clamps to 0 (never merges junk).
+  const clamped = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { vision: { darkvision: -5 } } });
+  assert.deepEqual(objectsOf(clamped)[0].vision, { darkvision: 0 });
+});
+
+test("a Token's embedded light rides object/update: None → preset → knob → On/Off", () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addToken(store, 'id2'))[0].id;
+  // A preset sends the whole slice, turning the Token's light on from None.
+  const torched = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { light: { color: '#ff9a3c', intensity: 1, radius: 20, falloff: 0.5, lit: true, flicker: true, animation: 'none', speed: 0.5 } },
+  });
+  let tk = objectsOf(torched)[0];
+  assert.equal(tk.light.radius, 20);
+  assert.equal(tk.light.lit, true);
+  assert.equal('x' in tk.light, false, 'the embedded light owns no position');
+  // A single knob merges onto the current light, leaving the rest.
+  const dimmer = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { light: { intensity: 0.5 } } });
+  tk = objectsOf(dimmer)[0];
+  assert.equal(tk.light.intensity, 0.5);
+  assert.equal(tk.light.radius, 20, 'the untouched fields survive the merge');
+  // The chip's On/Off is a single-field light patch.
+  const off = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { light: { lit: false } } });
+  assert.equal(objectsOf(off)[0].light.lit, false);
+  // None clears the light back to nothing.
+  const cleared = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { light: null } });
+  assert.equal(objectsOf(cleared)[0].light, null);
+});
+
 // --- object/paste (ticket 03) ----------------------------------------------
 
 // A paste id in the one shape the store accepts from a client (crypto.randomUUID),

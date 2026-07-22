@@ -107,7 +107,7 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door', 'group']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door', 'token', 'group']);
 });
 
 // --- Group: the one-level nested stack (ADR-0011, ticket 05) ------------------
@@ -290,6 +290,50 @@ test('a door Object carries no shared axis either, and is born Closed (ticket 05
   });
   assert.equal('shared' in d, false, 'not shared:false — the field is absent');
   assert.equal(normalizeObject({ type: 'door', points: [], open: true }).open, true);
+});
+
+test('a token Object carries no shared axis either — chip is DM-only, light hits both (ADR-0013)', () => {
+  const tk = normalizeObject({
+    id: 'tk1',
+    type: 'token',
+    x: 300,
+    y: 400,
+    label: 'A1',
+    color: '#4aa3ff',
+    shared: true, // a stray message says Shared — the axis doesn't exist for Tokens
+    locked: true,
+    light: null,
+    vision: { darkvision: 60 },
+  });
+  assert.deepEqual(tk, {
+    id: 'tk1',
+    type: 'token',
+    name: '',
+    visible: true,
+    locked: true,
+    x: 300,
+    y: 400,
+    label: 'A1',
+    color: '#4aa3ff',
+    light: null,
+    vision: { darkvision: 60 },
+  });
+  assert.equal('shared' in tk, false, 'not shared:false — the field is absent');
+  // The embedded light is the Light field slice (None by default), and the
+  // label/colour/darkvision clamp field by field through the Token core.
+  const lit = normalizeObject({ type: 'token', x: 0, y: 0, label: 'PARTY', light: { radius: 20 } });
+  assert.equal(lit.label, 'PA');
+  assert.equal(lit.light.radius, 20);
+  assert.equal('x' in lit.light, false, 'the embedded light owns no position — the Token does');
+});
+
+test('a token child in a group is stripped of Shared through the same gate', () => {
+  const g = normalizeObject({
+    id: 'g1',
+    type: 'group',
+    children: [{ id: 'tk', type: 'token', x: 1, y: 2, shared: true }],
+  });
+  assert.equal('shared' in g.children[0], false, 'a token child keeps no shared axis');
 });
 
 test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {

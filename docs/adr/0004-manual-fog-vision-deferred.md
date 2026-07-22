@@ -1,3 +1,5 @@
+Status: superseded by ADR-0013 (vision), ADR-0009 (lighting), ADR-0010 (walls/doors)
+
 # Manual fog for v1; dynamic vision/lighting deferred
 
 v1 fog is painted entirely by hand with reveal/hide brushes. Automatic line-of-sight, dynamic lighting, and the wall/door geometry they require are explicitly out of scope for now, but are a known desired future direction.

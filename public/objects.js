@@ -29,6 +29,7 @@ import { normalizeDrawing } from './drawing.js';
 import { normalizeLight, normalizeLighting } from './light.js';
 import { normalizeWall } from './wall.js';
 import { normalizeDoor } from './door.js';
+import { normalizeToken } from './token.js';
 
 export const FOG_LAYER_ID = 'fog';
 
@@ -104,6 +105,15 @@ const GEOMETRY = {
     const g = normalizeDoor(o);
     return { points: g.points, open: g.open };
   },
+  // A Token is a party marker with an embedded light and a Vision (ADR-0013).
+  // Like a Wall/Door it carries no Shared axis — the chip is DM chrome players
+  // never see, while its light illuminates both views; the strip below drops a
+  // stray one. The geometry gate owns position, label, colour, the None-or-
+  // Light-slice `light`, and the darkvision Vision.
+  token(o) {
+    const g = normalizeToken(o);
+    return { x: g.x, y: g.y, label: g.label, color: g.color, light: g.light, vision: g.vision };
+  },
   // A Group's "geometry" is its ordered members (ADR-0011): a stack within the
   // stack, one level deep. Each child passes back through this same gate, and a
   // child that can't be grouped — a Group (no nesting), the Fog layer, or the
@@ -142,8 +152,10 @@ export function normalizeObject(obj) {
     // players never see, while a visible Wall occludes both views alike — so
     // the field is absent, not false, and a stray one is stripped right here.
     // A Door is the same kind of thing (ticket 05): its marker is DM chrome,
-    // its Closed state occludes both views.
-    ...(type === 'wall' || type === 'door' ? {} : { shared: o.shared === true }),
+    // its Closed state occludes both views. A Token (ADR-0013) joins them: its
+    // chip is DM-only, but its embedded light illuminates both views, so it has
+    // no Shared axis either.
+    ...(type === 'wall' || type === 'door' || type === 'token' ? {} : { shared: o.shared === true }),
     locked: o.locked === true,
     ...GEOMETRY[type](o),
   };

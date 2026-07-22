@@ -25,10 +25,10 @@ A single prepared map belonging to a Campaign: one background image, a grid, and
 _Avoid_: map, board, level
 
 **Object**:
-A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, a Measurement, a Light, a Wall, or a Door. Every Object carries a lock and up to two independent axes, whatever its type:
-- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer (for a Wall or Door, it also stops blocking light). A hidden Light or Door keeps a faded ghost of its marker in the DM View, whatever tool is active; a hidden Wall shows nothing.
-- **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal. Walls and Doors have no Shared axis: they are invisible to players by nature and always take effect on both views.
-- **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list — except a locked Light or Door, whose marker can still be clicked on the map to reach its On/Off or Open/Closed control (locking pins geometry, not state).
+A discrete, persisted, z-ordered thing that lives in a Scene's stack — an Overlay, a Text, a Drawing, a Measurement, a Light, a Wall, a Door, or a Token. Every Object carries a lock and up to two independent axes, whatever its type:
+- **Visible / Hidden** — Hidden removes it from both the DM View and the Viewer (for a Wall or Door, it also stops blocking light; for a Token, it also stops its light and its Vision). A hidden Light, Door, or Token keeps a faded ghost of its marker in the DM View, whatever tool is active; a hidden Wall shows nothing.
+- **Shared / DM-only** — Shared means players see it (when visible); DM-only means only the DM does. DM-only is the counterpart to Shared and carries the DM's own signal colour, distinct from the azure Shared signal. Walls, Doors, and Tokens have no Shared axis: they are invisible to players by nature and always take effect on both views.
+- **Locked** — a Locked Object can't be moved or resized on the map; it's still shown, and can only be picked by its row in the object list — except a locked Light, Door, or Token, whose marker can still be clicked on the map to reach its On/Off or Open/Closed control (locking pins geometry, not state).
 The Fog is a layer in the same stack but is not an Object: it can't be hidden, locked, or shared, only re-ordered.
 _Avoid_: item, element, shape, entity
 
@@ -41,7 +41,7 @@ The cell overlay on a Scene. Square or hex (hex carries an orientation); configu
 _Avoid_: mesh, tiles, squares
 
 **Fog**:
-A freeform raster mask over a Scene's Scene Space that hides map areas. The DM paints it with reveal and hide brushes of varying size; brush edges have a short soft falloff. Stored per Scene as a reduced-resolution 8-bit PNG. The DM sees hidden areas as a translucent tint (so they can prep through it); the Viewer renders hidden areas as solid black. Fog is a single layer positioned within the Scene's Object stack: Objects below it are occluded by fog on the Viewer, Objects above it float over fog — so dragging Fog up or down in the object list is how the DM controls what fog hides. Fog itself is never hidden, locked, or shared.
+A freeform raster mask over a Scene's Scene Space that hides map areas. The DM paints it with reveal and hide brushes of varying size; brush edges have a short soft falloff. Stored per Scene as a reduced-resolution 8-bit PNG. The DM sees hidden areas as a translucent tint (so they can prep through it); the Viewer renders hidden areas as solid black. When the Scene's Player Vision is on, revealed areas split further: areas inside a Token's current Vision render clear, Explored areas outside it render under semi-opaque fog on the Viewer (a reduced-strength tint in the DM View). Fog is a single layer positioned within the Scene's Object stack: Objects below it are occluded by fog on the Viewer, Objects above it float over fog — so dragging Fog up or down in the object list is how the DM controls what fog hides. Fog itself is never hidden, locked, or shared.
 _Avoid_: fog of war (in code), mask (ambiguous), cover
 
 **Overlay**:
@@ -75,6 +75,22 @@ _Avoid_: barrier, occluder, obstacle, line-of-sight blocker
 **Door**:
 An Object that is a single blocking segment with an **Open / Closed** state: Closed blocks light exactly like a Wall segment; Open blocks nothing while keeping its marker in the DM View. Like a Wall, it is invisible to players and has no Shared axis. Converting a Wall segment into a Door splits that Wall; a new Door starts Closed.
 _Avoid_: gate, portal, opening, passage
+
+**Token**:
+An Object that stands where one or more party members stand in a Scene. It renders only in the DM View — a circular, grid-cell-sized chip with a short configurable label (1–2 characters, default "P") and a configurable colour; players never see the chip. A Token carries an embedded light — the same fields, presets, and On/Off toggle as a Light, defaulting to None — whose light illuminates both views and is blocked by Walls and closed Doors like any Light. It also carries a Vision. Like Walls and Doors it has no Shared axis; Hidden stops everything it does; Locked pins its position but leaves its marker controls clickable.
+_Avoid_: party marker, pawn, mini, character, piece
+
+**Vision**:
+What a Token currently sees: every point with an unobstructed line of sight from the Token's chip centre (Walls and closed Doors block sight exactly as they block light) that is either lit or within the Token's darkvision distance. A point is lit when it lies inside the wall-clipped radius of any emitting Light — placed or another Token's — or anywhere at all when the Scene's Ambient Light Level is 50% or higher. Sight into lit areas has no distance limit. Darkvision is a distance in feet (0 = none); presets: Normal, Darkvision 60, Darkvision 120, Devil's Sight (120 ft — not tracked as a distinct ability).
+_Avoid_: line of sight (only the occlusion half), sight radius, field of view
+
+**Player Vision**:
+A per-Scene setting (default off, set in the Lighting tab) that puts the party's Vision in charge of what players see. Off: the Viewer behaves classically — painted Fog, lighting, and wall shadows only; Tokens don't gate visibility (their light still shines) and nothing is stamped Explored. On: players see only what Tokens currently see — unexplored areas solid black, Explored-but-unseen areas semi-opaque, currently visible areas clear; with no visible Token, nothing is currently visible.
+_Avoid_: fog of war mode, vision mode, visibility toggle
+
+**Explored**:
+The parts of a Scene that have ever been inside any Token's Vision while Player Vision is on. Entering a Token's Vision stamps reveal into the Scene's Fog mask permanently — the same mask the DM paints — the moment the Vision reaches it (a drag, a Door opening, a Light turning on). The hide brush re-hides Explored areas; manual paint always wins over history.
+_Avoid_: discovered, memory, seen (ambiguous with currently visible)
 
 **Group**:
 An Object that gathers other Objects into one named entry in a Scene's stack. One level deep — a Group never contains a Group; Fog and the Camera can never be grouped. Members keep their own order inside it, and the Group's Lock / Shared / Visible act as overrides: the restrictive side wins for every member (locked, DM-only, or hidden Group), the permissive side defers to each member's own setting. On the map a member is picked directly, as if ungrouped; the Group itself is picked by its row.

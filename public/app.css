@@ -2665,6 +2665,76 @@ body.viewer {
   opacity: 0.35;
 }
 
+/* --- Tokens (party chips, DM View only — ADR-0013) ------------------------ */
+
+/* The chip layer floats above the Object stack and the wall/door chrome; like
+   the Light markers it's DM chrome the Viewer never renders. It never eats
+   pointer events itself — each chip's disc does, armed under the tools that
+   pick a chip. The chip is genuinely one grid cell across (Scene-Space units,
+   no counter-scaling), so it sits on the map like a mini, not a floating UI
+   marker. */
+.token-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The disc: the Token's own colour, a thin dark rim so a pale chip still reads
+   against a bright map, the label in a legible ink chosen for contrast. */
+.token-chip .token-disc {
+  fill: var(--token-color, var(--ember));
+  stroke: oklch(0.16 0.005 45 / 0.75);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.token-chip .token-label {
+  fill: var(--ink);
+  font-family: "Hanken Grotesk", system-ui, sans-serif;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: oklch(0.16 0.005 45 / 0.65);
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* The disc is the pick surface, armed only under Select and the Token tool —
+   everywhere else the chip is inert chrome. A locked chip stays pickable under
+   Select so its light On/Off is reachable (the handler refuses the drag), the
+   locked-Light rule. */
+.scene-canvas.is-select .token-chip .token-disc,
+.scene-canvas.is-token-edit .token-chip .token-disc {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+/* Selection brightens with an ember ring rather than recolouring — a selected
+   chip must still read as its party colour, just picked (the wall/light rule). */
+.token-chip.is-selected .token-disc {
+  stroke: var(--ember);
+  stroke-width: 3;
+  filter: drop-shadow(0 0 calc(6px / var(--zoom, 1)) var(--ember-glow));
+}
+
+/* A hidden Token keeps a faded ghost chip whatever tool is active, so it stays
+   findable (the Light/Door ghost precedent). */
+.token-chip.is-hidden {
+  opacity: 0.35;
+}
+
+/* Placing a Token: the whole map is the drop surface, so the Camera frame steps
+   aside and the cursor reads as a crosshair (the Light/Wall/Ping edit idiom). */
+.scene-canvas.is-token-edit {
+  cursor: crosshair;
+  touch-action: none;
+}
+.scene-canvas.is-token-edit .camera {
+  pointer-events: none;
+}
+
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */
 
 /* The Ping layer is the topmost ephemeral layer — above Measurements, below the

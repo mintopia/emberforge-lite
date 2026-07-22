@@ -26,6 +26,7 @@ export const FILTERABLE_TYPES = Object.freeze([
   'light',
   'wall',
   'door',
+  'token',
   'group',
 ]);
 

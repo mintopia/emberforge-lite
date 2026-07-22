@@ -54,6 +54,7 @@ import {
   WALL_MIN_CLOSED,
 } from './wall.js';
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
+import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash } from './hashRoute.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
@@ -122,6 +123,17 @@ function sceneDrawings(scene) {
 }
 function sceneLights(scene) {
   return renderObjects(scene).filter((o) => o.type === 'light');
+}
+// Every emitting light the illumination buffer paints (light-canvas.js): the
+// placed Lights plus each Token's embedded light folded in at the Token
+// (token.js lightEmitters), which is what makes a Token's torch illuminate both
+// views though a Token has no Shared axis (ADR-0013). The marker layers and
+// select handlers still read sceneLights / sceneTokens — this feeds the buffer.
+function sceneEmitters(scene) {
+  return lightEmitters(renderObjects(scene));
+}
+function sceneTokens(scene) {
+  return renderObjects(scene).filter((o) => o.type === 'token');
 }
 function sceneWalls(scene) {
   return renderObjects(scene).filter((o) => o.type === 'wall');
@@ -269,6 +281,7 @@ function objectDisplayName(o) {
   if (o.type === 'light') return 'Light';
   if (o.type === 'wall') return 'Wall';
   if (o.type === 'door') return 'Door';
+  if (o.type === 'token') return 'Token';
   if (o.type === 'group') return 'Group';
   return shapeLabel(o.shape);
 }
@@ -366,6 +379,13 @@ const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 const lightTool = normalizeLight({});
 let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null when idle
 let wallEdit = null; // in-flight Wall vertex/body gesture (ticket 04), or null when idle
+// The Token tool's view-local settings the next placed Token takes (label,
+// chip colour, embedded light None-or-slice, darkvision) — normalizeToken({})
+// seeds the core's defaults, the lightTool idiom. x/y come from the placing
+// click; the common axes are birth defaults (ADR-0013).
+const tokenTool = normalizeToken({});
+let tokenDrag = null; // in-flight Token chip drag, or null when idle
+let tokenLabelEdit = null; // the open transient label editor { id, mode }, or null
 // A fixed row of good default colours for every swatch picker. The DM's own
 // saved colours live in server state (state.customColors) and persist across
 // reloads — one shared palette, whichever tool saves into it. `activeSwatch`
@@ -702,6 +722,7 @@ function reconcileEditing() {
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
   commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
+  commitTokenLabel(true); // and an open Token label edit belongs to its Scene
   drawPass = null; // a drawing pass belongs to the Scene it was drawn on
   editingSceneId = sceneId;
   clearSelection();
@@ -1112,6 +1133,27 @@ function lightMarkerLayer(scene) {
   return markers ? `<div class="light-markers" data-light-markers>${markers}</div>` : '';
 }
 
+// The party chips, one Scene-Space SVG above the stack — DM chrome like the
+// Light markers (ADR-0013: players never see a chip, so the Viewer renders none
+// of this). Each chip is circular, one grid cell across, filled with the
+// Token's colour with its label centred (tokenSvg, the pure core). A hidden
+// Token keeps a faded ghost chip whatever tool is active (the Light/Door
+// precedent), so it stays findable. The layer never eats pointer events itself;
+// each chip's disc does, armed by CSS only under the Select and Token tools —
+// that disc is how a chip is picked (the wall-line idiom).
+function tokenChipLayer(scene) {
+  const bg = scene.background;
+  const cellPx = normalizeGrid(scene.grid).cell;
+  const single = singleSelected();
+  const chips = sceneTokens(scene)
+    .map((o) => tokenSvg(o, bg, { cellPx, selected: selection.has(o.id) && single?.id === o.id }))
+    .join('');
+  return chips
+    ? `<svg class="token-layer" data-token-layer viewBox="0 0 ${bg.w} ${bg.h}"
+         preserveAspectRatio="none" aria-hidden="true">${chips}</svg>`
+    : '';
+}
+
 // Every visible Wall's segment chain, one Scene-Space SVG above the stack —
 // DM chrome like the Light markers (ADR-0010: players never see wall lines,
 // so the Viewer renders none of this, and the dedicated wall colour lives in
@@ -1444,7 +1486,7 @@ function renderPresentStatus() {
 function pointerGestureInFlight() {
   return Boolean(
     camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee ||
-    rotDrag || textDrag || drawDrag || lightDrag || wallEdit,
+    rotDrag || textDrag || drawDrag || lightDrag || wallEdit || tokenDrag,
   );
 }
 
@@ -1484,6 +1526,7 @@ function renderStage() {
     const placingLight = isLightTool();
     const tracingWall = isWallTool();
     const placingDoor = isDoorTool();
+    const placingToken = isTokenTool();
     // The layer cake (DESIGN.md): background → grid → the Object stack with the
     // Fog canvas at its marker's slot → the draw preview → pings → the Camera
     // frame. The grid sits directly on the map — content covers it, fog swallows
@@ -1492,7 +1535,7 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
           <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
@@ -1504,6 +1547,7 @@ function renderStage() {
           ${wallPreviewLayer(scene.background)}
           ${doorPreviewLayer(scene.background)}
           ${doorMarkerLayer(scene)}
+          ${tokenChipLayer(scene)}
           ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
@@ -1592,6 +1636,11 @@ function renderInspector() {
   // constantly when another window shares the session, and a rebuild here
   // would rip the input out mid-edit. finish() repaints once it closes.
   if (inspectorEl.querySelector('.obj-name-input')) return;
+  // The Token label field is a transient editor too (ADR-0013 / the blur-commit
+  // trap): while it's open, an echo repaint must not rebuild the panel and eat
+  // the in-flight edit. It commits at explicit points, not on blur, so guarding
+  // here is what keeps it alive; commitTokenLabel() clears the flag first.
+  if (tokenLabelEdit && inspectorEl.querySelector('.token-label-input')) return;
   inspectorEl.dataset.tool = activeTool;
   const editing = editingScene();
   const html = editing ? inspectorBody(editing.scene, editing.campaign) : '';
@@ -1640,6 +1689,11 @@ function contextSection(scene, campaign) {
     // The Door tool picks its own kind too (ticket 05).
     return singleSelected()?.type === 'door' ? doorSelectionBody() : doorBody(scene);
   }
+  if (isTokenTool()) {
+    // The Token tool picks its own chips (ADR-0013), so a picked Token's panel
+    // wins over the tool defaults — the Light-tool rule, in-tool.
+    return singleSelected()?.type === 'token' ? tokenSelectionBody(scene) : tokenBody(scene);
+  }
   if (isSelectTool()) {
     // The Camera picked (its frame grabbed, or its pinned row) → the Camera panel:
     // the rotation chips and the zoom readout. Exclusive — the Camera isn't an
@@ -1668,7 +1722,9 @@ function contextSection(scene, campaign) {
                 ? wallSelectionBody()
                 : picked[0].type === 'door'
                   ? doorSelectionBody()
-                  : measureSelectionBody(scene);
+                  : picked[0].type === 'token'
+                    ? tokenSelectionBody(scene)
+                    : measureSelectionBody(scene);
     }
     // At rest (Select, nothing picked) say so quietly — paired with the lit
     // Select tab, the resting state reads as a state rather than a void.
@@ -2041,12 +2097,15 @@ function objectRowBody(o, scene, campaign, child) {
               ? `<span class="obj-glyph" aria-hidden="true">${ICON_WALL}</span>`
               : o.type === 'door'
                 ? `<span class="obj-glyph" aria-hidden="true">${ICON_DOOR}</span>`
-                : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
+                : o.type === 'token'
+                  ? `<span class="obj-glyph" aria-hidden="true">${ICON_TOKEN}</span>`
+                  : `<span class="obj-glyph" aria-hidden="true">${MEASURE_GLYPHS[o.shape] ?? '⟋'}</span>`;
   // A Wall has no Shared axis (ADR-0010), so its row carries no share button —
   // there is nothing to flip, and a dead "DM-only" chip would misread as state.
-  // A Door is the same kind of thing (ticket 05).
+  // A Door is the same kind of thing (ticket 05); a Token too (ADR-0013): its
+  // chip is DM-only by nature, its light hits both views.
   const share =
-    o.type === 'wall' || o.type === 'door'
+    o.type === 'wall' || o.type === 'door' || o.type === 'token'
       ? ''
       : `<button class="btn btn--ghost obj-share${o.shared ? ' is-shared' : ''}" data-obj-share="${o.id}" aria-pressed="${o.shared}"
                 title="${o.shared ? 'Shared — players see it' : 'DM-only — players never see it'}"
@@ -2623,6 +2682,10 @@ const ICON_FLAME =
 // brickwork.
 const ICON_DOOR =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 20V6a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v14"/><path d="M2 20h20"/><path d="M14 12v.01"/></svg>';
+// A person on a disc for the Token tool and a Token's list row — a party
+// member standing on a chip, distinct from the flame and door glyphs.
+const ICON_TOKEN =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.25"/><path d="M5.5 19a6.5 6.5 0 0 1 13 0"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -2640,6 +2703,7 @@ const TYPE_FILTER_ICONS = {
   light: ICON_FLAME,
   wall: ICON_WALL,
   door: ICON_DOOR,
+  token: ICON_TOKEN,
   group: ICON_FOLDER,
 };
 const TYPE_FILTER_LABELS = {
@@ -2650,6 +2714,7 @@ const TYPE_FILTER_LABELS = {
   light: 'Lights',
   wall: 'Walls',
   door: 'Doors',
+  token: 'Tokens',
   group: 'Groups',
 };
 // Select is a real tab, first in the rail: the neutral pointer the bar returns to
@@ -2676,6 +2741,9 @@ const TOOLS = [
   // Door shares the Wall group — the wall that opens (ticket 05): drag one
   // across a doorway gap, double-click to swing it.
   { id: 'door', label: 'Door', key: 'E', icon: ICON_DOOR, group: 'wall' },
+  // Token in its own group: click the map to drop a party chip with the panel's
+  // current label, colour and light (ADR-0013, ticket 01).
+  { id: 'token', label: 'Token', key: 'K', icon: ICON_TOKEN, group: 'token' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -2710,6 +2778,9 @@ const isWallTool = () => activeTool === 'wall';
 // The Door tool: press-drag-release a free-standing Door across a gap
 // (ticket 05); it picks its own kind, the Light-tool rule.
 const isDoorTool = () => activeTool === 'door';
+// The Token tool: click the map to drop a party chip with the panel's current
+// look; the placed Token is retuned via Select (ADR-0013, the Light-tool rule).
+const isTokenTool = () => activeTool === 'token';
 // Whether Wall/Door chrome paints right now (ticket 07): the DM's view-local
 // choice, except the Wall and Door tools force lines on while active —
 // editing invisible geometry is a trap. The one arbiter for the stage class
@@ -2774,6 +2845,7 @@ function renderToolbar() {
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     commitTextEdit(); // switching tools commits an open inline Text edit
+    commitTokenLabel(true); // and an open Token label edit (the transient-editor rule)
     drawPass = null; // switching tools ends the drawing pass (ticket 05)
     wallDraw = null; // an in-progress wall trace cancels, uncommitted (ticket 03)
     wallHover = null;
@@ -3362,6 +3434,27 @@ function lightFormatFields(l, unit) {
   ).join('');
   return `
     <div class="light-presets" role="group" aria-label="Light presets">${presets}</div>
+    ${lightEmissionFields(l, unit)}`;
+}
+
+// The emission controls a Light gets — colour, intensity, radius, falloff,
+// flicker, animation, speed — without the preset chips, so a Token can wrap the
+// same controls behind its own None+presets row (ADR-0013). Shared by both so
+// the knobs never diverge. The events are the same data-light-* the Light
+// selection wires; applyLightSetting routes them onto a Token when one is picked.
+function lightEmissionFields(l, unit) {
+  const animations = [
+    ['none', 'None'],
+    ['pulse', 'Pulse'],
+    ['ripple', 'Ripple'],
+    ['wave', 'Wave'],
+    ['colour-wave', 'Colour wave'],
+  ];
+  const opts = animations
+    .map(([v, label]) => `<option value="${v}"${l.animation === v ? ' selected' : ''}>${label}</option>`)
+    .join('');
+  const still = l.animation === 'none' && !l.flicker;
+  return `
     <div class="field-group">
       ${swatchPicker('Colour', 'light', l.color)}
       ${pxRange('light-intensity', 'Intensity', 'intensity', Math.round(l.intensity * 100), 0, 100, { attr: 'light-range', unit: '%' })}
@@ -3438,14 +3531,231 @@ inspectorEl.addEventListener('click', (e) => {
   renderInspector();
 });
 
-// Route a Light setting change: the tool's defaults always follow (the next
-// Light inherits the last look), and a selected Light is patched live instead
-// (object/update; the echo repaints both windows) — the applyDrawSetting idiom.
-function applyLightSetting(patch) {
-  Object.assign(lightTool, patch);
+// --- Token inspector (ADR-0013, ticket 01) ---------------------------------
+
+// The Token's light controls: a None chip beside the existing Light presets
+// (Candle…Moonbeam) — None is the default and clears the light — plus, once a
+// light is on, the same emission controls a Light gets (reused via
+// lightFormatFields' inner fields) with an On/Off switch. `light` is the
+// Token's current embedded slice, or null for None.
+function tokenLightFields(light, unit) {
+  const isNone = !light;
+  const noneChip = `<button type="button" class="light-preset${isNone ? ' is-on' : ''}" data-token-light-none>None</button>`;
+  const matches = (p) =>
+    !isNone && ['color', 'intensity', 'radius', 'falloff', 'flicker', 'animation', 'speed'].every((k) => light[k] === p[k]);
+  const presets = LIGHT_PRESETS.map(
+    (p) => `<button type="button" class="light-preset${matches(p) ? ' is-on' : ''}" data-light-preset="${p.id}">${p.label}</button>`,
+  ).join('');
+  const controls = isNone
+    ? '<p class="hint">This Token emits no light. Pick a preset to give it a torch — it lights both views.</p>'
+    : `<label class="field field--row switch-field">
+         <span class="field-label">On <span class="muted">— emitting light</span></span>
+         <span class="switch">
+           <input type="checkbox"${light.lit !== false ? ' checked' : ''} data-token-light-lit />
+           <span class="switch-track"><span class="switch-thumb"></span></span>
+         </span>
+       </label>
+       ${lightEmissionFields(light, unit)}`;
+  return `
+    <div class="light-presets" role="group" aria-label="Token light presets">${noneChip}${presets}</div>
+    ${controls}`;
+}
+
+// The Token tool panel: the look the next placed Token takes (view-local until
+// a click places one), over the map gesture explainer.
+function tokenBody(scene) {
+  const unit = normalizeGrid(scene.grid).unit;
+  const t = normalizeToken(tokenTool);
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">The <b>Token</b> tool is active — click the map to drop a party chip there. It shows only in the DM View; its light lights both views.</p>
+      ${tokenChromeFields(t)}
+      <div class="field-group token-light-group">
+        <span class="field-label field-label--section">Light</span>
+        ${tokenLightFields(t.light, unit)}
+      </div>
+      ${tokenVisionPicker(t.vision)}
+      <p class="hint grid-hint">${scene.background ? 'Drag a chip to move it; drag its light on the map like a Light.' : 'Add a background first — Tokens are placed on the map.'}</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Token: the label editor and chip colour,
+// the embedded light (None + presets + controls), the Vision preset, then
+// delete. Show/hide, lock and z-order live on its object-list row like every
+// other Object; a Token has no Shared axis, so no shared chip.
+function tokenSelectionBody(scene) {
   const o = singleSelected();
+  if (o?.type !== 'token') return '';
+  const unit = normalizeGrid(scene.grid).unit;
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+      </div>
+      <p class="insp-sub">Drag its chip on the map to move it.</p>
+      ${tokenChromeFields(o)}
+      <div class="field-group token-light-group">
+        <span class="field-label field-label--section">Light</span>
+        ${tokenLightFields(o.light, unit)}
+      </div>
+      ${tokenVisionPicker(o.vision)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete token</button>
+    </div>`;
+}
+
+// The chip's own fields: the 1–2 char label (a transient editor — opens on
+// mousedown, commits at explicit points, never on blur; see the label-editor
+// wiring) and the chip colour swatch.
+function tokenChromeFields(t) {
+  return `
+    <div class="field-group">
+      <div class="field field--row">
+        <label class="field-label" for="token-label">Label</label>
+        <input class="num token-label-input" id="token-label" data-token-label maxlength="2"
+          value="${esc(t.label)}" aria-label="Token label" />
+      </div>
+      ${swatchPicker('Chip colour', 'token-color', t.color)}
+    </div>`;
+}
+
+// The Vision preset picker (schema-only in ticket 01; 02 reads it). Shows the
+// four rulebook options; the current darkvision lights the matching chip.
+function tokenVisionPicker(vision) {
+  const chips = TOKEN_VISION_PRESETS.map(
+    (p) => `<button type="button" class="light-preset${p.darkvision === vision.darkvision && matchVisionPreset(p, vision) ? ' is-on' : ''}" data-token-vision="${p.id}">${p.label}</button>`,
+  ).join('');
+  return `
+    <div class="field-group token-vision-group">
+      <span class="field-label field-label--section">Vision</span>
+      <div class="light-presets" role="group" aria-label="Vision presets">${chips}</div>
+    </div>`;
+}
+// Two presets can share a darkvision distance (Darkvision 120 and Devil's
+// Sight); with no distinct flag stored (ADR-0013) the first matching preset
+// lights, so the picker never lights two chips at once.
+function matchVisionPreset(p, vision) {
+  return TOKEN_VISION_PRESETS.find((x) => x.darkvision === vision.darkvision)?.id === p.id;
+}
+
+// Route a Light setting change. A picked Token reuses the Light controls for
+// its embedded light (ADR-0013): the same emission event routes into the
+// Token's `light` slice instead of a standalone Light, so there is one set of
+// controls, not a divergent copy. Otherwise the Light tool's defaults always
+// follow (the next Light inherits the last look), and a selected Light is
+// patched live (object/update; the echo repaints both windows) — the
+// applyDrawSetting idiom.
+function applyLightSetting(patch) {
+  const o = singleSelected();
+  if (o?.type === 'token' || (isTokenTool() && o?.type !== 'light')) {
+    applyTokenLightSetting(patch);
+    return;
+  }
+  Object.assign(lightTool, patch);
   if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch });
 }
+
+// Route an emission change onto a Token's embedded light: the Token tool's
+// default light follows (merged onto its current slice, or a fresh Light when
+// it was None), and a selected Token is patched live as `{ light: {…} }` — the
+// store merges the field onto the current light. Setting a knob while the Token
+// is None turns the light on from None (the store fills a default first).
+function applyTokenLightSetting(patch) {
+  tokenTool.light = { ...(tokenTool.light ?? normalizeLight({})), ...patch };
+  const o = singleSelected();
+  if (o?.type === 'token') sendObject({ type: 'object/update', objectId: o.id, patch: { light: patch } });
+}
+
+// Route a Token chrome change (label, chip colour, darkvision — not the
+// embedded light, which rides applyTokenLightSetting): the Token tool's
+// defaults follow, and a selected Token is patched live (object/update; the
+// echo repaints the chip on both the map and the list). The applyLightSetting
+// idiom, for the chip's own fields.
+function applyTokenSetting(patch) {
+  Object.assign(tokenTool, patch);
+  const o = singleSelected();
+  if (o?.type === 'token') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// The None chip clears a Token's embedded light; the On/Off switch and the
+// Vision presets ride the same click/change. (The Light presets and the
+// emission controls reuse the Light handlers — applyLightSetting routes them
+// onto the picked Token.)
+inspectorEl.addEventListener('click', (e) => {
+  const none = e.target.closest('[data-token-light-none]');
+  if (none) {
+    // None on the tool defaults, and live to a picked Token (light → null).
+    tokenTool.light = null;
+    const o = singleSelected();
+    if (o?.type === 'token') sendObject({ type: 'object/update', objectId: o.id, patch: { light: null } });
+    renderInspector();
+    return;
+  }
+  const vision = e.target.closest('[data-token-vision]');
+  if (vision) {
+    const p = TOKEN_VISION_PRESETS.find((x) => x.id === vision.dataset.tokenVision);
+    if (p) applyTokenSetting({ vision: { darkvision: p.darkvision } });
+    renderInspector();
+  }
+});
+inspectorEl.addEventListener('change', (e) => {
+  const lit = e.target.closest('[data-token-light-lit]');
+  if (lit) applyTokenLightSetting({ lit: lit.checked });
+});
+
+// The Token label is a transient editor (ADR-0013, the blur-commit trap): it
+// opens on mousedown (which suppresses the focus-steal an echo repaint would
+// otherwise cause) and commits only at explicit points — a pointerdown
+// captured outside the input, Esc, Enter, or a tool/scene switch — NEVER on
+// blur, since an echo can fire a spurious blur mid-edit. While open,
+// renderInspector's guard holds the panel steady.
+inspectorEl.addEventListener('mousedown', (e) => {
+  const input = e.target.closest('.token-label-input');
+  if (!input) return;
+  const o = singleSelected();
+  // Only a picked Token has something to commit to; the tool-defaults field
+  // (no selection) still edits in place, tokenLabelEdit just tracks the panel.
+  tokenLabelEdit = { id: o?.type === 'token' ? o.id : null };
+});
+
+// Commit the open label edit (or discard it): the value clamps through the
+// Token core (2 chars, default "P") on the store, so the raw input rides as-is.
+function commitTokenLabel(commit = true) {
+  if (!tokenLabelEdit) return;
+  const input = inspectorEl.querySelector('.token-label-input');
+  const edit = tokenLabelEdit;
+  tokenLabelEdit = null; // release the guard before any repaint
+  if (input && commit) {
+    const label = input.value;
+    tokenTool.label = label; // the tool default follows either way
+    if (edit.id) sendObject({ type: 'object/update', objectId: edit.id, patch: { label } });
+  }
+  renderInspector();
+}
+
+// A pointerdown anywhere outside the open editor commits it — captured so it
+// fires before the target's own handler (a Select pick, a tool button), the
+// transient-editor rule. A press back inside the input is the edit itself.
+document.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (!tokenLabelEdit) return;
+    if (e.target.closest('.token-label-input')) return;
+    commitTokenLabel(true);
+  },
+  true,
+);
+
+// Esc discards, Enter commits — both close the editor without a blur.
+inspectorEl.addEventListener('keydown', (e) => {
+  if (!e.target.closest('.token-label-input')) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitTokenLabel(true);
+  } else if (e.key === 'Escape') {
+    e.stopPropagation();
+    commitTokenLabel(false);
+  }
+});
 
 // rAF-coalesce the emission ranges' stream, like the Text/Drawing ranges.
 let lightSettingScheduled = false;
@@ -3540,8 +3850,19 @@ const SWATCH_CONSUMERS = {
     set: (hex) => applyDrawSetting({ color: hex }),
   },
   light: {
-    get: () => (singleSelected()?.type === 'light' ? singleSelected().color : lightTool.color),
+    get: () => {
+      const o = singleSelected();
+      if (o?.type === 'token') return o.light?.color ?? tokenTool.light?.color ?? normalizeLight({}).color;
+      if (o?.type === 'light') return o.color;
+      if (isTokenTool()) return tokenTool.light?.color ?? normalizeLight({}).color;
+      return lightTool.color;
+    },
     set: (hex) => applyLightSetting({ color: hex }),
+  },
+  // The Token chip's own colour (distinct from its embedded light's colour).
+  'token-color': {
+    get: () => (singleSelected()?.type === 'token' ? singleSelected().color : tokenTool.color),
+    set: (hex) => applyTokenSetting({ color: hex }),
   },
   // The Scene's Ambient Light Colour is Scene state: picks persist through
   // scene/set-lighting, the Grid-colour idiom.
@@ -5195,7 +5516,7 @@ function paintObjItem(item) {
     if (scene && canvas) {
       paintIllumination(
         canvas,
-        dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
+        dmIlluminationArgs(scene, sceneEmitters(scene).map((o) => (o.id === item.id ? { ...o, ...item.l } : o))),
       );
     }
   } else {
@@ -5410,7 +5731,7 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool() || isDoorTool()) && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool() || isDoorTool() || isTokenTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
@@ -5611,7 +5932,7 @@ let fogRepaintScheduled = false;
 function paintDmLight(scene, t = null) {
   const canvas = stageEl.querySelector('[data-light]');
   if (!canvas) return;
-  paintIllumination(canvas, { ...dmIlluminationArgs(scene, sceneLights(scene)), t });
+  paintIllumination(canvas, { ...dmIlluminationArgs(scene, sceneEmitters(scene)), t });
 }
 
 // The DM View's illumination arguments, shared by the full repaint above and
@@ -5657,7 +5978,7 @@ function dmLightTick() {
   // stage, which rearms this loop. (Fog display never hides the light buffer.)
   if (!lightingApplied() && !isLightTool()) return;
   if (!stageEl.querySelector('[data-light]')) return;
-  if (!sceneLights(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
+  if (!sceneEmitters(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
   paintDmLight(scene, performance.now() / 1000);
   lightClock = requestAnimationFrame(dmLightTick);
 }
@@ -6608,7 +6929,7 @@ function paintLightChrome(d) {
     if (canvas) {
       paintIllumination(
         canvas,
-        dmIlluminationArgs(scene, sceneLights(scene).map((o) => (o.id === d.id ? { ...o, ...d.light } : o))),
+        dmIlluminationArgs(scene, sceneEmitters(scene).map((o) => (o.id === d.id ? { ...o, ...d.light } : o))),
       );
     }
   }
@@ -6632,6 +6953,129 @@ function onLightUp() {
     sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
   }
   lightDrag = null;
+  render();
+}
+
+// --- tokens (ADR-0013, ticket 01) ------------------------------------------
+
+// Drop a Token: a single click on the map with the Token tool, no drag — the
+// Light-tool placement idiom. A press on an existing chip's disc picks/drags it
+// instead (the handler below takes it, checked first). The panel's current
+// look (label, colour, embedded light, darkvision) rides the add.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isTokenTool() || isPanGesture(e)) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
+  if (e.target.closest('.token-chip')) return; // a press on a chip picks it, below
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places a Token
+  }
+  e.preventDefault();
+  if (selection.size) clearSelection(); // placing on empty map drops a stale pick (the echo repaints)
+  let at = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  // Snap mode honoured: a placed chip lands on the grid centre (the Light idiom
+  // reads the same snap fraction the drag does).
+  if (shouldSnap(e)) at = snapPointToGrid(normalizeGrid(scene.grid), at, snapFraction);
+  const { label, color, light, vision } = tokenTool;
+  sendObject({ type: 'object/add', object: { type: 'token', x: at.x, y: at.y, label, color, light, vision } });
+});
+
+// Grab a Token under Select or the Token tool: its chip disc moves it (live —
+// chip and glow repaint in place, rAF-coalesced object/update stream, the
+// lightDrag idiom). Shift-click toggles it in a multi-selection instead of
+// dragging. A locked Token's chip is still clickable to reach its light On/Off
+// in the inspector — the handler selects it and returns before the drag.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!(isSelectTool() || isTokenTool()) || isPanGesture(e)) return;
+  const chip = e.target.closest('.token-chip');
+  if (!chip) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const id = chip.dataset.tokenId;
+  const o = sceneTokens(scene).find((t) => t.id === id);
+  if (!o) return;
+  e.preventDefault();
+  if (e.shiftKey) {
+    cameraSelected = false;
+    if (selection.has(id)) selection.delete(id);
+    else selection.add(id);
+    render();
+    return;
+  }
+  cameraSelected = false;
+  selection.clear();
+  selection.add(id);
+  render();
+  if (o.locked) return; // selected, but pinned — no drag (light On/Off still reachable in the inspector)
+  const live = stageEl.querySelector('.scene-canvas');
+  if (!live) return;
+  tokenDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect: live.getBoundingClientRect(),
+    id,
+    token: { ...o },
+    patch: null,
+  };
+  window.addEventListener('pointermove', onTokenDrag);
+  window.addEventListener('pointerup', onTokenUp, { once: true });
+});
+
+function onTokenDrag(e) {
+  const d = tokenDrag;
+  if (!d) return;
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+  if (p.x === d.token.x && p.y === d.token.y) return;
+  d.token = { ...d.token, x: p.x, y: p.y };
+  d.patch = { x: p.x, y: p.y };
+  paintTokenChrome(d);
+  scheduleTokenSend();
+}
+
+// Reposition the dragged chip's group in place and repaint the glow with the
+// moved token — no innerHTML rebuild mid-drag (the paintLightChrome idiom).
+function paintTokenChrome(d) {
+  const t = d.token;
+  const g = stageEl.querySelector(`[data-token-layer] [data-token-id="${cssId(d.id)}"]`);
+  if (g) g.setAttribute('transform', `translate(${Math.round(t.x * 100) / 100} ${Math.round(t.y * 100) / 100})`);
+  const scene = editingScene()?.scene;
+  if (!scene) return;
+  const canvas = stageEl.querySelector('[data-light]');
+  if (canvas) {
+    // The Token's light travels with its chip: substitute the moved token into
+    // the emitter list (only matters when it emits; otherwise this is a no-op).
+    paintIllumination(
+      canvas,
+      dmIlluminationArgs(scene, sceneEmitters(scene).map((o) => (o.id === d.id ? { ...o, x: t.x, y: t.y } : o))),
+    );
+  }
+}
+
+let tokenSendScheduled = false;
+function scheduleTokenSend() {
+  if (tokenSendScheduled) return;
+  tokenSendScheduled = true;
+  requestAnimationFrame(() => {
+    tokenSendScheduled = false;
+    if (tokenDrag?.patch) {
+      sync.send({ type: 'object/update', id: tokenDrag.sceneId, objectId: tokenDrag.id, patch: tokenDrag.patch });
+    }
+  });
+}
+
+function onTokenUp() {
+  window.removeEventListener('pointermove', onTokenDrag);
+  if (tokenDrag?.patch) {
+    sync.send({ type: 'object/update', id: tokenDrag.sceneId, objectId: tokenDrag.id, patch: tokenDrag.patch });
+  }
+  tokenDrag = null;
   render();
 }
 
