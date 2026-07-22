@@ -143,6 +143,13 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   0). Clipboard: `objectBounds`/`translateObject` gained a group case (union bounds, recurse children);
   Ctrl+C of a `selectedGroupId` snapshots the whole Group, paste re-selects it into `selectedGroupId`
   (store `object/paste` already fans fresh child ids). Suite 488 → 503.
+- **09 hidden-light-door-ghosts**: removed the tool-gated early-return guards from `lightMarkerLayer`
+  and `doorMarkerLayer` in app.js (two one-line deletions). Hidden Lights and Doors now always emit
+  their `is-hidden` ghost marker (opacity 0.35 via CSS) regardless of active tool. Hidden Door ghost
+  suppression when the Walls toggle is off relies on the pre-existing
+  `.scene-canvas.no-wall-lines .door-markers { display:none }` CSS rule, which covers the whole
+  marker layer. The Viewer is unaffected (markers are DM chrome only). Suite 546 → 546.
+
 - **06 follow-up multi-select list drag**: dragging one row of a multi-selection now moves the WHOLE
   selection as one contiguous block, relative order kept. `object/move` (store.js) grew an optional
   `objectIds` array — resolves each id (skips unknowns, refuses Fog and a dup id), refuses the whole

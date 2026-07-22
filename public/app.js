@@ -929,8 +929,8 @@ function pingItemsSvg() {
 // sits, since a light's glow is invisible at full ambient and a switched-off
 // one paints nothing at all (ADR-0009: markers are DM chrome, never on the
 // Viewer). States echo the row/handle signal language: off dims and hollows
-// the flame, DM-only wears the violet signal, hidden ghosts only while Select
-// (or the Light tool) could act on it. The selected Light also wears its
+// the flame, DM-only wears the violet signal, hidden always shows a faded
+// ghost (ticket 09 — regardless of tool). The selected Light also wears its
 // radius ring, with a grip on the ring's east point to resize (Select or the
 // Light tool, never on a locked one — the overlay-handle rule).
 function lightMarkerLayer(scene) {
@@ -939,7 +939,6 @@ function lightMarkerLayer(scene) {
   const single = singleSelected();
   const markers = sceneLights(scene)
     .map((o) => {
-      if (o.visible === false && !(isSelectTool() || isLightTool())) return '';
       const selected = selection.has(o.id);
       const cls = [
         selected ? ' is-selected' : '',
@@ -1075,13 +1074,13 @@ function doorConvertSegment() {
 // buttons; carrying data-door-id instead routes a press on it exactly like a
 // press on the line (pick, drag moves the whole Door, quick double-press
 // swings it) under both the Select and Door tools. A locked Door's marker is
-// pointer-inert (row-pick only, the door-hit rule); a hidden Door ghosts its
-// marker only while a tool could act on it (the light-marker rule).
+// pointer-inert (row-pick only, the door-hit rule); a hidden Door always
+// ghosts its marker (ticket 09) — the Walls statusbar toggle suppresses the
+// whole door-markers layer when off (no-wall-lines CSS rule).
 function doorMarkerLayer(scene) {
   const bg = scene.background;
   const markers = sceneDoors(scene)
     .map((o) => {
-      if (o.visible === false && !(isSelectTool() || isDoorTool())) return '';
       const [a, b] = o.points;
       if (!a || !b) return '';
       const cls = [

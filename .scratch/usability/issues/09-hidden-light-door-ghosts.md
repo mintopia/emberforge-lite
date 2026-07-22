@@ -1,7 +1,7 @@
 # Hidden Lights and Doors ghost in every tool
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Hidden doors and lights should just show an
 opaque version of their symbol (light, door)." Confirmed reading: "opaque" =
