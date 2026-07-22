@@ -136,17 +136,17 @@ test('an embedded light carries no x/y — position is the Token itself', () => 
 
 // --- vision presets (data for ticket 02) -------------------------------------
 
-test('vision presets are the four rulebook options, darkvision in feet', () => {
+test('vision presets are the three rulebook options, darkvision in feet', () => {
   assert.deepEqual(
     TOKEN_VISION_PRESETS.map((p) => p.darkvision),
-    [0, 60, 120, 120],
+    [0, 60, 120],
   );
   for (const p of TOKEN_VISION_PRESETS) {
     assert.ok(p.id && p.label, 'a preset chip needs an id and a label');
     assert.ok(Number.isFinite(p.darkvision) && p.darkvision >= 0);
   }
   const labels = TOKEN_VISION_PRESETS.map((p) => p.label);
-  assert.ok(labels.some((l) => /devil/i.test(l)), "Devil's Sight is one of them (120 ft, ADR-0013)");
+  assert.ok(!labels.some((l) => /devil/i.test(l)), "no Devil's Sight preset (dropped 2026-07-22; 120 ft covers it)");
 });
 
 // --- lightEmitters (both views, though the Token has no Shared axis) ----------

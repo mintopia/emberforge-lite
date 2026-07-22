@@ -15,7 +15,7 @@ import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
 import { visibilityBuffer } from './vision-canvas.js';
-import { AMBIENT_LIT_THRESHOLD } from './vision.js';
+import { AMBIENT_LIT_THRESHOLD, darkvisionRegions } from './vision.js';
 import {
   normalizeMeasurement,
   measurementFeet,
@@ -575,7 +575,19 @@ function recordOptimistic(message) {
     key = `object:${message.objectId}`;
     apply = (s) => {
       const object = sceneInState(s, message.id)?.objects?.find((o) => o.id === message.objectId);
-      if (object) Object.assign(object, patch);
+      if (!object) return;
+      // A Token's embedded light patches field-by-field ({ light: { lit } }),
+      // so it must merge like the store does — a plain assign would replace
+      // the whole slice with the one patched field and every other knob would
+      // read undefined (NaN in the panel) until the TTL let the echo through.
+      const { light, ...rest } = patch;
+      Object.assign(object, rest);
+      if ('light' in patch) {
+        object.light =
+          light && typeof light === 'object'
+            ? { ...(object.light ?? normalizeLight({})), ...light } // over a default when None, the store's move
+            : light;
+      }
     };
   } else if (message?.type === 'scene/set-camera' && message.id && message.camera) {
     const camera = structuredClone(message.camera);
@@ -3652,22 +3664,17 @@ function tokenChromeFields(t) {
 }
 
 // The Vision preset picker (schema-only in ticket 01; 02 reads it). Shows the
-// four rulebook options; the current darkvision lights the matching chip.
+// rulebook options; the current darkvision lights the matching chip (each
+// preset owns a distinct distance, so at most one chip ever lights).
 function tokenVisionPicker(vision) {
   const chips = TOKEN_VISION_PRESETS.map(
-    (p) => `<button type="button" class="light-preset${p.darkvision === vision.darkvision && matchVisionPreset(p, vision) ? ' is-on' : ''}" data-token-vision="${p.id}">${p.label}</button>`,
+    (p) => `<button type="button" class="light-preset${p.darkvision === vision.darkvision ? ' is-on' : ''}" data-token-vision="${p.id}">${p.label}</button>`,
   ).join('');
   return `
     <div class="field-group token-vision-group">
       <span class="field-label field-label--section">Vision</span>
       <div class="light-presets" role="group" aria-label="Vision presets">${chips}</div>
     </div>`;
-}
-// Two presets can share a darkvision distance (Darkvision 120 and Devil's
-// Sight); with no distinct flag stored (ADR-0013) the first matching preset
-// lights, so the picker never lights two chips at once.
-function matchVisionPreset(p, vision) {
-  return TOKEN_VISION_PRESETS.find((x) => x.darkvision === vision.darkvision)?.id === p.id;
 }
 
 // Route a Light setting change. A picked Token reuses the Light controls for
@@ -5118,9 +5125,11 @@ document.getElementById('library-expand')?.addEventListener('click', () => setLi
 // dedicated grip (ticket 03). A press on an Object picks it (shift-click toggles
 // it in a multi-selection) and drags the whole selection together; a resize
 // handle (single pick only) scales that overlay; a press on empty canvas clears
-// the pick and opens the marquee. Locked Objects never get here: a locked
+// the pick and opens the marquee. Locked Objects never get here — a locked
 // overlay frame is pointer-inert (CSS) and objectAtPoint skips locked shapes,
-// so the press falls through to the topmost unlocked thing beneath.
+// so the press falls through to the topmost unlocked thing beneath — except a
+// locked Door or Light, which objectAtPoint still returns so the locked branch
+// below can select it and answer the double-press toggle (ticket 10).
 // Every gesture streams `object/update` to the server (the source of truth);
 // elements move in place during the drag (renderStage bows out while objDrag /
 // marquee / rotDrag is set) so the node under the pointer is never rebuilt.
@@ -5994,7 +6003,30 @@ function dmIlluminationArgs(scene, lights) {
     // the map reads as uniform white, so this value is moot in that case.
     fullStrength: lightingApplied(),
     blockers: blockingSegments(renderObjects(scene)),
+    // Darkvision joins the DM's buffer too (Player Vision on), so the grey
+    // sight players get is visible in prep — the desaturation drain stays a
+    // Viewer-only perception layer, keeping the DM's map in colour.
+    darkvision: dmDarkvisionRegions(scene),
   };
+}
+
+// The DM's darkvision discs, memoised on the Scene snapshot's identity: the
+// animation clock repaints the buffer every frame and the drag painters
+// repaint per pointer move, but the discs only change when a new snapshot
+// lands (every store message replaces the scene object), so between snapshots
+// this is a pointer compare. A gesture's own echo stream refreshes it at echo
+// rate, where the per-token sight solve rides the same `sight:` cache the fog
+// repaint warms.
+let dmDvCache = { scene: null, regions: [] };
+function dmDarkvisionRegions(scene) {
+  if (scene.playerVision !== true || !scene.background) return [];
+  if (dmDvCache.scene !== scene) {
+    dmDvCache = {
+      scene,
+      regions: darkvisionRegions(renderObjects(scene), scene.lighting, scene.grid, scene.background),
+    };
+  }
+  return dmDvCache.regions;
 }
 
 // The DM View's animation clock: one rAF loop, alive only while the edited
@@ -6308,7 +6340,10 @@ function paintMeasureObject(id, m) {
 // The topmost unlocked Measurement, Text, Drawing or Wall directly under the
 // pointer. Uses elementsFromPoint so a shape beneath the Camera frame is still
 // found (the frame paints over it); locked ones pass the click through to the
-// next shape beneath — they're pickable only via their list row (ticket 03).
+// next shape beneath — they're pickable only via their list row (ticket 03) —
+// except a locked Door or Light, which stays a hit so the Select handler can
+// reach select-only + the double-press toggle (locking pins geometry, not the
+// hinge; ticket 10).
 // A Wall is its fat invisible hit stroke (ticket 04), armed by CSS only under
 // the tools that pick walls, so everywhere else the line stays inert chrome.
 function objectAtPoint(clientX, clientY) {
@@ -6324,7 +6359,12 @@ function objectAtPoint(clientX, clientY) {
       tagged?.dataset.tokenId;
     if (!id) continue;
     const o = renderObjects(scene).find((x) => !isFogLayer(x) && x.id === id);
-    if (o && !o.locked) return o;
+    if (!o) continue;
+    // A locked Door (or Light) is still a hit: locking pins geometry, not the
+    // hinge, and the Select handler routes it to select-only + the double-press
+    // toggle (ticket 10). Every other locked type stays click-transparent —
+    // the press passes through to the next shape beneath.
+    if (!o.locked || o.type === 'door' || o.type === 'light') return o;
   }
   return null;
 }

@@ -5,6 +5,6 @@ Tokens (party markers with light and 5E-style vision) drive automatic fog reveal
 Two deliberate simplifications of the 5E rules:
 
 - **Visibility is geometric, not photometric.** A point is "lit" for vision if it lies inside the wall-clipped radius of any emitting Light, or anywhere when Ambient Light Level ≥ 50% (a fixed threshold, not a setting). Sampling the rendered illumination buffer against a luminance threshold was rejected because it makes visibility depend on light colour and falloff curves, which a DM cannot reason about at the table.
-- **No bright/dim light tiers, and Devil's Sight is not tracked as an ability.** Lights keep their single radius + falloff; darkvision is a plain distance in feet and the Devil's Sight preset simply sets 120 ft. Modelling bright/dim would ripple through the whole lighting engine (ADR-0009) for little visual gain on a projected map.
+- **No bright/dim light tiers, and Devil's Sight is not tracked as an ability.** Lights keep their single radius + falloff; darkvision is a plain distance in feet. (The picker originally offered a Devil's Sight preset that simply set 120 ft; it was dropped on 2026-07-22 as redundant beside the Darkvision 120 chip.) Modelling bright/dim would ripple through the whole lighting engine (ADR-0009) for little visual gain on a projected map.
 
 Consequence: an accidental token drag permanently stamps reveal along its path; the correction is the hide brush, not an undo of exploration. When Player Vision is off, Tokens stamp nothing and the Scene behaves exactly as before this feature.

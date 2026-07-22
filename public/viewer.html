@@ -27,12 +27,13 @@
       import { createFogMask, sceneStampToMask, stampFog, visionLightExemption } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE, FOG_VIEWER_VISION_STYLE } from "./fog-canvas.js";
       import { visibilityBuffer } from "./vision-canvas.js";
+      import { darkvisionRegions } from "./vision.js";
       import { measurementSvg, measurementCellsSvg } from "./measure.js";
       import { textSvg } from "./text.js";
       import { drawingSvg } from "./drawing.js";
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
       import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
-      import { illuminationDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
+      import { illuminationDataURL, darkvisionDesatDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
       import { blockingSegments } from "./wall.js";
       import { flattenResolved } from "./objects.js";
       import { lightEmitters } from "./token.js";
@@ -97,6 +98,41 @@
       // never re-solve vision itself.
       let lightExempt = null; // canvas, or null when Player Vision is off
       let exemptCanvas = null; // kept warm across paints — per-frame churn rule
+      // The darkvision discs the last render solved (Player Vision on) — kept
+      // for the animation loop, which repaints the light buffer per frame and
+      // must never re-solve vision itself (the lightExempt rule).
+      let dvRegions = [];
+
+      // The two lighting data URLs, memoised on everything they depend on: a
+      // snapshot render re-encodes them ONLY when the lighting picture itself
+      // changed (a light/token/wall moved, ambient turned, the exemption's
+      // fog/vision shifted). The DM dragging an overlay or editing Text
+      // streams snapshots at frame rate, and re-encoding two PNG buffers per
+      // echo made every unrelated drag stutter on this screen.
+      let lightUrl = { key: null, url: null };
+      let desatUrl = { key: null, url: null };
+      function lightingKey(scene, stack, dv, exemptHash) {
+        return JSON.stringify([
+          scene.lighting,
+          lightEmitters(stack).map((o) => [
+            o.id, o.x, o.y, o.radius, o.color, o.intensity, o.falloff,
+            o.lit, o.visible, o.shared, o.flicker, o.animation, o.speed,
+          ]),
+          blockingSegments(stack).map((s) => [s.a.x, s.a.y, s.b.x, s.b.y]),
+          dv.map((d) => [d.x, d.y, d.radius]),
+          exemptHash,
+        ]);
+      }
+      // A cheap additive fingerprint of the Explored-band exemption's inputs
+      // (the fog mask and the visibility buffer) — the one lighting dependency
+      // that changes without any Object moving (a reveal stroke, a sight edge).
+      function maskHash(mask, visMask) {
+        let h = 0;
+        const a = mask?.data, b = visMask?.data;
+        if (a) for (let i = 0; i < a.length; i++) h = (h * 31 + a[i]) | 0;
+        if (b) for (let i = 0; i < b.length; i++) h = (h * 31 + b[i]) | 0;
+        return h;
+      }
       function solveVision(scene) {
         if (scene.playerVision !== true || !scene.fog) {
           lightExempt = null;
@@ -120,15 +156,33 @@
         return visMask;
       }
 
-      function fogImage(scene, visMask = null) {
-        const { w, h } = scene.background;
-        // Solid-black fog is the top visible layer, sharing the Camera viewBox so it
-        // crops exactly like the map (spec, stories 38-39). Players see only cleared
-        // areas; everything else is black.
-        return `<image id="viewer-fog" href="${fogHref(scene, visMask)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
+      // Decode data-URL images BEFORE they enter the DOM. A rebuilt <image>
+      // starts empty and the browser paints the frame before an un-decoded
+      // data URL rasterises, so every lighting/fog change flashed the layer
+      // out for a frame — the players' screen visibly flickered. Warming each
+      // URL through Image.decode() puts it in the document image cache, so
+      // the innerHTML swap paints complete on its first frame. Already-warmed
+      // URLs (the memo reuses strings) skip straight through.
+      const decodedUrls = new Set();
+      async function decodeImages(urls) {
+        const fresh = urls.filter((u) => u && !decodedUrls.has(u));
+        await Promise.all(
+          fresh.map((u) => {
+            const im = new Image();
+            im.src = u;
+            return im.decode().catch(() => {}); // undecodable -> render anyway
+          }),
+        );
+        if (decodedUrls.size > 64) decodedUrls.clear(); // data URLs churn; never hoard
+        for (const u of fresh) decodedUrls.add(u);
       }
 
-      function render(state) {
+      // Renders are async (they await image decode); the sequence token lets
+      // a newer snapshot's render supersede an older one still decoding, so
+      // frames can never land out of order.
+      let renderSeq = 0;
+
+      async function render(state) {
         const p = presented(state);
         if (p && p.scene.background) {
           const { file, w, h } = p.scene.background;
@@ -187,9 +241,27 @@
           // Solve vision before the lighting paints: the fog reuses this
           // visMask and the paint below needs the exemption it derives.
           const visMask = solveVision(p.scene);
-          const lightSvg = lightingIdle(p.scene.lighting)
-            ? ""
-            : `<image id="viewer-light" href="${illuminationDataURL({
+          // Darkvision (Player Vision on): each disc joins the illumination
+          // as a grey glow, and the saturation image drains the colour from
+          // whatever the grey alone reveals — dark sight is bright enough to
+          // read but greyscale, and real light wins back brightness and
+          // colour (vision.js darkvisionRegions; empty when fully lit).
+          dvRegions =
+            p.scene.playerVision === true
+              ? darkvisionRegions(stack, p.scene.lighting, grid, p.scene.background)
+              : [];
+          // Re-encode the two lighting images only when their inputs changed
+          // (the memo above): an unrelated echo storm — an overlay resize, a
+          // Text edit — reuses the same URL strings, so the browser's image
+          // cache serves them and nothing re-decodes.
+          const idle = lightingIdle(p.scene.lighting);
+          const key = idle
+            ? null
+            : lightingKey(p.scene, stack, dvRegions, maskHash(p.scene.fog ? maskFor(p.scene) : null, visMask));
+          if (!idle && lightUrl.key !== key) {
+            lightUrl = {
+              key,
+              url: illuminationDataURL({
                 lighting: p.scene.lighting,
                 lights: lightEmitters(stack),
                 grid,
@@ -198,7 +270,31 @@
                 onViewer: true,
                 blockers: blockingSegments(stack),
                 exempt: lightExempt,
-              })}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
+                darkvision: dvRegions,
+              }),
+            };
+          }
+          if (!idle && dvRegions.length && desatUrl.key !== key) {
+            desatUrl = {
+              key,
+              url: darkvisionDesatDataURL({
+                darkvision: dvRegions,
+                lights: lightEmitters(stack),
+                lighting: p.scene.lighting,
+                grid,
+                background: p.scene.background,
+                onViewer: true,
+                blockers: blockingSegments(stack),
+              }),
+            };
+          }
+          const lightSvg = idle
+            ? ""
+            : `<image id="viewer-light" href="${lightUrl.url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
+          const desatSvg =
+            idle || !dvRegions.length
+              ? ""
+              : `<image id="viewer-desat" href="${desatUrl.url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:saturation" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
           // it. It shows unless the DM has hidden it from the Viewer for this
@@ -218,6 +314,16 @@
           // the screen from a 9:16 Scene-Space rect. Upright needs no class.
           const rot = normalizeRotation(cam.rotation);
           const rotClass = rot ? ` rot-${rot}` : "";
+          const fogUrl = p.scene.fog ? fogHref(p.scene, visMask) : null;
+          const fogSvg = fogUrl
+            ? `<image id="viewer-fog" href="${fogUrl}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`
+            : "";
+          // Hold the swap until every image layer is decoded (see decodeImages)
+          // — the old frame stays up, never a blank one. A newer render that
+          // finished first wins; this one quietly stands down.
+          const seq = ++renderSeq;
+          await decodeImages([asset(file), idle ? null : lightUrl.url, dvRegions.length && !idle ? desatUrl.url : null, fogUrl]);
+          if (seq !== renderSeq) return;
           stageEl.innerHTML = `
             <div class="viewer-out">
               <svg class="viewer-layer${rotClass}" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
@@ -226,9 +332,10 @@
                   ${gridSvg}
                   ${lit.map(objSvg).join("")}
                   ${lightSvg}
+                  ${desatSvg}
                 </g>
                 ${unlit.map(objSvg).join("")}
-                ${p.scene.fog ? fogImage(p.scene, visMask) : ""}
+                ${fogSvg}
                 ${aboveFog.map(objSvg).join("")}
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
@@ -267,7 +374,7 @@
           return;
         }
         if (lightTimer) return;
-        lightTimer = setInterval(() => {
+        lightTimer = setInterval(async () => {
           const img = document.getElementById("viewer-light");
           const pn = presented(currentState);
           if (!img || !pn?.scene.background) {
@@ -276,32 +383,39 @@
             return;
           }
           const stackN = flattenResolved(pn.scene.objects ?? []);
-          img.setAttribute(
-            "href",
-            illuminationDataURL({
-              lighting: pn.scene.lighting,
-              lights: lightEmitters(stackN),
-              grid: normalizeGrid(pn.scene.grid),
-              background: pn.scene.background,
-              style: LIGHT_VIEWER_STYLE,
-              onViewer: true,
-              t: performance.now() / 1000,
-              blockers: blockingSegments(stackN),
-              exempt: lightExempt,
-            }),
-          );
+          const url = illuminationDataURL({
+            lighting: pn.scene.lighting,
+            lights: lightEmitters(stackN),
+            grid: normalizeGrid(pn.scene.grid),
+            background: pn.scene.background,
+            style: LIGHT_VIEWER_STYLE,
+            onViewer: true,
+            t: performance.now() / 1000,
+            blockers: blockingSegments(stackN),
+            exempt: lightExempt,
+            darkvision: dvRegions,
+          });
+          // Decode off-DOM first (the render() rule): swapping a cold data
+          // URL onto the live image can blank the glow for a frame — at the
+          // flicker cadence that reads as the whole screen strobing.
+          await decodeImages([url]);
+          if (document.getElementById("viewer-light") === img) img.setAttribute("href", url);
         }, 42);
       }
 
       // Repaint just the fog <image> in place from the current mask — for live
       // strokes, without rebuilding the whole stage. Honours Player Vision so a
       // live DM reveal stroke lands under the same three-state rendering.
-      function repaintFog() {
+      async function repaintFog() {
         const img = document.getElementById("viewer-fog");
         if (!img || !fog.mask) return;
         const p = presented(currentState);
         if (!p || !p.scene.background) return;
-        img.setAttribute("href", fogHref(p.scene));
+        // Decode before the swap, the render() rule — an in-place href change
+        // to a cold data URL can still blank the layer for a frame.
+        const url = fogHref(p.scene);
+        await decodeImages([url]);
+        img.setAttribute("href", url);
       }
 
       // Fetch the authoritative mask PNG whenever the Scene or its fog revision

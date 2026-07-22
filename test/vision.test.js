@@ -20,6 +20,7 @@ import {
   pointVisibleFrom,
   pointCurrentlyVisible,
   visionRegions,
+  darkvisionRegions,
 } from '../public/vision.js';
 import { defaultGrid } from '../public/grid.js';
 
@@ -342,4 +343,35 @@ test('pointVisibleFrom: darkvision disc alone, no walls', () => {
   const r = 60 * PX_PER_FT;
   assert.equal(pointVisibleFrom({ x: 500 + r - 1, y: 500 }, source, null, ctx), true);
   assert.equal(pointVisibleFrom({ x: 500 + r + 5, y: 500 }, source, null, ctx), false);
+});
+
+// --- darkvisionRegions (the grey-light discs, ADR-0014) -----------------------
+
+test('darkvisionRegions: one wall-clipped disc per visible Token with darkvision', () => {
+  const objects = [
+    token({ id: 'dv', vision: { darkvision: 60 } }),
+    token({ id: 'plain', x: 100, y: 100 }), // no darkvision -> no disc
+    token({ id: 'hidden', visible: false, vision: { darkvision: 60 } }),
+    wallBox(),
+  ];
+  const list = darkvisionRegions(objects, DARK, GRID, BG);
+  assert.equal(list.length, 1, 'only the visible darkvision Token yields a disc');
+  assert.equal(list[0].id, 'dv');
+  assert.equal(list[0].radius, 60 * PX_PER_FT);
+  assert.ok(Array.isArray(list[0].poly) && list[0].poly.length >= 3, 'walls -> a sight polygon rides along');
+});
+
+test('darkvisionRegions: no walls -> a null poly (whole Scene in sight)', () => {
+  const list = darkvisionRegions([token({ vision: { darkvision: 60 } })], DARK, GRID, BG);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].poly, null);
+});
+
+test('darkvisionRegions is empty when the Scene is fully lit', () => {
+  assert.deepEqual(darkvisionRegions([token({ vision: { darkvision: 60 } })], LIT, GRID, BG), []);
+  assert.deepEqual(
+    darkvisionRegions([token({ vision: { darkvision: 60 } })], { level: 0.5, color: '#ffffff' }, GRID, BG),
+    [],
+    'the threshold is inclusive - ambient 50% means no grey discs',
+  );
 });

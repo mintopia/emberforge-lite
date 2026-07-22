@@ -81,7 +81,7 @@ An Object that stands where one or more party members stand in a Scene. It rende
 _Avoid_: party marker, pawn, mini, character, piece
 
 **Vision**:
-What a Token currently sees: every point with an unobstructed line of sight from the Token's chip centre (Walls and closed Doors block sight exactly as they block light) that is either lit or within the Token's darkvision distance. A point is lit when it lies inside the wall-clipped radius of any emitting Light players can see — a Shared placed Light or any Token's light, never a DM-only Light — or anywhere at all when the Scene's Ambient Light Level is 50% or higher. Sight into lit areas has no distance limit. Darkvision is a distance in feet (0 = none); presets: Normal, Darkvision 60, Darkvision 120, Devil's Sight (120 ft — not tracked as a distinct ability).
+What a Token currently sees: every point with an unobstructed line of sight from the Token's chip centre (Walls and closed Doors block sight exactly as they block light) that is either lit or within the Token's darkvision distance. A point is lit when it lies inside the wall-clipped radius of any emitting Light players can see — a Shared placed Light or any Token's light, never a DM-only Light — or anywhere at all when the Scene's Ambient Light Level is 50% or higher. Sight into lit areas has no distance limit. Darkvision is a distance in feet (0 = none); presets: Normal, Darkvision 60, Darkvision 120 (Devil's Sight is not a distinct preset or ability — 120 ft covers it).
 _Avoid_: line of sight (only the occlusion half), sight radius, field of view
 
 **Player Vision**:

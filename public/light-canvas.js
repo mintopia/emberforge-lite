@@ -26,6 +26,7 @@ import {
   hexToRgb,
 } from './light.js';
 import { visibilityPolygon } from './wall.js';
+import { AMBIENT_LIT_THRESHOLD } from './vision.js';
 
 const TAU = Math.PI * 2;
 
@@ -79,6 +80,12 @@ function lightVisibility(id, x, y, segments, key, bounds) {
 // (fog.js visionLightExemption drawn at mask resolution): composited over the
 // finished buffer, its white cells lift the illumination back to identity so
 // the Explored fog alone dims that ground — the Viewer's three-state memory.
+// `darkvision` (optional) is the wall-clipped darkvision discs (vision.js
+// darkvisionRegions, Player Vision on): each paints as a neutral grey glow so
+// ground a Token sees in the dark is visible instead of pitch black. Grey and
+// additive, so any real light wins — its colour and brightness simply add on
+// top and the clamp does the rest (the greyscale drain of what remains is the
+// separate saturation layer, paintDarkvisionDesat).
 export function paintIllumination(
   canvas,
   {
@@ -92,6 +99,7 @@ export function paintIllumination(
     t = null,
     blockers = [],
     exempt = null,
+    darkvision = [],
   },
 ) {
   const buf = lightBufferSize(background);
@@ -142,8 +150,143 @@ export function paintIllumination(
       paintLight(ctx, f, f.x * sx, f.y * sy, radius);
     }
   }
+  // Darkvision paints last, still additive: a neutral grey pool per disc,
+  // clipped to the Token's own sight polygon so walls block dark sight
+  // exactly as they block light. Grey keeps the map's brightness honest
+  // without tinting it; where a real light overlaps, its glow has already
+  // summed in and reads brighter and in colour — light wins.
+  for (const dv of darkvision) {
+    const radius = dv.radius * sx;
+    if (!(radius > 0)) continue;
+    ctx.save();
+    if (dv.poly) {
+      ctx.beginPath();
+      dv.poly.forEach((p, i) => (i ? ctx.lineTo(p.x * sx, p.y * sy) : ctx.moveTo(p.x * sx, p.y * sy)));
+      ctx.closePath();
+      ctx.clip();
+    }
+    const x = dv.x * sx;
+    const y = dv.y * sy;
+    const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+    for (const stop of DARKVISION_STOPS) gradient.addColorStop(stop.at, `rgba(255, 255, 255, ${stop.alpha})`);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    ctx.restore();
+  }
   ctx.globalCompositeOperation = 'source-over';
   if (exempt) ctx.drawImage(exempt, 0, 0, buf.w, buf.h);
+}
+
+// Darkvision's brightness envelope: a plateau dimmer than any real light at
+// full intensity — dark sight reads as seeing, not as standing in torchlight —
+// with a short fade at the rim (RAW darkvision is a hard range; a sliver of
+// softness keeps the disc from reading as a cut-out).
+const DARKVISION_ALPHA = 0.62;
+const DARKVISION_STOPS = [
+  { at: 0, alpha: DARKVISION_ALPHA },
+  { at: 0.8, alpha: DARKVISION_ALPHA },
+  { at: 1, alpha: 0 },
+];
+
+// The greyscale drain over darkvision ground — the other half of "darkvision
+// works like light, but greyscale" (user ruling 2026-07-22). A grey layer the
+// Viewer composites with mix-blend-mode:saturation over the lit map: grey has
+// zero saturation, so wherever this layer is opaque the map beneath keeps its
+// luminosity and loses its colour. Alpha is the darkvision envelope, then
+// eroded wherever colour vision actually reaches — each emitting Light erases
+// by its own gradient, and the Ambient Level erases uniformly as it climbs
+// toward the lit threshold — so real light wins back the map's colour exactly
+// where it wins brightness. Empty darkvision ⇒ a fully transparent layer.
+export function paintDarkvisionDesat(
+  canvas,
+  { darkvision = [], lights = [], lighting, grid, background, onViewer = false, blockers = [] },
+) {
+  const buf = lightBufferSize(background);
+  if (canvas.width !== buf.w) canvas.width = buf.w;
+  if (canvas.height !== buf.h) canvas.height = buf.h;
+  const ctx = canvas.getContext('2d');
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, buf.w, buf.h);
+  if (!darkvision.length) return;
+  const sx = buf.w / (background?.w || 1);
+  const sy = buf.h / (background?.h || 1);
+  for (const dv of darkvision) {
+    const radius = dv.radius * sx;
+    if (!(radius > 0)) continue;
+    ctx.save();
+    if (dv.poly) {
+      ctx.beginPath();
+      dv.poly.forEach((p, i) => (i ? ctx.lineTo(p.x * sx, p.y * sy) : ctx.moveTo(p.x * sx, p.y * sy)));
+      ctx.closePath();
+      ctx.clip();
+    }
+    const x = dv.x * sx;
+    const y = dv.y * sy;
+    // Full drain to the disc edge, no rim fade: the glow's own rim does the
+    // dimming, and greyscaling already-black ground beyond it is a no-op —
+    // while a fading drain would let the dimming rim bleed colour through.
+    ctx.fillStyle = 'rgb(128, 128, 128)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, radius, (dv.radius * sy), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // Colour vision erodes the drain: each contributing Light erases by its own
+  // (base, unanimated) gradient — a torch at full intensity restores colour
+  // across its plateau, a dim candle only partly.
+  ctx.globalCompositeOperation = 'destination-out';
+  const segs = Array.isArray(blockers) ? blockers : [];
+  const segsKey = segs.map((s) => `${s.a.x},${s.a.y},${s.b.x},${s.b.y}`).join(';');
+  for (const o of lights) {
+    if (!lightEmits(o, { onViewer })) continue;
+    const f = normalizeLight(o);
+    const radius = lightRadiusPixels(grid, f) * sx;
+    if (!(radius > 0)) continue;
+    if (segs.length) {
+      const poly = lightVisibility(o.id, f.x, f.y, segs, segsKey, {
+        x: 0,
+        y: 0,
+        w: background?.w || 1,
+        h: background?.h || 1,
+      });
+      ctx.save();
+      ctx.beginPath();
+      poly.forEach((p, i) => (i ? ctx.lineTo(p.x * sx, p.y * sy) : ctx.moveTo(p.x * sx, p.y * sy)));
+      ctx.closePath();
+      ctx.clip();
+      eraseLight(ctx, f, f.x * sx, f.y * sy, radius);
+      ctx.restore();
+    } else {
+      eraseLight(ctx, f, f.x * sx, f.y * sy, radius);
+    }
+  }
+  // Ambient colour erases uniformly: by the lit threshold the whole Scene
+  // counts as seen in colour and the drain is gone entirely.
+  const amb = normalizeLighting(lighting);
+  const ambientColour = Math.min(1, amb.level / AMBIENT_LIT_THRESHOLD);
+  if (ambientColour > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${ambientColour})`;
+    ctx.fillRect(0, 0, buf.w, buf.h);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+// A light's erase pass in the desat layer (caller has set 'destination-out'):
+// its own radial envelope, so colour returns exactly where the glow reaches.
+function eraseLight(ctx, f, x, y, radius) {
+  const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  for (const stop of lightGradientStops(f)) gradient.addColorStop(stop.at, `rgba(0, 0, 0, ${stop.alpha})`);
+  ctx.fillStyle = gradient;
+  ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+}
+
+// The desat layer as a data URL for the Viewer's SVG <image> (the
+// illuminationDataURL idiom, its own warm canvas).
+let desatCanvas = null;
+export function darkvisionDesatDataURL(args) {
+  if (!desatCanvas) desatCanvas = document.createElement('canvas');
+  paintDarkvisionDesat(desatCanvas, args);
+  return desatCanvas.toDataURL();
 }
 
 // One light's glow into the buffer (caller has set 'lighter'). A ripple frame

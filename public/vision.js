@@ -210,6 +210,34 @@ export function pointCurrentlyVisible(point, objects, lighting, grid, background
   return false;
 }
 
+// The darkvision discs the lighting pipeline paints as grey sight
+// (light-canvas.js): one wall-clipped disc per visible Token with darkvision,
+// in Scene-Space pixels — the same disc the visibility solve fills (the same
+// `sight:` cache entries, even), so what a Token sees in the dark and what the
+// players' screen brightens can never disagree. Empty when the Scene is fully
+// lit (ambient at/over the threshold): everything is lit, darkvision adds
+// nothing and must not grey the picture. `poly` is the Token's cached sight
+// polygon (null ⇒ no walls). Deliberately NOT built on visionContext: this
+// runs on lighting repaint paths (animation ticks, drag streams), and the
+// context's lit-region solves are pure waste here — darkvision needs only the
+// occluders and the sources.
+export function darkvisionRegions(objects, lighting, grid, background) {
+  if (sceneFullyLit(lighting)) return [];
+  const segments = blockingSegments(objects);
+  const key = segments.length ? segmentsKey(segments) : '';
+  const bounds = { x: 0, y: 0, w: background?.w || 1, h: background?.h || 1 };
+  const regions = [];
+  for (const source of visionSources(objects)) {
+    const radius = darkvisionRadiusPixels(grid, source.darkvision);
+    if (!(radius > 0)) continue;
+    const poly = segments.length
+      ? cachedVisibility(`sight:${source.id}`, source.x, source.y, segments, key, bounds)
+      : null;
+    regions.push({ id: source.id, x: source.x, y: source.y, radius, poly });
+  }
+  return regions;
+}
+
 // The polygons and discs a canvas rasterizer fills to build the visibility
 // buffer (vision-canvas.js), one entry per visible Token — the same geometry
 // pointCurrentlyVisible tests, so the per-cell fill and the point predicate can

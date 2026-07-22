@@ -23,12 +23,12 @@ export const DEFAULT_TOKEN_COLOR = '#e08a3c';
 export const DEFAULT_TOKEN_LABEL = 'P';
 
 // The Vision presets ticket 02's picker offers — darkvision in feet, the only
-// stored field (no distinct Devil's Sight flag; it is simply 120 ft, ADR-0013).
+// stored field (no Devil's Sight preset — dropped by user ruling 2026-07-22;
+// a 120 ft chip already covers the distance, ADR-0013).
 export const TOKEN_VISION_PRESETS = [
   { id: 'normal', label: 'Normal', darkvision: 0 },
   { id: 'dark60', label: 'Darkvision 60', darkvision: 60 },
   { id: 'dark120', label: 'Darkvision 120', darkvision: 120 },
-  { id: 'devil', label: "Devil's Sight", darkvision: 120 },
 ];
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
