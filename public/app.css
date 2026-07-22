@@ -1135,6 +1135,11 @@ body {
 .is-light-edit .light-marker {
   pointer-events: auto;
 }
+/* Under the select tool a locked Light marker stays clickable so the DM can
+   reach On/Off in the inspector — drag is still refused in the handler. */
+.is-select .light-marker.is-locked {
+  pointer-events: auto;
+}
 .light-marker.is-locked {
   pointer-events: none;
 }
@@ -2559,7 +2564,10 @@ body.viewer {
   border-style: dashed;
   color: var(--door-bright);
 }
-.scene-canvas.is-select .door-marker:not(.is-locked),
+/* All door markers are clickable under Select — the handler refuses drag for
+   locked ones. Locked Door markers are click-transparent under the Door tool
+   (the door-hit rule keeps their toggle off that surface). */
+.scene-canvas.is-select .door-marker,
 .scene-canvas.is-door-edit .door-marker:not(.is-locked) {
   pointer-events: auto;
 }

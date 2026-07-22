@@ -1,7 +1,7 @@
 # Locked Lights and Doors stay clickable on the canvas
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Locked doors and lights should allow the symbol
 to be selected. Still can't move, but can click on the symbol for easy access

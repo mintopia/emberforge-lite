@@ -150,6 +150,16 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   `.scene-canvas.no-wall-lines .door-markers { display:none }` CSS rule, which covers the whole
   marker layer. The Viewer is unaffected (markers are DM chrome only). Suite 546 → 546.
 
+- **10 locked-light-door-canvas-select**: two CSS changes + one JS branch. Light markers: added
+  `.is-select .light-marker.is-locked { pointer-events: auto }` (higher specificity than the
+  general lock-out, so the handler fires under Select only). Door markers: collapsed the two
+  `is-select` clauses into `.scene-canvas.is-select .door-marker` (all door markers clickable under
+  Select; locked guard stays on the Door-tool clause). JS: select pointerdown gained a locked-door/
+  light early branch before the belt-and-braces `return` — selects and returns (no drag), and routes
+  a locked Door's double-press through `isDoorDoublePress` so the hinge toggle still works. The light
+  marker's own handler already selected-then-returned on locked; only the CSS gate needed lifting.
+  Suite 546 → 546.
+
 - **06 follow-up multi-select list drag**: dragging one row of a multi-selection now moves the WHOLE
   selection as one contiguous block, relative order kept. `object/move` (store.js) grew an optional
   `objectIds` array — resolves each id (skips unknowns, refuses Fog and a dup id), refuses the whole

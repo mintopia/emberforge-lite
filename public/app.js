@@ -4599,6 +4599,23 @@ stageEl.addEventListener('pointerdown', (e) => {
     beginMarquee(e, scene);
     return;
   }
+  // Locked Lights and Doors are canvas-selectable so the DM can reach On/Off
+  // or Open/Closed in the inspector without hunting the list row — drag/resize
+  // stays refused. Double-press on a locked Door still toggles it (locking pins
+  // geometry, not the hinge). Every other locked type stays click-transparent.
+  if (hit.locked && (hit.type === 'door' || hit.type === 'light')) {
+    e.preventDefault();
+    if (hit.type === 'door' && isDoorDoublePress(e, hit)) {
+      sendObject({ type: 'object/update', objectId: hit.id, patch: { open: !hit.open } });
+      return;
+    }
+    if (!selection.has(hit.id) || cameraSelected) {
+      selectOnly(hit.id);
+      renderStage();
+      renderInspector();
+    }
+    return;
+  }
   if (hit.locked) return; // belt-and-braces: locked never picks, never marquees
   e.preventDefault();
   if (e.shiftKey) {
@@ -6243,8 +6260,8 @@ stageEl.addEventListener('pointerdown', (e) => {
 // it, the radius grip on its ring resizes it — both live (marker/ring/glow
 // repaint in place, rAF-coalesced object/update stream), the measureMove
 // idiom. Shift-click toggles the marker in a multi-selection instead of
-// dragging. A locked Light is row-pick only — its marker is pointer-inert
-// (CSS), like a locked overlay's frame.
+// dragging. A locked Light's marker is clickable under Select to reach On/Off
+// in the inspector (ticket 10) — the handler selects it and returns before drag.
 stageEl.addEventListener('pointerdown', (e) => {
   if (!(isSelectTool() || isLightTool()) || isPanGesture(e)) return;
   const grip = e.target.closest('[data-light-grip]');
