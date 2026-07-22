@@ -56,6 +56,7 @@ import {
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash } from './hashRoute.js';
+import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -394,6 +395,68 @@ let snapMode = false;
 function shouldSnap(e) {
   return snapActive(snapMode, e.shiftKey);
 }
+
+// --- per-scene remembered view state (ticket 08, ADR-0012) -----------------
+// All the DM-View chrome above (workLight, lightPreview, wallLines, snapMode,
+// snapFraction, the `view` pan/zoom, collapsedGroups, activeTypeFilters) is
+// remembered per Scene in localStorage, keyed by scene id — never synced, never
+// written into the scene document. The pure serialize/deserialize + versioned
+// store lives in sceneViewState.js; this file owns the live fields and the
+// restore/save wiring. Access localStorage through a captured handle so a
+// private-mode SecurityError at boot degrades to "not remembered" rather than a
+// blank app; sceneViewState guards each call too, so null is safe.
+const viewStore = (() => {
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+})();
+
+// Snapshot the live fields into the shape sceneViewState serializes. One place
+// so restore and save can never disagree about which fields are remembered.
+function liveViewState() {
+  return { workLight, lightPreview, wallLines, snapMode, snapFraction, view, collapsedGroups, activeTypeFilters };
+}
+
+// Write the current view state through for the Scene on the stage. Cheap (one
+// small JSON blob) and idempotent, so callers fire it on every toggle without
+// coalescing. No-op with no Scene open.
+function saveViewState() {
+  if (editingSceneId) saveSceneViewState(viewStore, editingSceneId, liveViewState());
+}
+
+// Pan/zoom fires far too often to write on every frame; coalesce a burst of
+// wheel/drag ticks into one write a beat after motion stops.
+let viewStateSaveTimer = null;
+function scheduleSaveViewState() {
+  if (viewStateSaveTimer) clearTimeout(viewStateSaveTimer);
+  viewStateSaveTimer = setTimeout(() => {
+    viewStateSaveTimer = null;
+    saveViewState();
+  }, 250);
+}
+
+// Restore the remembered chrome for the Scene now on the stage into the live
+// fields. Called by every entry point that changes editingSceneId, AFTER its
+// resetView() (which sets a fresh pan/zoom) so the remembered pan/zoom wins.
+// Defaults (a fresh view) come back when nothing is stored, so this is safe to
+// call unconditionally. The caller renders next, so the restored fields paint
+// on the coming stage/statusbar pass — no repaint here.
+function restoreViewState() {
+  const s = loadSceneViewState(viewStore, editingSceneId);
+  workLight = s.workLight;
+  lightPreview = s.lightPreview;
+  wallLines = s.wallLines;
+  snapMode = s.snapMode;
+  snapFraction = s.snapFraction;
+  view.zoom = s.view.zoom;
+  view.panX = s.view.panX;
+  view.panY = s.view.panY;
+  collapsedGroups = s.collapsedGroups;
+  activeTypeFilters = s.activeTypeFilters;
+}
+
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -410,9 +473,17 @@ const sync = connectSync({
       const route = parseHash(window.location.hash);
       if (route) {
         const found = findScene(route.sceneId);
-        if (found) editingSceneId = route.sceneId;
+        if (found) {
+          editingSceneId = route.sceneId;
+          // The hash resolved the Scene directly, so reconcileEditing will
+          // early-return and never restore — do it here for this first paint.
+          restoreViewState();
+        }
       }
     }
+    // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
+    // that no longer match a live scene id every time the library arrives.
+    pruneViewState(viewStore, allSceneIds());
     render();
   },
   onStatus(link) {
@@ -493,6 +564,12 @@ function findScene(sceneId) {
   return null;
 }
 
+// Every live scene id across the library — the set remembered view state is
+// pruned against (ADR-0012: deleted scenes must not keep their localStorage).
+function allSceneIds() {
+  return state.campaigns.flatMap((c) => c.scenes.map((s) => s.id));
+}
+
 // The Scene the DM View is currently showing (edit target), or null. Everything on
 // the stage and in the inspector works against this — only "Put on air" touches
 // what players see.
@@ -511,6 +588,7 @@ function reconcileEditing() {
     null;
   editingSceneId = fallback;
   resetView();
+  restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
 }
 
 // Open a Scene for editing in the DM View (view-local; sends nothing). Presenting
@@ -523,6 +601,7 @@ function openForEditing(sceneId) {
   clearSelection();
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
+  restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
   // Push a history entry so back/forward walk the DM's scene-switch history.
   const found = findScene(sceneId);
   if (found) {
@@ -3491,6 +3570,7 @@ inspectorEl.addEventListener('click', (e) => {
     activeTypeFilters.add(t);
   }
   renderInspector();
+  saveViewState();
 });
 
 // The object-list actions: the add-image upload, the per-row eye / padlock /
@@ -3555,6 +3635,7 @@ inspectorEl.addEventListener('click', (e) => {
     if (collapsedGroups.has(id)) collapsedGroups.delete(id);
     else collapsedGroups.add(id);
     renderInspector();
+    saveViewState();
     return;
   }
   if (e.target.closest('.obj-name-input')) return; // the click that opened the editor — not a row pick
@@ -4178,6 +4259,7 @@ stageEl.addEventListener(
     if (!stageEl.querySelector('[data-canvas]')) return;
     e.preventDefault();
     zoomAt(e.clientX, e.clientY, view.zoom * Math.exp(-e.deltaY * 0.0015));
+    scheduleSaveViewState(); // coalesce a wheel burst into one write (ticket 08)
   },
   { passive: false },
 );
@@ -4215,6 +4297,7 @@ function onPanUp() {
   window.removeEventListener('pointermove', onPanMove);
   panDrag = null;
   stageEl.classList.remove('is-panning');
+  saveViewState(); // remember the pan per scene (ticket 08)
 }
 
 // The status bar is static shell markup — no re-render ever rebuilds it, so a
@@ -4226,10 +4309,23 @@ statusbarEl?.addEventListener('click', (e) => {
   if (e.detail) e.target.closest('button')?.blur();
 });
 
-document.getElementById('zoom-in')?.addEventListener('click', () => zoomBy(1.25));
-document.getElementById('zoom-out')?.addEventListener('click', () => zoomBy(1 / 1.25));
-document.getElementById('zoom-fit')?.addEventListener('click', resetView);
-sbZoomEl?.addEventListener('click', resetView);
+// The zoom controls persist the resulting pan/zoom per scene (ticket 08). Fit
+// resets to a fresh view and remembers that too, so a Scene the DM deliberately
+// re-fitted reopens fitted, not at its last stray pan.
+document.getElementById('zoom-in')?.addEventListener('click', () => {
+  zoomBy(1.25);
+  saveViewState();
+});
+document.getElementById('zoom-out')?.addEventListener('click', () => {
+  zoomBy(1 / 1.25);
+  saveViewState();
+});
+function fitAndRemember() {
+  resetView();
+  saveViewState();
+}
+document.getElementById('zoom-fit')?.addEventListener('click', fitAndRemember);
+sbZoomEl?.addEventListener('click', fitAndRemember);
 
 // --- status bar & fog cursor ------------------------------------------------
 
@@ -4303,6 +4399,7 @@ lightPreviewEl?.addEventListener('click', () => {
   lightPreview = !lightPreview;
   paintDmLight(scene);
   renderStatusbar();
+  saveViewState();
 });
 
 // The wall-lines toggle: view-local, never persisted or synced (the darkness-
@@ -4312,6 +4409,7 @@ wallLinesEl?.addEventListener('click', () => {
   wallLines = !wallLines;
   renderStage();
   renderStatusbar();
+  saveViewState();
 });
 
 // The Snap-to-Grid mode toggle: view-local (persisted per scene comes with
@@ -4323,6 +4421,7 @@ snapModeEl?.addEventListener('click', () => {
   renderStatusbar();
   renderStage(); // the rotate grip's tooltip names what Shift now does
   renderInspector();
+  saveViewState();
 });
 
 // The snap-size choice: view-local, read live by every snapped gesture (even
@@ -4332,6 +4431,7 @@ snapSizeEl?.addEventListener('click', (e) => {
   if (!b) return;
   snapFraction = Number(b.dataset.snap);
   renderStatusbar();
+  saveViewState();
 });
 
 // The work light: view-local, never persisted or synced — flip the class in
@@ -4348,6 +4448,7 @@ workLightEl?.addEventListener('click', () => {
     ensureDmLightLoop();
   }
   renderStatusbar();
+  saveViewState();
 });
 
 // Track the cursor over the map: read out its Scene-Space position (criterion 3)
@@ -7031,5 +7132,6 @@ window.addEventListener('popstate', (e) => {
   clearSelection();
   activeTool = 'select';
   resetView();
+  restoreViewState(); // remembered chrome for the Scene we navigated to (ticket 08)
   render();
 });

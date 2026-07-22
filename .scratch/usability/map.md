@@ -121,6 +121,16 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   Camera pinned row and the stack; `objectListSection` filters via `filterObjectListRows` before
   rendering rows — badge count stays total. Fog row always passes through. Ticket 08 persists
   `activeTypeFilters` by reassigning the Set around this one variable.
+- **08 per-scene-view-state**: pure `public/sceneViewState.js` — `serializeViewState`/`deserializeViewState`
+  (defaults, type-coercion, snap-fraction/pan-zoom clamping, string-only id Sets) + a versioned localStorage
+  store `loadSceneViewState`/`saveSceneViewState`/`pruneViewState` taking a Storage-shaped handle (DOM-free,
+  null-safe; 20 tests). One blob under `emberforge.dmViewState` `{version,scenes}` keyed by scene id. app.js:
+  `viewStore` captures `window.localStorage` (try/catch → null on private-mode); `liveViewState()`/`saveViewState()`/
+  `restoreViewState()` own the live fields; restore is hooked into all three editingSceneId entry points AFTER
+  their `resetView()` (openForEditing, popstate, reconcileEditing) plus the first-load hash branch in `onState`;
+  save-through fires on every toggle (worklight/darkness/wall-lines/snap/snap-size/type-filter/group-collapse)
+  and pan/zoom (onPanUp + zoom buttons immediate, wheel coalesced via `scheduleSaveViewState` 250ms). Prune
+  runs on each `onState` against `allSceneIds()`. Nothing enters the scene doc or the Viewer (ADR-0012). Suite 516 → 536.
 - **06 group-interactions**: group-move as a unit rides a new `moveTargets()` in app.js (members
   of `selectedGroupId`, else the plain selection) that `beginGroupMove` + the arrow-nudge consume —
   `selectedObjects()` stays selection-only so a Group pick never grows resize handles; pointerdown
