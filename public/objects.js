@@ -364,7 +364,11 @@ export function migrateSceneObjects(scene) {
   // The Ambient Light rides the same lazy migration: a Scene from before
   // lighting existed has no `lighting` field, and the gate's default (level 1,
   // white) renders pixel-identically to no lighting at all (ADR-0009).
-  return { ...rest, objects, lighting: normalizeLighting(s.lighting) };
+  // Player Vision (ADR-0013) rides it too: a Scene from before Tokens existed
+  // has no `playerVision` field, and the default (off) is exactly today's
+  // behaviour — no vision gating, no Explored stamping — so every saved Scene
+  // is untouched until the DM opts in from the Lighting tab.
+  return { ...rest, objects, lighting: normalizeLighting(s.lighting), playerVision: s.playerVision === true };
 }
 
 // The whole library's migration: every Scene in every Campaign, everything else

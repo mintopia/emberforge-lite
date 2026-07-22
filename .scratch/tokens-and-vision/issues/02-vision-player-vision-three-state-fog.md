@@ -1,7 +1,7 @@
 # 02 — Vision, Player Vision setting, three-state fog
 
 Type: task
-Status: open
+Status: resolved
 
 The payoff slice: flip Player Vision on and the Viewer shows only what the
 party can see — live sight clear, explored memory under semi-opaque fog,
@@ -50,16 +50,16 @@ Blocked by: 01 — Token Object core.
 
 Done when:
 
-- [ ] Sandbox (:4599) walkthrough: torch-lit Token dragged down a walled
+- [x] Sandbox (:4599) walkthrough: torch-lit Token dragged down a walled
       corridor — corridor clears live, rooms behind stay black, the space
       behind the party dims to semi-opaque on the Viewer; opening a Door
       extends sight without touching the token
-- [ ] Darkvision 60 Token with no light in an unlit scene sees exactly its
+- [x] Darkvision 60 Token with no light in an unlit scene sees exactly its
       60 ft disc (wall-clipped); Normal-vision Token with no light sees
       nothing; ambient at 50% flips the whole scene visible
-- [ ] Player Vision off: rendering identical to pre-feature on both views;
+- [x] Player Vision off: rendering identical to pre-feature on both views;
       no stamping while a Token wanders
-- [ ] Hide brush re-hides an Explored area and it stays hidden until Vision
+- [x] Hide brush re-hides an Explored area and it stays hidden until Vision
       touches it again; reload preserves Explored (mask PNG round-trip)
-- [ ] Pure-core vision math covered by `node --test`; DM View smoke-load
+- [x] Pure-core vision math covered by `node --test`; DM View smoke-load
       passes before commit

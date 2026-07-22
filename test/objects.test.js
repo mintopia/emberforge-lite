@@ -438,6 +438,15 @@ test('a scene with no overlays migrates to just the Fog marker', () => {
   assert.deepEqual(next.objects, [fogLayer()]);
 });
 
+test('migration defaults Player Vision off and preserves an explicit on (ADR-0013)', () => {
+  // A pre-Tokens scene has no playerVision field — it must read as off, so the
+  // Scene renders exactly as it did before this feature.
+  assert.equal(migrateSceneObjects({ id: 's1', name: 'Old' }).playerVision, false);
+  // An explicit true survives; any junk reads as off.
+  assert.equal(migrateSceneObjects({ id: 's2', playerVision: true }).playerVision, true);
+  assert.equal(migrateSceneObjects({ id: 's3', playerVision: 'yes' }).playerVision, false);
+});
+
 test('migration is idempotent and repairs a missing Fog marker', () => {
   const once = migrateSceneObjects({
     id: 's1',

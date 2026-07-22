@@ -10,7 +10,7 @@
 // value driving alpha — so the same mask can be a translucent tint for the DM and
 // solid black for the Viewer (fog.js: fogToRGBA).
 
-import { createFogMask, fogToRGBA } from './fog.js';
+import { createFogMask, fogToRGBA, fogToRGBAWithVision } from './fog.js';
 
 function loadImage(url) {
   return new Promise((resolve, reject) => {
@@ -55,10 +55,30 @@ export function drawFogMask(canvas, mask, style) {
   return canvas;
 }
 
+// The three-state variant (Player Vision on, ADR-0013): the same mask, split by
+// the visibility buffer `visMask` (vision-canvas.js) into unexplored / Explored-
+// unseen / currently-visible. `style` carries the extra `exploredAlpha` for the
+// Explored-unseen (semi-opaque) band. Same canvas contract as drawFogMask.
+export function drawFogMaskWithVision(canvas, mask, visMask, style) {
+  canvas.width = mask.w;
+  canvas.height = mask.h;
+  const ctx = canvas.getContext('2d');
+  const rgba = fogToRGBAWithVision(mask, visMask, style);
+  ctx.putImageData(new ImageData(rgba, mask.w, mask.h), 0, 0);
+  return canvas;
+}
+
 // A PNG data URL of the mask rendered for display (`style`) — used for the SVG
 // <image> fog layer, which crops to the Camera through the shared viewBox.
 export function fogDisplayDataURL(mask, style) {
   return drawFogMask(document.createElement('canvas'), mask, style).toDataURL('image/png');
+}
+
+// The three-state display data URL (Player Vision on) — the Viewer's SVG <image>
+// fog layer split by the visibility buffer, otherwise identical to
+// fogDisplayDataURL.
+export function fogDisplayDataURLWithVision(mask, visMask, style) {
+  return drawFogMaskWithVision(document.createElement('canvas'), mask, visMask, style).toDataURL('image/png');
 }
 
 // Encode the raw mask as a grayscale PNG blob for persistence (value in RGB), the
@@ -84,3 +104,13 @@ export function fogMaskToPngBlob(mask) {
 // The two renderings of one mask (fog.js semantics: value = fog opacity).
 export const FOG_DM_STYLE = { r: 40, g: 45, b: 64, maxAlpha: 173 }; // cool tint, ~0.68 (--fog-dm)
 export const FOG_VIEWER_STYLE = { r: 0, g: 0, b: 0, maxAlpha: 255 }; // solid black
+
+// The three-state renderings (Player Vision on, ADR-0013): the same two colours
+// and full-fog ceilings, plus the Explored-unseen `exploredAlpha` — the
+// semi-opaque middle band. The Viewer's Explored is a noticeably lighter black
+// than solid fog (memory, not the unknown); the DM's is the cool tint at
+// noticeably reduced opacity (the DM already preps through full fog, so Explored
+// reads even fainter). Both reuse the existing fog colour language — no new
+// visual token (DESIGN.md).
+export const FOG_VIEWER_VISION_STYLE = { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 150 };
+export const FOG_DM_VISION_STYLE = { r: 40, g: 45, b: 64, maxAlpha: 173, exploredAlpha: 82 };

@@ -12,8 +12,10 @@ import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, 
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
-import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
-import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
+import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
+import { loadFogMask, drawFogMask, drawFogMaskWithVision, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
+import { visibilityBuffer } from './vision-canvas.js';
+import { AMBIENT_LIT_THRESHOLD } from './vision.js';
 import {
   normalizeMeasurement,
   measurementFeet,
@@ -2518,6 +2520,11 @@ function sceneTabBody(scene, campaign) {
 // toggle, not a setting: it's a view mode, like zoom.
 function lightingTabBody(scene) {
   const lighting = normalizeLighting(scene.lighting);
+  const playerVision = scene.playerVision === true;
+  // Which side of the fixed 50% ambient threshold this Scene sits on (ADR-0013:
+  // at or above it, the whole Scene counts as lit for Vision). The hint tells
+  // the DM whether Tokens will see everywhere or only their lit/darkvision area.
+  const aboveThreshold = lighting.level >= AMBIENT_LIT_THRESHOLD;
   return `
     <div class="inspector-body">
       <span class="field-label">Ambient Light</span>
@@ -2526,6 +2533,15 @@ function lightingTabBody(scene) {
         ${swatchPicker('Colour', 'ambient', lighting.color)}
       </div>
       <p class="hint grid-hint">At 100% white the Scene is fully lit and placed Lights have nothing to punch through. Drop the level (or tint the colour) for night — this view stays flat white so you can prep the whole map (turn on ☾ Apply Lighting in the status bar, or select a Light, to render the lighting here); the Viewer is always honestly dark.</p>
+      <span class="field-label">Player Vision</span>
+      <label class="field field--row switch-field">
+        <span class="field-label">Show only what the party sees</span>
+        <span class="switch">
+          <input type="checkbox"${playerVision ? ' checked' : ''} data-player-vision />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+        </span>
+      </label>
+      <p class="hint grid-hint">On, the Viewer shows only what your Tokens currently see — live sight clear, Explored memory under semi-opaque fog, the unknown solid black — and their sight stamps Explored permanently into the Fog you paint. Off, the Viewer behaves classically (Tokens still shine, nothing gates or stamps). Ambient counts as lit at ≥ 50%: this Scene is at ${Math.round(lighting.level * 100)}%, ${aboveThreshold ? 'so Tokens see everywhere they have line of sight' : 'so Tokens see only lit ground and their darkvision'}.</p>
     </div>`;
 }
 
@@ -2562,6 +2578,16 @@ inspectorEl.addEventListener('change', (e) => {
   if (!range) return;
   sendLighting({ level: Number(range.value) / 100 });
   gridSliding = false;
+});
+
+// The Player Vision toggle (ADR-0013): flip the Scene's flag. The echo rebuilds
+// the stage, which repaints the fog three-state (or byte-for-byte classic when
+// off) — so the DM sees the switch take effect on the next render, and the
+// hint's "at N%" line re-reads the threshold.
+inspectorEl.addEventListener('change', (e) => {
+  const toggle = e.target.closest('[data-player-vision]');
+  if (!toggle || !editingSceneId) return;
+  sync.send({ type: 'scene/set-player-vision', id: editingSceneId, playerVision: toggle.checked });
 });
 
 // The pinned Scene identity at the top of the Config inspector: name, Scene-Space
@@ -6008,10 +6034,51 @@ function ensureDmFog(scene, campaign) {
 }
 
 // Draw the current mask onto the stage's fog canvas as a translucent cool tint the
-// DM can prep through (spec, story 37).
-function paintDmFogCanvas() {
+// DM can prep through (spec, story 37). When the Scene's Player Vision is on
+// (ADR-0013) the same mask renders three-state: the DM sees the full tint for
+// unexplored, a reduced tint for Explored-but-unseen, and clear where the party
+// currently sees — and the party's live Vision stamps Explored permanently into
+// the mask (this client is the sole author, ADR-0006). Off, it is byte-for-byte
+// today's single-tint render with no stamping. `override` lets a token drag pass
+// its in-flight object stack (the dragged chip's new position) so the fog tracks
+// the drag without waiting for the store echo.
+function paintDmFogCanvas(override = null) {
   const canvas = stageEl.querySelector('[data-fog]');
-  if (canvas && dmFog.mask) drawFogMask(canvas, dmFog.mask, FOG_DM_STYLE);
+  if (!canvas || !dmFog.mask) return;
+  const scene = editingScene()?.scene;
+  if (!scene || scene.playerVision !== true) {
+    drawFogMask(canvas, dmFog.mask, FOG_DM_STYLE);
+    return;
+  }
+  const objects = override ?? renderObjects(scene);
+  const visMask = visibilityBuffer({
+    objects,
+    lighting: scene.lighting,
+    grid: normalizeGrid(scene.grid),
+    scene: scene.background,
+    mask: dmFog.mask,
+  });
+  // Stamp the party's current Vision into the live mask as Explored — permanent
+  // reveal, streamed and persisted (throttled) so the Viewer's Explored memory
+  // and a reload both keep it. The hide brush still wins: it runs on the same
+  // mask and a later vision pass only re-reveals what is currently visible.
+  if (stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
+  drawFogMaskWithVision(canvas, dmFog.mask, visMask, FOG_DM_VISION_STYLE);
+}
+
+// Persisting Explored reveals is throttled: a token wandering a lit room reveals
+// new cells every frame, but the authoritative PNG only needs to catch up a few
+// times a second (the Viewer computes currently-visible itself, so the party's
+// live sight is never waiting on this — only the Explored memory is). The PUT
+// bumps fog.rev and every client re-fetches, converging the Explored mask.
+let visionPersistTimer = null;
+function scheduleVisionPersist() {
+  if (visionPersistTimer != null) return;
+  visionPersistTimer = setTimeout(() => {
+    visionPersistTimer = null;
+    const editing = editingScene();
+    if (editing?.scene?.playerVision === true) persistFog(editing.scene.id, editing.campaign);
+  }, 400);
 }
 
 // Screen point → Scene-Space point, using the on-screen canvas rect (the canvas
@@ -7056,6 +7123,28 @@ function paintTokenChrome(d) {
       dmIlluminationArgs(scene, sceneEmitters(scene).map((o) => (o.id === d.id ? { ...o, x: t.x, y: t.y } : o))),
     );
   }
+  // With Player Vision on, the party's sight (and its Explored trail) travels
+  // with the chip too — but the vision solve + raster is heavy, so it rides a
+  // coalesced rAF like the drag send, never a synchronous per-mousemove pass
+  // (the drag-lag rule). Off, this is a no-op and the fog canvas isn't touched.
+  if (scene.playerVision === true) scheduleTokenVisionRepaint();
+}
+
+let tokenVisionRepaintScheduled = false;
+function scheduleTokenVisionRepaint() {
+  if (tokenVisionRepaintScheduled) return;
+  tokenVisionRepaintScheduled = true;
+  requestAnimationFrame(() => {
+    tokenVisionRepaintScheduled = false;
+    const d = tokenDrag;
+    const scene = editingScene()?.scene;
+    if (!d || scene?.playerVision !== true) return;
+    // The in-flight object stack: the dragged token at its live position, so the
+    // fog tracks the drag without waiting for the store echo (the optimistic
+    // idiom the light repaint already uses above).
+    const objects = renderObjects(scene).map((o) => (o.id === d.id ? { ...o, x: d.token.x, y: d.token.y } : o));
+    paintDmFogCanvas(objects);
+  });
 }
 
 let tokenSendScheduled = false;

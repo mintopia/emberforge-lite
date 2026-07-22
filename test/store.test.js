@@ -1804,6 +1804,42 @@ test('scene/set-lighting persists through duplicate', () => {
   assert.deepEqual(state.campaigns[0].scenes[1].lighting, { level: 0.5, color: '#202040' });
 });
 
+// --- Player Vision (ADR-0013) ------------------------------------------------
+
+test('a fresh scene defaults Player Vision off', () => {
+  const store = storeWithOneScene();
+  assert.equal(store.getState().campaigns[0].scenes[0].playerVision, false);
+});
+
+test('a pre-Tokens scene lazily migrates Player Vision to off (unchanged behaviour)', () => {
+  const store = seededStore({
+    campaigns: [{ id: 'c1', name: 'A', scenes: [{ id: 's1', name: 'Old', overlays: [] }] }],
+    presentedSceneId: null,
+    rev: 0,
+  });
+  assert.equal(store.getState().campaigns[0].scenes[0].playerVision, false);
+});
+
+test('scene/set-player-vision flips the flag; a no-op or junk returns null', () => {
+  const store = storeWithOneScene();
+  const on = store.apply({ type: 'scene/set-player-vision', id: 'id2', playerVision: true });
+  assert.equal(on.campaigns[0].scenes[0].playerVision, true);
+  // Re-sending the current value changes nothing.
+  assert.equal(store.apply({ type: 'scene/set-player-vision', id: 'id2', playerVision: true }), null);
+  const off = store.apply({ type: 'scene/set-player-vision', id: 'id2', playerVision: false });
+  assert.equal(off.campaigns[0].scenes[0].playerVision, false);
+  // A non-boolean or an unknown scene is a no-op.
+  assert.equal(store.apply({ type: 'scene/set-player-vision', id: 'id2', playerVision: 'yes' }), null);
+  assert.equal(store.apply({ type: 'scene/set-player-vision', id: 'nope', playerVision: true }), null);
+});
+
+test('Player Vision persists through duplicate', () => {
+  const store = storeWithOneScene();
+  store.apply({ type: 'scene/set-player-vision', id: 'id2', playerVision: true });
+  const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
+  assert.equal(state.campaigns[0].scenes[1].playerVision, true);
+});
+
 test('a placed Light persists as an Object, born Lit and Shared (ADR-0009)', () => {
   const store = storeWithBackground();
   const state = addLight(store, 'id2', { color: '#FFAA33', radius: 30 });

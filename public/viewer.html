@@ -25,7 +25,8 @@
       import { cameraViewBox, defaultCamera, normalizeRotation } from "./camera.js";
       import { normalizeGrid, gridPath } from "./grid.js";
       import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
-      import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
+      import { loadFogMask, fogDisplayDataURL, fogDisplayDataURLWithVision, FOG_VIEWER_STYLE, FOG_VIEWER_VISION_STYLE } from "./fog-canvas.js";
+      import { visibilityBuffer } from "./vision-canvas.js";
       import { measurementSvg, measurementCellsSvg } from "./measure.js";
       import { textSvg } from "./text.js";
       import { drawingSvg } from "./drawing.js";
@@ -75,13 +76,31 @@
         return createFogMask(scene.fog.w, scene.fog.h);
       }
 
+      // The fog <image>'s href for a Scene: solid-black two-state fog normally,
+      // or three-state (Player Vision on, ADR-0013) where the party's current
+      // Vision — computed here from the full synced state (the Viewer receives
+      // DM-only Tokens, Walls and Lights too) — clears what it sees and dims
+      // Explored ground to semi-opaque. Derived live on this client; nothing new
+      // is stored (only the painted mask carries Explored across a reload).
+      function fogHref(scene) {
+        const mask = maskFor(scene);
+        if (scene.playerVision !== true) return fogDisplayDataURL(mask, FOG_VIEWER_STYLE);
+        const visMask = visibilityBuffer({
+          objects: flattenResolved(scene.objects ?? []),
+          lighting: scene.lighting,
+          grid: normalizeGrid(scene.grid),
+          scene: scene.background,
+          mask,
+        });
+        return fogDisplayDataURLWithVision(mask, visMask, FOG_VIEWER_VISION_STYLE);
+      }
+
       function fogImage(scene) {
         const { w, h } = scene.background;
-        const href = fogDisplayDataURL(maskFor(scene), FOG_VIEWER_STYLE);
         // Solid-black fog is the top visible layer, sharing the Camera viewBox so it
         // crops exactly like the map (spec, stories 38-39). Players see only cleared
         // areas; everything else is black.
-        return `<image id="viewer-fog" href="${href}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
+        return `<image id="viewer-fog" href="${fogHref(scene)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
       }
 
       function render(state) {
@@ -245,10 +264,14 @@
       }
 
       // Repaint just the fog <image> in place from the current mask — for live
-      // strokes, without rebuilding the whole stage.
+      // strokes, without rebuilding the whole stage. Honours Player Vision so a
+      // live DM reveal stroke lands under the same three-state rendering.
       function repaintFog() {
         const img = document.getElementById("viewer-fog");
-        if (img && fog.mask) img.setAttribute("href", fogDisplayDataURL(fog.mask, FOG_VIEWER_STYLE));
+        if (!img || !fog.mask) return;
+        const p = presented(currentState);
+        if (!p || !p.scene.background) return;
+        img.setAttribute("href", fogHref(p.scene));
       }
 
       // Fetch the authoritative mask PNG whenever the Scene or its fog revision

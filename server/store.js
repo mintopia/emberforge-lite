@@ -79,6 +79,10 @@ function newScene(id, name) {
     cameraLocked: false,
     grid: defaultGrid(),
     lighting: defaultLighting(),
+    // Player Vision is off by default (ADR-0013): a new Scene behaves exactly as
+    // it did before Tokens — nothing gates the Viewer, nothing stamps Explored —
+    // until the DM turns it on from the Lighting tab.
+    playerVision: false,
     objects: [fogLayer()],
     fog: null,
   };
@@ -433,6 +437,23 @@ export class Store {
         if (lighting.level === current.level && lighting.color === current.color) return null;
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], lighting };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/set-player-vision': {
+        // The DM flips the Scene's Player Vision (ADR-0013), the toggle in the
+        // Lighting tab. A plain boolean on the Scene, persisted and synced like
+        // the Ambient Light: off is byte-for-byte today's rendering with no
+        // Explored stamping, on puts the party's Vision in charge of what
+        // players see. An unchanged flag returns null so no needless broadcast
+        // fires; the derived currently-visible region and any Explored reveals
+        // are the DM client's job (the sole mask author, ADR-0006), not state.
+        if (typeof message.playerVision !== 'boolean') return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        if ((found.scene.playerVision === true) === message.playerVision) return null;
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], playerVision: message.playerVision };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
