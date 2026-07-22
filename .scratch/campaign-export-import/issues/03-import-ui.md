@@ -1,7 +1,7 @@
 # Import UI: library-level button, file picker, collision dialog
 
 Type: feature
-Status: open
+Status: resolved
 
 ## Confirmed design
 

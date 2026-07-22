@@ -71,6 +71,7 @@ const statusTextEl = document.getElementById('status-text');
 const connBanner = document.getElementById('conn-banner');
 const confirmModal = document.getElementById('confirm-modal');
 const promptModal = document.getElementById('prompt-modal');
+const importModal = document.getElementById('import-modal');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
 const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
@@ -684,6 +685,29 @@ function promptDialog({ title, label = '', value = '', placeholder = '', confirm
     promptModal.showModal();
     input.focus();
     input.select();
+  });
+}
+
+// The import name-collision dialog: an imported campaign shares a name with one in
+// the library. Resolves to 'keep' (import a numbered copy), 'replace' (delete the
+// existing campaign and its scenes, take its slot), or null (Cancel/Esc). Mirrors
+// confirmDialog — the native <dialog> gives the focus trap and Esc-to-cancel.
+function collisionDialog({ name }) {
+  return new Promise((resolve) => {
+    importModal.querySelector('#import-body').textContent =
+      `A campaign named “${name}” already exists. Keep Both imports it as a numbered ` +
+      `copy. Replace permanently deletes the existing “${name}” and all its scenes.`;
+    importModal.querySelector('#import-replace').textContent = `Replace “${name}”`;
+    importModal.returnValue = 'cancel';
+    importModal.addEventListener(
+      'close',
+      () => {
+        const v = importModal.returnValue;
+        resolve(v === 'keep' ? 'keep' : v === 'replace' ? 'replace' : null);
+      },
+      { once: true },
+    );
+    importModal.showModal();
   });
 }
 
@@ -4513,6 +4537,75 @@ document.querySelector('[data-action="new-campaign"]').addEventListener('click',
   });
   if (name) sync.send({ type: 'campaign/create', name });
 });
+
+// Import a campaign from an .emberforge.zip (ticket 03). Library-level: an import
+// always produces a NEW campaign, so it lives in the header beside New Campaign,
+// not on a row. The server does the work; we pick the file, peek for a name
+// collision, then commit (new / replace) — the state broadcast re-renders us.
+document.querySelector('[data-action="import-campaign"]').addEventListener('click', (e) => {
+  // Blur on a pointer click so this header button can't trap a later Space+drag pan
+  // (project button-focus ruling). A key-triggered click (detail 0) keeps focus.
+  if (e.detail > 0) e.currentTarget.blur();
+  // A throwaway file input: opening the OS picker straight from the click keeps the
+  // user gesture, so the browser doesn't block it.
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = '.zip';
+  picker.addEventListener('change', async () => {
+    const file = picker.files?.[0];
+    if (!file) return;
+    try {
+      const bytes = await file.arrayBuffer();
+      // Peek first: the server validates the archive and reports whether the name
+      // collides with an existing campaign. Writes nothing.
+      const peek = await fetch('/api/import/peek', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: bytes,
+      });
+      const peekData = await peek.json().catch(() => ({}));
+      if (!peek.ok) {
+        await importFailed(peekData.error);
+        return;
+      }
+      const { name, collisionId } = peekData;
+      let query = 'mode=new';
+      if (collisionId != null) {
+        const choice = await collisionDialog({ name });
+        if (choice === null) return; // Cancel — nothing written.
+        if (choice === 'replace') {
+          query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
+        }
+      }
+      // Commit: send the same bytes. On success the WS broadcast re-renders the
+      // library (appended, or in the replaced campaign's slot) — nothing to do here.
+      const commit = await fetch(`/api/import?${query}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: bytes,
+      });
+      if (!commit.ok) {
+        const commitData = await commit.json().catch(() => ({}));
+        await importFailed(commitData.error);
+      }
+    } catch (err) {
+      console.error('Campaign import failed:', err);
+      await importFailed();
+    }
+  });
+  picker.click();
+});
+
+// Surface an import failure to the DM in-band. There's no toast/notice system, so we
+// reuse the existing confirm modal as an OK-only acknowledgement (the server sends a
+// single clear message; we show it verbatim, or a fallback when we have none).
+function importFailed(message) {
+  return confirmDialog({
+    title: 'Import failed',
+    body: message || 'This campaign could not be imported.',
+    confirmLabel: 'OK',
+  });
+}
 
 document.getElementById('open-viewer').addEventListener('click', () => {
   window.open('viewer.html', 'emberforge-viewer', 'width=1280,height=720');
