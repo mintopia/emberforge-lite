@@ -130,6 +130,16 @@ export function snapPointToGrid(grid, p, fraction = 0.5) {
   };
 }
 
+// Does this gesture snap to the Grid? The single gate every snappable gesture
+// asks (move, resize, rotate 45°, Wall/Door vertex placement, nudge). The
+// statusbar Snap-to-Grid toggle sets the default via `snapMode`; Shift always
+// yields the opposite of the current mode, so Shift keeps meaning "the other
+// thing" whether the mode is on or off. Mode off is the historic feel: snap
+// only while Shift is held.
+export function snapActive(snapMode, shiftKey) {
+  return Boolean(snapMode) !== Boolean(shiftKey);
+}
+
 // The legal snap fractions, coarse to fine. Junk coerces to the ½ default so
 // a bad caller degrades to the historic behaviour, never to a zero step.
 export const SNAP_FRACTIONS = [1, 0.5, 0.25, 0.125];

@@ -76,4 +76,13 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
 
 ## Decisions-so-far
 
-(fill in as tickets resolve)
+- **01 snap-to-grid-toggle**: statusbar `#snap-mode` toggle flips the default of
+  every snappable gesture. The gate is one pure fn `snapActive(snapMode, shiftKey)`
+  (XOR) in `grid.js`, wrapped by `shouldSnap(e)` in app.js reading the module-level
+  `snapMode` — the single source ticket 02/08 consume (02 reads `snapMode` straight;
+  08 persists it). Every `e.shiftKey` snap site now routes through `shouldSnap`
+  (move/resize/rotate-45/measure-endpoint/light-move/wall+door vertex via
+  `resolveWallPoint`/door-body). Wall/Door tool hints and the rotate-grip tooltip
+  went mode-aware (`gridSnapHint()`) so they never claim the wrong thing Shift does.
+  Default off. Measurement *creation* never snapped historically and still doesn't
+  (not in the ticket's covered-gesture list).

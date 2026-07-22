@@ -5,7 +5,7 @@
 
 import { connectSync } from './sync.js';
 import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
-import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, UNITS } from './grid.js';
+import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
@@ -279,10 +279,22 @@ let workLight = false;
 // editing invisible geometry is a trap — and leaving the tool restores this
 // choice (wallLinesShown() is the one place that arbitration lives).
 let wallLines = true;
-// View-local snap size: the lattice Shift-drags land on, as a fraction of a
+// View-local snap size: the lattice snapped drags land on, as a fraction of a
 // grid cell (status-bar choice; ½ is the historic default, ¼ and ⅛ serve
 // fiddly wall tracing). Square grids only — hex snap stays centres.
 let snapFraction = 0.5;
+// Snap-to-Grid mode (status-bar toggle, ticket 01): flips the *default* of
+// every snappable gesture. Off (the historic feel) means a gesture snaps only
+// while Shift is held; on means it snaps by default and Shift releases it.
+// Default off for a fresh view; remembered per scene comes with ticket 08.
+let snapMode = false;
+// The one gate every snappable gesture funnels through — move, resize, rotate
+// 45°, Wall/Door vertex placement, and the nudge (ticket 02, which reads
+// snapMode straight). `shouldSnap(e)` and `snapActive` are the single source
+// of truth so the two never disagree.
+function shouldSnap(e) {
+  return snapActive(snapMode, e.shiftKey);
+}
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -1055,7 +1067,7 @@ function rotationArm(o, bg) {
     .join(';');
   return `<div class="rotate-arm" data-rotate-arm style="${style};transform:rotate(${a.deg}deg)">
       <span class="rotate-stem"></span>
-      <span class="handle handle--rotate" data-rotate-grip title="Drag to rotate — hold Shift to snap to 45°"></span></div>`;
+      <span class="handle handle--rotate" data-rotate-grip title="Drag to rotate — ${snapMode ? 'snapping to 45°, hold Shift for free' : 'hold Shift to snap to 45°'}"></span></div>`;
 }
 
 // Move the single pick's edit chrome — the endpoint grips and the rotation arm
@@ -1349,6 +1361,15 @@ function wallSelectionBody() {
     </div>`;
 }
 
+// The Wall/Door placement hints name what Shift does, and Shift's meaning
+// depends on the Snap-to-Grid mode (ticket 01): off, Shift snaps to the Grid;
+// on, the Grid is the default and Shift lifts off it. One phrase, so the hints
+// never lie. Re-rendered whenever the mode flips (the toggle re-renders the
+// inspector).
+function gridSnapHint() {
+  return snapMode ? 'snapping to the Grid — hold <b>Shift</b> for freehand' : 'hold <b>Shift</b> for the Grid';
+}
+
 // The panel for a picked Door (Select or Door tool) — the wall panel's shape
 // with the one control that matters on top: the Open/Closed chip, the same
 // toggle as the stage's double-click (the sharedChip pattern — one data
@@ -1366,7 +1387,7 @@ function doorSelectionBody() {
             title="${o.open ? 'Open — light passes through. Click to close it.' : 'Closed — blocks light like a wall. Click to open it.'}">${o.open ? 'Open' : 'Closed'}</button>
       </div>
       <p class="insp-sub">Players never see the Door itself — Closed blocks placed Lights on both screens, Open lets them through. Show/hide and lock live on its row in the list below.</p>
-      <p class="hint grid-hint"><b>Double-click</b> it on the map (or click the chip above) to open and close it. Drag its line to move it whole; drag an end grip to re-aim it — ends stick to wall corners, or hold <b>Shift</b> for the Grid.</p>
+      <p class="hint grid-hint"><b>Double-click</b> it on the map (or click the chip above) to open and close it. Drag its line to move it whole; drag an end grip to re-aim it — ends stick to wall corners, or ${gridSnapHint()}.</p>
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete door</button>
     </div>`;
 }
@@ -1379,7 +1400,7 @@ function doorBody(scene) {
       <p class="insp-sub">Drag a Door across a doorway gap. New Doors are <b>Closed</b> — they block placed Lights like a wall; open one and light floods through on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Press, drag, release to place one — its ends snap to wall corners and open wall ends, so it plugs a gap exactly (hold <b>Shift</b> for the Grid). <b>Double-click</b> a Door to open or close it; single clicks only select. <b>Esc</b> cancels a drag.'
+          ? `Press, drag, release to place one — its ends snap to wall corners and open wall ends, so it plugs a gap exactly (${gridSnapHint()}). <b>Double-click</b> a Door to open or close it; single clicks only select. <b>Esc</b> cancels a drag.`
           : 'Add a background first — doors are placed on the map.'
       }</p>
     </div>`;
@@ -1406,7 +1427,7 @@ function wallBody(scene) {
       <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Hold <b>Shift</b> to snap to the Grid. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.'
+          ? `Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Placing corners, ${gridSnapHint()}. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.`
           : 'Add a background first — walls are traced on the map.'
       }</p>
     </div>`;
@@ -3679,6 +3700,7 @@ const gridToggleEl = document.getElementById('grid-toggle');
 const lightPreviewEl = document.getElementById('light-preview');
 const workLightEl = document.getElementById('work-light');
 const wallLinesEl = document.getElementById('wall-lines');
+const snapModeEl = document.getElementById('snap-mode');
 const snapSizeEl = document.getElementById('snap-size');
 const fogCursorEl = document.getElementById('fog-cursor');
 
@@ -3879,6 +3901,12 @@ function renderStatusbar() {
     wallLinesEl.classList.toggle('is-on', wallLines);
     wallLinesEl.disabled = isWallTool() || isDoorTool();
   }
+  // The Snap-to-Grid mode toggle (ticket 01): view-local like the other
+  // display controls, always available whenever the status bar shows.
+  if (snapModeEl) {
+    snapModeEl.setAttribute('aria-pressed', String(snapMode));
+    snapModeEl.classList.toggle('is-on', snapMode);
+  }
   for (const b of snapSizeEl?.querySelectorAll('.sb-snap-opt') ?? []) {
     const on = Number(b.dataset.snap) === snapFraction;
     b.setAttribute('aria-pressed', String(on));
@@ -3915,7 +3943,18 @@ wallLinesEl?.addEventListener('click', () => {
   renderStatusbar();
 });
 
-// The snap-size choice: view-local, read live by every Shift-snap (even
+// The Snap-to-Grid mode toggle: view-local (persisted per scene comes with
+// ticket 08), read live by shouldSnap on every snappable gesture. Flipping it
+// re-renders the inspector so the Wall/Door tool hints, which name what Shift
+// now does, stay honest.
+snapModeEl?.addEventListener('click', () => {
+  snapMode = !snapMode;
+  renderStatusbar();
+  renderStage(); // the rotate grip's tooltip names what Shift now does
+  renderInspector();
+});
+
+// The snap-size choice: view-local, read live by every snapped gesture (even
 // mid-drag — switching sizes during a gesture takes effect on the next move).
 snapSizeEl?.addEventListener('click', (e) => {
   const b = e.target.closest('.sb-snap-opt');
@@ -4296,15 +4335,15 @@ function onObjMove(e) {
       paintDrawThicknessReadout(item.d);
     } else {
       item.rect = scaleOverlay(item.startRect, d.handle, local.x, local.y);
-      if (e.shiftKey) item.rect = snapOverlayScale(d, item); // Shift locks the size to the Grid
+      if (shouldSnap(e)) item.rect = snapOverlayScale(d, item); // snap locks the size to the Grid
       paintObjItem(item);
       paintObjectChrome({ type: 'overlay', ...item.rect, rotation: d.rotation }, d.scene);
     }
   } else {
-    // Shift locks the move to the Grid: snap the lead item's reference point
+    // A snapped move locks to the Grid: snap the lead item's reference point
     // (an overlay's corner, a measurement's origin) and give every member the
     // same adjusted delta, so the group keeps its internal offsets.
-    if (e.shiftKey) {
+    if (shouldSnap(e)) {
       const ref = d.items[0];
       const base =
         ref.type === 'overlay'
@@ -4552,9 +4591,9 @@ function onRotMove(e) {
   if (d.swing) {
     // Swing both points about the pivot (a pivot at the origin leaves the
     // origin in place — the cone/circle case; a midpoint pivot swings both —
-    // the ruler). Shift snaps the shape's direction to 45° increments.
+    // the ruler). A snapped rotate lands the shape's direction on 45° steps.
     const base = (Math.atan2(d.startEnd.y - d.startOrigin.y, d.startEnd.x - d.startOrigin.x) * 180) / Math.PI;
-    const target = e.shiftKey ? snapAngleDeg(base + delta) : base + delta;
+    const target = shouldSnap(e) ? snapAngleDeg(base + delta) : base + delta;
     const spin = target - base;
     const origin = rotateAboutDeg(d.startOrigin, d.pivot, spin);
     const end = rotateAboutDeg(d.startEnd, d.pivot, spin);
@@ -4563,7 +4602,7 @@ function onRotMove(e) {
     live = d.m;
     paintMeasureObject(d.id, d.m);
   } else {
-    const rotation = e.shiftKey ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
+    const rotation = shouldSnap(e) ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
     d.patch = { rotation };
     if (d.type === 'overlay') {
       const spin = rotation ? `rotate(${rotation}deg)` : '';
@@ -5011,9 +5050,9 @@ function onMeasureMoveDrag(e) {
   const d = measureMove;
   if (!d) return;
   // An endpoint grip: that point tracks the pointer, the other stays put.
-  // Shift locks the dragged point to the Grid.
+  // A snapped drag locks the dragged point to the Grid.
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
+  if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
   if (d.m.shape === 'square' && d.m.rotation) {
     p = rotateAboutDeg(p, d.centre, -d.m.rotation);
   }
@@ -5575,7 +5614,7 @@ function onLightDrag(e) {
   if (!d) return;
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
   if (d.mode === 'move') {
-    if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
+    if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
     d.light = { ...d.light, x: p.x, y: p.y };
     d.patch = { x: p.x, y: p.y };
   } else {
@@ -5803,7 +5842,8 @@ function enableReorder(container, itemSelector, idAttr, onDrop) {
 // (2 open / 3 closed) cancels too. Every click resolves through the same
 // snap: an open wall end within reach wins (that is how a fuse is aimed),
 // then any wall vertex (a weld — exact shared coordinates, separate Objects,
-// ticket 09), then Shift's grid lattice, then the raw point.
+// ticket 09), then the grid lattice when the gesture snaps (snap mode xor
+// Shift, ticket 01), then the raw point.
 let wallDraw = null; // { sceneId, points } while a chain is being traced
 let wallHover = null; // { p, snap, closing } — the resolved cursor, for the preview
 
@@ -5830,7 +5870,7 @@ function resolveWallPoint(e, rect, scene) {
   // leak. Open ends outrank vertices because a fuse is the stronger connect.
   const vertex = nearestWallVertex(raw, sceneObjects(scene), tol);
   if (vertex) return { p: { x: vertex.x, y: vertex.y }, snap: vertex, closing: false };
-  return { p: e.shiftKey ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw, snap: null, closing: false };
+  return { p: shouldSnap(e) ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw, snap: null, closing: false };
 }
 
 function paintWallPreview() {
@@ -6089,12 +6129,12 @@ function onWallEditMove(e) {
   // A Door's line drag moves the whole Door (ticket 05) — the one chain that
   // does move as a unit, because a Door is a placed prop, not traced
   // structure. Both points ride the same Scene-Space delta from the pristine
-  // start geometry; Shift lands the first end on the Grid and the other
-  // keeps its offset, so the Door's length and angle never drift mid-drag.
+  // start geometry; a snapped drag lands the first end on the Grid and the
+  // other keeps its offset, so the Door's length and angle never drift mid-drag.
   if (d.kind === 'door-body') {
     let dx = (e.clientX - d.startX) * (d.scene.w / d.rect.width);
     let dy = (e.clientY - d.startY) * (d.scene.h / d.rect.height);
-    if (e.shiftKey) {
+    if (shouldSnap(e)) {
       const lead = d.w.points[0];
       const snapped = snapPointToGrid(d.grid, { x: lead.x + dx, y: lead.y + dy }, snapFraction);
       dx = snapped.x - lead.x;
@@ -6114,12 +6154,12 @@ function onWallEditMove(e) {
   // pristine start geometry. It sticks to other walls' vertices within the
   // draw-snap reach (ticket 09 follow-up: a weld — exact shared coordinates,
   // never a fuse; merging stays a draw-finish move, ADR-0010); past that,
-  // Shift lands it on the Grid.
+  // a snapped drag lands it on the Grid.
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
   const others = sceneObjects(editingScene()?.scene).filter((o) => o.id !== d.id);
   const weld = nearestWallVertex(p, others, (WALL_SNAP_PX * d.scene.w) / d.rect.width);
   if (weld) p = { x: weld.x, y: weld.y };
-  else if (e.shiftKey) p = snapPointToGrid(d.grid, p, snapFraction);
+  else if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
   const next = moveWallVertex(d.w, d.index, p);
   if (!next) return;
   d.live = { ...d.w, ...next };
@@ -6180,8 +6220,9 @@ function sendWallPlan(sceneId, objectId, plan) {
 // The Door tool: press-drag-release one free-standing amber segment across a
 // doorway gap (the Measurement idiom for two-point shapes). Both ends resolve
 // through the wall trace's snap cascade — open wall end → any wall or door
-// vertex → Shift grid → raw (resolveWallPoint, whose mid-trace branches are
-// dormant here since wallDraw is null) — so a Door plugs a gap exactly.
+// vertex → grid (when the gesture snaps, ticket 01) → raw (resolveWallPoint,
+// whose mid-trace branches are dormant here since wallDraw is null) — so a
+// Door plugs a gap exactly.
 // Toggling Open/Closed is the double-click's job alone (plus the header
 // chip): a single click only selects, so a misclick can never swing a door.
 let doorDraw = null; // { sceneId, a, b } while a Door is being press-dragged

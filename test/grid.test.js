@@ -20,6 +20,7 @@ import {
   gridPath,
   snapPointToGrid,
   snapLengthToGrid,
+  snapActive,
 } from '../public/grid.js';
 
 // --- Defaults & normalization -----------------------------------------------
@@ -225,4 +226,19 @@ test('snapLengthToGrid follows the fraction, still never collapsing below one st
   assert.equal(snapLengthToGrid(g, 47, 0.25), 40);
   assert.equal(snapLengthToGrid(g, 3, 0.25), 20, 'clamped to one quarter-cell');
   assert.equal(snapLengthToGrid(g, 100, 1), 80);
+});
+
+// --- snapActive: the Snap-to-Grid mode gate (ticket 01) ----------------------
+
+// The one place every snappable gesture asks "do I snap this event?". The
+// statusbar toggle sets the default; Shift always yields the opposite of the
+// current mode, so Shift keeps meaning "the other thing" in both modes.
+test('snapActive: mode off is the historic feel — only Shift snaps', () => {
+  assert.equal(snapActive(false, false), false, 'no mode, no Shift: raw');
+  assert.equal(snapActive(false, true), true, 'no mode, Shift: snap');
+});
+
+test('snapActive: mode on snaps by default — Shift releases to raw', () => {
+  assert.equal(snapActive(true, false), true, 'mode on, no Shift: snap');
+  assert.equal(snapActive(true, true), false, 'mode on, Shift: raw');
 });
