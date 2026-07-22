@@ -2270,6 +2270,23 @@ body.viewer {
   border: 1px dashed var(--door);
 }
 
+/* Light On/Off chip — ember when On (light is warm/active), faint when Off
+   (the is-unlit marker palette: cool ink, reduced presence). Off gets a
+   dashed border so it reads as "inactive / dashed outline" parallel to the
+   Open Door idiom. */
+.chip--light {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+  border-color: transparent;
+  cursor: pointer;
+}
+
+.chip--light:not(.is-on) {
+  color: var(--ink-faint);
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+}
+
 .sel-chip {
   flex: none;
 }

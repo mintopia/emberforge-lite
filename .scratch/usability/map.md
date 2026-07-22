@@ -171,3 +171,14 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   row `dragging` and rides to `onDrop`. Collapsed-group drop (`wireCollapsedGroupDrops`) also takes the block.
   Verified in-browser (sandbox :4599): drag into a group, out to top level, into a collapsed group, and a
   z-order edge case (grab the non-backmost selected row). Suite 536 → 546.
+
+- **11 light-on-off-chip**: `lightSelectionBody` in app.js replaces the `objectSwitch('lit', …)` checkbox
+  row with a `chip chip--light` button (`data-light-toggle`) in the `sel-focus` header — identical position
+  and idiom to the Door's `chip--door` / `data-door-toggle`. `is-on` class and `aria-pressed` track state;
+  Off gets a dashed `--border-strong` border (ember fill when On). A new `inspectorEl` click handler for
+  `[data-light-toggle]` patches `{ lit: o.lit === false }` (locked is no bar — locking pins geometry, not
+  state). `isLightDoublePress` / `lastLightPress` (the `isDoorDoublePress` idiom, same thresholds) added near
+  its door counterpart; wired into the light-marker `pointerdown` handler after the select-and-render block,
+  before the drag gate — first press selects, second press within 450 ms / 6 px toggles On/Off. Works on locked
+  Lights (the `isLightDoublePress` block precedes `if (o.locked) return`). CSS: `chip--light` / `chip--light:not(.is-on)`
+  added after `chip--door`. Suite 546 → 546.

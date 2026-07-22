@@ -1615,6 +1615,16 @@ inspectorEl.addEventListener('click', (e) => {
   if (o?.type === 'door') sendObject({ type: 'object/update', objectId: o.id, patch: { open: !o.open } });
 });
 
+// The Light On/Off chip’s flip — same pattern as the Door chip above. Locked
+// is no bar: locking pins geometry, not the On/Off state (a locked Light still
+// douses and re-lights). The double-press on the marker sends the same patch.
+inspectorEl.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-light-toggle]');
+  if (!chip) return;
+  const o = findObject(chip.dataset.lightToggle);
+  if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch: { lit: o.lit === false } });
+});
+
 // The Wall tool's inspector: nothing to configure — a Wall is bare geometry in
 // the one wall colour (ADR-0010), so like Ping the panel just teaches the
 // gestures.
@@ -3208,23 +3218,25 @@ function lightBody(scene) {
     </div>`;
 }
 
-// The Select-tool panel for a picked Light: the On/Off switch on top (the
-// mid-session toggle — ADR-0009’s torch-in-a-sconce), then the same emission fields,
+// The Select-tool panel for a picked Light: the On/Off chip top-right of the
+// header (the Door Open/Closed idiom — ticket 11), then the emission fields
 // applied live, plus delete. Show/hide, sharing, lock and z-order live on its
 // object-list row like every other Object.
 function lightSelectionBody(scene) {
   const o = singleSelected();
   if (o?.type !== 'light') return '';
   const unit = normalizeGrid(scene.grid).unit;
+  const isOn = o.lit !== false;
   return `
     <div class="inspector-body">
       <div class="sel-focus">
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
-        ${o.lit === false ? '<span class="chip sel-chip">Off</span>' : ''}
+        <button type="button" class="chip chip--light${isOn ? ' is-on' : ''} sel-chip" data-light-toggle="${o.id}"
+            aria-pressed="${isOn}"
+            title="${isOn ? 'On — emitting light. Click to turn off.' : 'Off — keeps its marker in place. Click to turn on.'}">${isOn ? 'On' : 'Off'}</button>
         ${sharedChip(o)}
       </div>
       <p class="insp-sub">Drag its marker on the map to move it; drag the ring to set its radius.</p>
-      ${objectSwitch('lit', o.id, o.lit !== false, 'On', '— off keeps its marker in place')}
       ${lightFormatFields(o, unit)}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete light</button>
     </div>`;
@@ -6288,6 +6300,13 @@ stageEl.addEventListener('pointerdown', (e) => {
     selection.add(id);
     render();
   }
+  // A quick second press on a Light’s marker toggles On/Off — the same patch
+  // the header chip sends (ticket 11). Checked after pick so the first press
+  // always selects the Light; the toggle fires on the second press only.
+  if (marker && isLightDoublePress(e, o)) {
+    sendObject({ type: 'object/update', objectId: o.id, patch: { lit: o.lit === false } });
+    return;
+  }
   if (o.locked) return; // selected, but pinned — no drag
   // Re-find the canvas: the select render above rebuilt the stage, and a
   // detached node measures as a zero rect (NaN Scene points) — the
@@ -7138,6 +7157,22 @@ function isDoorDoublePress(e, door) {
   lastDoorPress = again
     ? { id: null, time: 0, x: 0, y: 0 }
     : { id: door.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
+  return again;
+}
+
+// Same hand-rolled double-press idiom for Light markers (ticket 11): native
+// dblclick dies if the first press triggers a render that replaces the marker
+// element before the second press lands. A quick second press on a Light marker
+// toggles On/Off — the same patch the header chip sends.
+let lastLightPress = { id: null, time: 0, x: 0, y: 0 };
+function isLightDoublePress(e, light) {
+  const again =
+    lastLightPress.id === light.id &&
+    e.timeStamp - lastLightPress.time < 450 &&
+    Math.hypot(e.clientX - lastLightPress.x, e.clientY - lastLightPress.y) < 6;
+  lastLightPress = again
+    ? { id: null, time: 0, x: 0, y: 0 }
+    : { id: light.id, time: e.timeStamp, x: e.clientX, y: e.clientY };
   return again;
 }
 

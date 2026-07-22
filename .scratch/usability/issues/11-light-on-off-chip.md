@@ -1,7 +1,7 @@
 # Light On/Off becomes a header chip, Door-style
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Move light on/off to a button top right like the
 other interaction types." Confirmed reading: the Door Open/Close idiom — an
