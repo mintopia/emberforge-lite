@@ -863,6 +863,37 @@ function doorConvertSegment() {
   return wallSegments(wall)[doorConvert.segIndex] ?? null;
 }
 
+// Every Door wears a small door-in-a-circle chip at its midpoint — the
+// light-marker idiom (Jess's ask, 2026-07-22): an Open Door's line fades to a
+// near-invisible ghost, so the marker is what stays findable and pickable at
+// any zoom, and its border echoes the header chip (solid Closed, dashed
+// Open). A span, not a button — the Select dispatcher steps aside for
+// buttons; carrying data-door-id instead routes a press on it exactly like a
+// press on the line (pick, drag moves the whole Door, quick double-press
+// swings it) under both the Select and Door tools. A locked Door's marker is
+// pointer-inert (row-pick only, the door-hit rule); a hidden Door ghosts its
+// marker only while a tool could act on it (the light-marker rule).
+function doorMarkerLayer(scene) {
+  const bg = scene.background;
+  const markers = sceneDoors(scene)
+    .map((o) => {
+      if (o.visible === false && !(isSelectTool() || isDoorTool())) return '';
+      const [a, b] = o.points;
+      if (!a || !b) return '';
+      const cls = [
+        selection.has(o.id) ? ' is-selected' : '',
+        o.open ? ' is-open' : '',
+        o.visible === false ? ' is-hidden' : '',
+        o.locked ? ' is-locked' : '',
+      ].join('');
+      return `<span class="door-marker${cls}" data-door-id="${o.id}"
+          style="left:${((a.x + b.x) / 2 / bg.w) * 100}%;top:${((a.y + b.y) / 2 / bg.h) * 100}%"
+          title="${esc(objectDisplayName(o))}">${ICON_DOOR}</span>`;
+    })
+    .join('');
+  return markers ? `<div class="door-markers" data-door-markers>${markers}</div>` : '';
+}
+
 // Vertex grips for the single picked Wall (ticket 04) — the Google Maps
 // polygon idiom, identical under the Select and Wall tools: drag a grip to
 // move its corner, tap it to delete it, tap the line between to grow one
@@ -1111,6 +1142,7 @@ function renderStage() {
           ${wallLineLayer(scene)}
           ${wallPreviewLayer(scene.background)}
           ${doorPreviewLayer(scene.background)}
+          ${doorMarkerLayer(scene)}
           ${lightMarkerLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}

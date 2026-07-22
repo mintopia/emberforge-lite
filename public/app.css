@@ -2211,7 +2211,8 @@ body.viewer {
    Object beneath them. The Wall and Door tools never wear this class:
    wallLinesShown() forces lines on while they're active. */
 .scene-canvas.no-wall-lines .wall-layer,
-.scene-canvas.no-wall-lines .wall-grips {
+.scene-canvas.no-wall-lines .wall-grips,
+.scene-canvas.no-wall-lines .door-markers {
   display: none;
 }
 
@@ -2346,11 +2347,13 @@ body.viewer {
 /* --- Doors (the wall that opens, ticket 05) --------------------------------- */
 
 /* A Door's segment rides the same DM-chrome layer as the walls, in the door
-   amber. Closed is solid — it blocks light like a wall; Open swings: the
-   solid leaf sticks out of the wall line while the frame fades to a dashed
-   ghost across the gap. State reads by shape, not stroke pattern — legible
-   from across the map, where dashes vanish on a ten-pixel door (Jess,
-   2026-07-22). The Viewer never renders any of this. */
+   amber. Closed is solid — it blocks light like a wall; Open all but
+   vanishes: the same segment dashed and faded hard, because an Open Door
+   barely exists (light pours through it). State reads from the line at a
+   glance — a doorway with a solid bar is shut, one with almost nothing is
+   open — and the door marker below keeps the faded Door findable and
+   pickable (Jess's ruling, 2026-07-22: no swung leaf — a Door isn't
+   necessarily a rotating door). The Viewer never renders any of this. */
 .door-object path {
   fill: none;
   stroke: var(--door);
@@ -2361,7 +2364,7 @@ body.viewer {
 
 .door-object.is-open .door-line {
   stroke-dasharray: calc(7 / var(--zoom, 1)) calc(7 / var(--zoom, 1));
-  opacity: 0.45;
+  opacity: 0.15;
 }
 
 /* Selection brightens, never recolours — the wall rule. */
@@ -2437,6 +2440,54 @@ body.viewer {
    door amber so the grip belongs to a Door. */
 .wall-grips.door-grips .wall-vertex {
   background: var(--door-bright);
+}
+
+/* Every Door's marker: a small door-in-a-circle chip at the segment midpoint,
+   the light-marker idiom — counter-scaled to constant screen size, floating
+   above the wall chrome, never on the Viewer. It's the pick surface that
+   survives the Open state's faded line, armed under the tools that pick
+   Doors (a locked one is pointer-inert, the door-hit rule); its border
+   echoes the header chip — solid Closed, dashed hollow Open. */
+.door-markers {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.door-marker {
+  position: absolute;
+  width: calc(20px / var(--zoom, 1));
+  height: calc(20px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: oklch(0.205 0.006 45 / 0.85);
+  border: calc(1px / var(--zoom, 1)) solid var(--door);
+  color: var(--door);
+  pointer-events: none;
+  cursor: move;
+  touch-action: none;
+}
+.door-marker svg {
+  width: 62%;
+  height: 62%;
+}
+.door-marker.is-open {
+  border-style: dashed;
+  color: var(--door-bright);
+}
+.scene-canvas.is-select .door-marker:not(.is-locked),
+.scene-canvas.is-door-edit .door-marker:not(.is-locked) {
+  pointer-events: auto;
+}
+/* Selection brightens, never recolours — the wall rule, on the chip. */
+.door-marker.is-selected {
+  border-color: var(--door-bright);
+  color: var(--door-bright);
+  box-shadow: 0 0 calc(8px / var(--zoom, 1)) var(--door-tint);
+}
+.door-marker.is-hidden {
+  opacity: 0.35;
 }
 
 /* --- Pings (ephemeral expanding-ring attention marker) --------------------- */
