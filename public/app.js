@@ -3822,6 +3822,12 @@ inspectorEl.addEventListener('click', (e) => {
   const del = e.target.closest('[data-action="object-delete"]');
   if (del) {
     const id = del.dataset.id;
+    if (textEdit?.id === id) {
+      // Deleting the Text being edited: its words die with it — discard the
+      // editor rather than commit an update to an Object that's going away.
+      textEdit.el.remove();
+      textEdit = null;
+    }
     selection.delete(id);
     sendObject({ type: 'object/remove', objectId: id });
     return;
@@ -3883,12 +3889,16 @@ inspectorEl.addEventListener('click', (e) => {
   // the map never picks a Group, its row does.
   const groupRow = e.target.closest('[data-group-select]');
   if (groupRow) {
+    commitTextEdit(); // picking something else ends an open inline Text edit
     selectGroupRow(groupRow.dataset.groupSelect);
     return;
   }
   // A shift-click extends the multi-selection even when it lands on the name.
   const row = e.target.closest('[data-obj-select]');
-  if (row) selectObjectRow(row.dataset.objSelect, e.shiftKey);
+  if (row) {
+    commitTextEdit(); // picking something else ends an open inline Text edit
+    selectObjectRow(row.dataset.objSelect, e.shiftKey);
+  }
 });
 
 // The rename opens on press, not on click. A click can be swallowed: any
@@ -6117,7 +6127,11 @@ function openTextEditor({ id, t }) {
     textEdit.t = { ...textEdit.t, text: el.value };
     autoSizeTextEditor();
   });
-  el.addEventListener('blur', () => commitTextEdit());
+  // No blur-commit: the commit points are explicit (a press outside the editor
+  // and inspector, Esc, tool/scene switches, the window losing focus). A blur
+  // fired mid-press on an inspector control — picking a fill colour — and the
+  // commit's re-render tore that control down before its click landed, so the
+  // pick was silently eaten.
   el.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
@@ -6203,6 +6217,31 @@ function commitTextEdit() {
   }
   render();
 }
+
+// The click-away commit. The stage gesture handlers preventDefault their
+// pointerdown, which suppresses the focus change — so the editor never blurred
+// and stayed open with a stale canvas (renderStage bows out while textEdit is
+// set) and focus trapped in the textarea. Capture phase: the commit's render
+// rebuilds the stage before the gesture handlers hit-test, so the same press
+// then marquees / picks against fresh DOM. Inspector presses are exempt — its
+// controls format the very Text being edited (the session survives; picking a
+// different Object from the list commits via its own click handler). Under the
+// Text tool a stage press is left to that tool's handler, which commits and
+// stops (the press must not also start a fresh box).
+document.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (!textEdit) return;
+    if (e.target.closest('.text-editor')) return;
+    if (e.target.closest('#inspector')) return;
+    if (isTextTool() && e.target.closest('#stage')) return;
+    commitTextEdit();
+  },
+  true,
+);
+
+// Switching away from the app entirely also commits — typing is never lost.
+window.addEventListener('blur', () => commitTextEdit());
 
 // The Text tool's map gesture: drag a wrap box and type. A press on an
 // existing unlocked Text re-opens its words instead (the single-click sibling
