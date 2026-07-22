@@ -475,10 +475,15 @@ function syncPingScene() {
 // The Grid drawn over the whole Scene as one SVG layer whose viewBox is Scene
 // Space, so it lines up with the background at any display size. It sits
 // directly on the map, under the whole Object stack and the fog — content
-// covers it, fog swallows it. When the Grid is hidden from the Viewer it still
-// shows here (spec, story 23) but reads as DM-only via a muted style.
+// covers it, fog swallows it. Hidden means hidden — both views, no muted
+// ghost (user ruling, 2026-07-21, superseding spec story 23's DM-only
+// residue). The one exception: the Grid config tab peeks a muted ghost
+// through while it's open, because tuning an invisible grid is a trap —
+// the show-wall-lines rule.
 function gridLayer(grid, scene) {
   const g = normalizeGrid(grid);
+  const tuning = activeTool === 'config' && configTab === 'grid';
+  if (!g.showOnViewer && !tuning) return '';
   return `
     <svg class="grid-layer" viewBox="0 0 ${scene.w} ${scene.h}" preserveAspectRatio="none"
          aria-hidden="true"${g.showOnViewer ? '' : ' data-dm-only'}>
@@ -1621,6 +1626,7 @@ inspectorEl.addEventListener('click', (e) => {
   if (configTab !== t.dataset.configTab) {
     configTab = t.dataset.configTab;
     renderInspector();
+    renderStage(); // the Grid tab peeks a hidden Grid through as a muted ghost
   }
 });
 
@@ -2870,7 +2876,7 @@ function gridBody(g, scene) {
       </div>
       <p class="hint grid-hint">${
         scene.background
-          ? 'Drag the offsets to line the Grid up with the map’s printed cells. Toggle the Grid’s visibility to the Viewer in the status bar.'
+          ? 'Drag the offsets to line the Grid up with the map’s printed cells. Toggle the Grid’s visibility in the status bar — hidden hides it on both screens (it ghosts through here while this tab is open).'
           : 'Add a background to see the Grid on the map.'
       }</p>
     </div>`;
@@ -3663,8 +3669,9 @@ sbZoomEl?.addEventListener('click', resetView);
 function renderStatusbar() {
   if (statusbarEl) statusbarEl.hidden = !editingScene()?.scene.background;
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
-  // The Grid visibility toggle lives here now (display controls belong in the status
-  // bar); reflect the edited Scene's grid.showOnViewer on it.
+  // The Grid visibility toggle lives here now (display controls belong in the
+  // status bar); reflect the edited Scene's grid.showOnViewer on it. Off means
+  // off everywhere — both screens — since the 2026-07-21 user ruling.
   if (gridToggleEl) {
     const on = normalizeGrid(editingScene()?.scene.grid).showOnViewer;
     gridToggleEl.setAttribute('aria-pressed', String(on));
@@ -3693,7 +3700,8 @@ function renderStatusbar() {
   if (!isFogTool() && fogCursorEl) fogCursorEl.hidden = true;
 }
 
-// Toggle the Grid's visibility to the Viewer from the status bar; the server echo
+// Toggle the Grid's visibility from the status bar — both screens; the field
+// keeps its historic showOnViewer name in the stored schema. The server echo
 // repaints the grid layer like every other Grid edit.
 gridToggleEl?.addEventListener('click', () => {
   if (!editingSceneId) return;

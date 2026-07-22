@@ -64,7 +64,9 @@ export function defaultGrid() {
 // rendered grid passes through, so a stray client message (or a Scene saved
 // before Grid existed) can never yield a nonsensical cell size, unknown type, or
 // missing scale. Unknown enums fall back to their defaults; `cell` is clamped to
-// a legible minimum; `showOnViewer` defaults on (grid visible unless hidden).
+// a legible minimum; `showOnViewer` defaults on. (The name is historic — since
+// the 2026-07-21 ruling, off hides the Grid on both screens, not just the
+// Viewer; only the DM's Grid config tab still ghosts it through for tuning.)
 export function normalizeGrid(grid) {
   const g = grid && typeof grid === 'object' ? grid : {};
   const cell = Number.isFinite(g.cell) && g.cell > 0 ? Math.max(MIN_CELL, g.cell) : DEFAULT_CELL;
