@@ -99,5 +99,5 @@ export const FOG_VIEWER_STYLE = { r: 0, g: 0, b: 0, maxAlpha: 255 }; // solid bl
 // noticeably reduced opacity (the DM already preps through full fog, so Explored
 // reads even fainter). Both reuse the existing fog colour language — no new
 // visual token (DESIGN.md).
-export const FOG_VIEWER_VISION_STYLE = { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 150 };
+export const FOG_VIEWER_VISION_STYLE = { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 130 };
 export const FOG_DM_VISION_STYLE = { r: 40, g: 45, b: 64, maxAlpha: 173, exploredAlpha: 82 };

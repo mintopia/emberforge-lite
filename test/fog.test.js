@@ -20,6 +20,7 @@ import {
   sceneStampToMask,
   fogToRGBA,
   stampVisionReveal,
+  visionLightExemption,
 } from '../public/fog.js';
 
 const SCENE = { w: 1600, h: 1000 };
@@ -179,6 +180,35 @@ test('fogToRGBA with an all-zero buffer (no visible Token) shows Explored everyw
   const rgba = fogToRGBA(mask, { r: 0, g: 0, b: 0, maxAlpha: 255, exploredAlpha: 153 }, vis);
   assert.equal(rgba[3], 153, 'nothing currently visible → every Explored cell is semi-opaque');
   assert.equal(rgba[7], 153);
+});
+
+test('visionLightExemption is white over the Explored band only', () => {
+  // Four cells: unexplored, Explored-and-visible, Explored-unseen, half-fogged-unseen.
+  const mask = createFogMask(4, 1);
+  mask.data[0] = FOGGED;
+  mask.data[1] = REVEALED;
+  mask.data[2] = REVEALED;
+  mask.data[3] = FOGGED / 2 + 0.5; // a soft brush edge
+  const vis = createFogMask(4, 1);
+  vis.data[0] = 0;
+  vis.data[1] = 255; // currently visible — live lighting IS the view there
+  vis.data[2] = 0;
+  vis.data[3] = 0;
+  const rgba = visionLightExemption(mask, vis);
+  assert.equal(rgba[3], 0, 'unexplored → no exemption (solid fog covers it)');
+  assert.equal(rgba[7], 0, 'currently visible → no exemption');
+  assert.equal(rgba[11], 255, 'Explored-unseen → full exemption (native pixels under the semi-opaque fog)');
+  assert.equal(rgba[15], 127, 'soft edge → interpolated, mirroring fogToRGBA');
+  assert.deepEqual([rgba[8], rgba[9], rgba[10]], [255, 255, 255], 'exemption is white (multiply identity)');
+});
+
+test('visionLightExemption with no buffer reads unseen everywhere (the no-visible-Token rule)', () => {
+  const mask = createFogMask(2, 1);
+  mask.data[0] = REVEALED;
+  mask.data[1] = FOGGED;
+  const rgba = visionLightExemption(mask, null);
+  assert.equal(rgba[3], 255);
+  assert.equal(rgba[7], 0);
 });
 
 test('fogToRGBA with no buffer degenerates to the classic single-tint rendering', () => {

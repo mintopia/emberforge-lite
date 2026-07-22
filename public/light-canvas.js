@@ -75,9 +75,24 @@ function lightVisibility(id, x, y, segments, key, bounds) {
 // byte-identically to the pre-wall pipeline. A pure function of its arguments
 // but for the visibility memo, which only ever skips recomputation — it can
 // never change what a call paints.
+// `exempt` (optional) is a canvas of the Explored-band lighting exemption
+// (fog.js visionLightExemption drawn at mask resolution): composited over the
+// finished buffer, its white cells lift the illumination back to identity so
+// the Explored fog alone dims that ground — the Viewer's three-state memory.
 export function paintIllumination(
   canvas,
-  { lighting, lights = [], grid, background, style = LIGHT_VIEWER_STYLE, fullStrength = false, onViewer = false, t = null, blockers = [] },
+  {
+    lighting,
+    lights = [],
+    grid,
+    background,
+    style = LIGHT_VIEWER_STYLE,
+    fullStrength = false,
+    onViewer = false,
+    t = null,
+    blockers = [],
+    exempt = null,
+  },
 ) {
   const buf = lightBufferSize(background);
   if (canvas.width !== buf.w) canvas.width = buf.w;
@@ -128,6 +143,7 @@ export function paintIllumination(
     }
   }
   ctx.globalCompositeOperation = 'source-over';
+  if (exempt) ctx.drawImage(exempt, 0, 0, buf.w, buf.h);
 }
 
 // One light's glow into the buffer (caller has set 'lighter'). A ripple frame

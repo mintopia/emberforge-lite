@@ -171,6 +171,31 @@ export function sceneStampToMask(stamp, scene, mask) {
 // With no `visMask` (Player Vision off) the floor is 0 everywhere, so the alpha
 // is simply the fog value scaled to `maxAlpha` — the classic single-tint
 // rendering, byte-for-byte.
+// The Viewer's lighting exemption for the Explored band (Player Vision on):
+// white RGBA wherever a cell renders as Explored-but-unseen, so composited
+// over the illumination buffer (which multiplies over the map) those cells
+// come back to the map's native pixels and the semi-opaque fog alone does the
+// dimming. Without this, an Explored area is double-darkened — live lighting
+// (usually pitch dark there) under the Explored fog — and reads as solid
+// black; it also stops a Light changing in a room the party can't currently
+// see from glowing through the fog. Alpha mirrors fogToRGBA's interpolation:
+// full exemption at REVEALED-unseen fading to none at FOGGED; a currently
+// visible cell is never exempt (live lighting IS the view there). A missing
+// visMask reads as unseen everywhere — the "no visible Token" rule.
+export function visionLightExemption(mask, visMask = null) {
+  const { data, w, h } = mask;
+  const vis = visMask?.data ?? null;
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < data.length; i++) {
+    const j = i * 4;
+    out[j] = 255;
+    out[j + 1] = 255;
+    out[j + 2] = 255;
+    out[j + 3] = vis && vis[i] >= 128 ? 0 : Math.round(255 * (1 - data[i] / FOGGED));
+  }
+  return out;
+}
+
 export function fogToRGBA(mask, { r, g, b, maxAlpha = 255, exploredAlpha = 255 }, visMask = null) {
   const { data, w, h } = mask;
   const vis = visMask?.data ?? null;

@@ -24,7 +24,7 @@
       import { connectSync } from "./sync.js";
       import { cameraViewBox, defaultCamera, normalizeRotation } from "./camera.js";
       import { normalizeGrid, gridPath } from "./grid.js";
-      import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
+      import { createFogMask, sceneStampToMask, stampFog, visionLightExemption } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE, FOG_VIEWER_VISION_STYLE } from "./fog-canvas.js";
       import { visibilityBuffer } from "./vision-canvas.js";
       import { measurementSvg, measurementCellsSvg } from "./measure.js";
@@ -82,9 +82,27 @@
       // DM-only Tokens, Walls and Lights too) — clears what it sees and dims
       // Explored ground to semi-opaque. Derived live on this client; nothing new
       // is stored (only the painted mask carries Explored across a reload).
-      function fogHref(scene) {
+      function fogHref(scene, visMask = null) {
         const mask = maskFor(scene);
         if (scene.playerVision !== true) return fogDisplayDataURL(mask, FOG_VIEWER_STYLE);
+        return fogDisplayDataURL(mask, FOG_VIEWER_VISION_STYLE, visMask ?? solveVision(scene));
+      }
+
+      // One vision solve per paint, shared by the fog and the lighting: the
+      // visibility buffer drives the fog's three states, and its Explored band
+      // becomes the lighting exemption (fog.js visionLightExemption) — without
+      // it, Explored ground is double-darkened (live darkness under Explored
+      // fog) and reads as solid black. The exemption canvas is kept in
+      // `lightExempt` for the animation loop, which repaints at 24fps and must
+      // never re-solve vision itself.
+      let lightExempt = null; // canvas, or null when Player Vision is off
+      let exemptCanvas = null; // kept warm across paints — per-frame churn rule
+      function solveVision(scene) {
+        if (scene.playerVision !== true || !scene.fog) {
+          lightExempt = null;
+          return null;
+        }
+        const mask = maskFor(scene);
         const visMask = visibilityBuffer({
           objects: flattenResolved(scene.objects ?? []),
           lighting: scene.lighting,
@@ -92,15 +110,22 @@
           scene: scene.background,
           mask,
         });
-        return fogDisplayDataURL(mask, FOG_VIEWER_VISION_STYLE, visMask);
+        if (!exemptCanvas) exemptCanvas = document.createElement("canvas");
+        exemptCanvas.width = mask.w;
+        exemptCanvas.height = mask.h;
+        exemptCanvas
+          .getContext("2d")
+          .putImageData(new ImageData(visionLightExemption(mask, visMask), mask.w, mask.h), 0, 0);
+        lightExempt = exemptCanvas;
+        return visMask;
       }
 
-      function fogImage(scene) {
+      function fogImage(scene, visMask = null) {
         const { w, h } = scene.background;
         // Solid-black fog is the top visible layer, sharing the Camera viewBox so it
         // crops exactly like the map (spec, stories 38-39). Players see only cleared
         // areas; everything else is black.
-        return `<image id="viewer-fog" href="${fogHref(scene)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
+        return `<image id="viewer-fog" href="${fogHref(scene, visMask)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
       }
 
       function render(state) {
@@ -159,6 +184,9 @@
           // hidden/DM-only Group correctly silences its members here.
           const stack = flattenResolved(p.scene.objects ?? []);
           const { lit, unlit, aboveFog } = partitionForLighting(stack);
+          // Solve vision before the lighting paints: the fog reuses this
+          // visMask and the paint below needs the exemption it derives.
+          const visMask = solveVision(p.scene);
           const lightSvg = lightingIdle(p.scene.lighting)
             ? ""
             : `<image id="viewer-light" href="${illuminationDataURL({
@@ -169,6 +197,7 @@
                 style: LIGHT_VIEWER_STYLE,
                 onViewer: true,
                 blockers: blockingSegments(stack),
+                exempt: lightExempt,
               })}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" style="mix-blend-mode:multiply" />`;
           // The Grid sits directly on the map, below the whole Object stack
           // and the fog (DESIGN layer cake) — content covers it, fog swallows
@@ -199,7 +228,7 @@
                   ${lightSvg}
                 </g>
                 ${unlit.map(objSvg).join("")}
-                ${p.scene.fog ? fogImage(p.scene) : ""}
+                ${p.scene.fog ? fogImage(p.scene, visMask) : ""}
                 ${aboveFog.map(objSvg).join("")}
                 <g class="ping-layer" data-ping-layer>${pingSvgStr}</g>
               </svg>
@@ -258,6 +287,7 @@
               onViewer: true,
               t: performance.now() / 1000,
               blockers: blockingSegments(stackN),
+              exempt: lightExempt,
             }),
           );
         }, 42);
