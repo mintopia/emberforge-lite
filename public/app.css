@@ -948,6 +948,20 @@ body {
 .camera .handle.e { top: 50%; right: 0; transform: translate(50%, -50%); cursor: ew-resize; }
 .camera .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
 
+/* The Viewer's-top marker (ticket 12): a solid ember bar riding whichever frame
+   edge ends up at the top of the players' screen for the current rotation, so the
+   DM reads the orientation at a glance without the DM stage ever turning. Counter-
+   scaled thickness to stay a constant screen size, like the border and handles. */
+.camera .cam-top {
+  position: absolute;
+  background: var(--ember-bright);
+  pointer-events: none;
+}
+.camera .cam-top--top { top: 0; left: 0; right: 0; height: calc(4px / var(--zoom, 1)); }
+.camera .cam-top--bottom { bottom: 0; left: 0; right: 0; height: calc(4px / var(--zoom, 1)); }
+.camera .cam-top--left { top: 0; bottom: 0; left: 0; width: calc(4px / var(--zoom, 1)); }
+.camera .cam-top--right { top: 0; bottom: 0; right: 0; width: calc(4px / var(--zoom, 1)); }
+
 /* A floating strip over the map: what's on air, its Scene Space, and Replace. */
 .stage-scene-bar {
   position: absolute;
@@ -1993,6 +2007,32 @@ body.viewer {
   display: block;
 }
 
+/* Camera rotation in 90° steps (ticket 12): the framed region turns on the fixed
+   16:9 screen. 0/180 keep the 16:9 crop and just spin in place. 90/270 frame a
+   9:16 rect in Scene Space, so the SVG box is sized to the screen's transpose
+   (its width = the screen height, its height = the screen width) and centred, then
+   rotated a quarter turn — after the turn a 9:16 box fills the 16:9 screen exactly,
+   with no distortion or letterboxing. preserveAspectRatio="none" stretches the
+   viewBox to the box either way. */
+.viewer-layer.rot-180 {
+  transform: rotate(180deg);
+}
+.viewer-layer.rot-90,
+.viewer-layer.rot-270 {
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: min(56.25vw, 100vh); /* the screen's height (16:9 output box transposed) */
+  height: min(100vw, 177.78vh); /* the screen's width */
+  transform-origin: center;
+}
+.viewer-layer.rot-90 {
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+.viewer-layer.rot-270 {
+  transform: translate(-50%, -50%) rotate(270deg);
+}
+
 .viewer-note {
   max-width: 80vw;
   padding: 0 6vw;
@@ -2295,6 +2335,23 @@ body.viewer {
   color: var(--ink-faint);
   background: transparent;
   border: 1px dashed var(--border-strong);
+}
+
+/* The Camera rotation chips (ticket 12): action buttons, not toggles, so they
+   read as the ember Camera accent and sit as a pair under its panel. */
+.cam-rotate {
+  display: flex;
+  gap: var(--sp-2);
+}
+.chip--cam {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+  border-color: transparent;
+  cursor: pointer;
+}
+.chip--cam svg {
+  width: 14px;
+  height: 14px;
 }
 
 .sel-chip {

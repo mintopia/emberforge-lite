@@ -341,7 +341,7 @@ test('uploading a background frames the whole Scene as the Camera and broadcasts
     await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
     const msg = await viewer.next();
     // 16:10 map → width-limited default Camera, centred vertically.
-    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900 });
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900, rotation: 0 });
   } finally {
     viewer.close();
     await ctx.cleanup();
@@ -365,7 +365,7 @@ test('panning the Camera on the Presented Scene updates the Viewer live', async 
     dm.send({ type: 'scene/set-camera', id: 's1', camera: { x: 400, y: 250, w: 800, h: 450 } });
     const msg = await viewer.next();
     assert.equal(msg.state.presentedSceneId, 's1');
-    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 400, y: 250, w: 800, h: 450 });
+    assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 400, y: 250, w: 800, h: 450, rotation: 0 });
   } finally {
     dm.close();
     viewer.close();
@@ -417,7 +417,7 @@ test('presenting a Scene restores its saved Camera to the Viewer', async () => {
       dm.send({ type: 'present', sceneId: 's1' });
       const msg = await viewer.next();
       assert.equal(msg.state.presentedSceneId, 's1');
-      assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 300, y: 250, w: 800, h: 450 });
+      assert.deepEqual(msg.state.campaigns[0].scenes[0].camera, { x: 300, y: 250, w: 800, h: 450, rotation: 0 });
     } finally {
       viewer.close();
     }

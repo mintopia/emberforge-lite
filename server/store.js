@@ -357,10 +357,12 @@ export class Store {
       }
 
       case 'scene/set-camera': {
-        // The DM pans/zooms the Camera. The client sends a rect it has already
-        // clamped with the shared core; the store clamps again as the authority,
-        // so a stray or stale message can never leave the Camera off the map or
-        // off 16:9. A no-op rect returns null so no needless broadcast fires.
+        // The DM pans/zooms/rotates the Camera. The client sends a rect it has
+        // already clamped with the shared core; the store clamps again as the
+        // authority, so a stray or stale message can never leave the Camera off the
+        // map or off its aspect — and clampCamera reads `rotation`, so a rotated
+        // (9:16) frame is honoured, not "corrected" back to 16:9 (ticket 12). A
+        // no-op rect returns null so no needless broadcast fires.
         const cam = message.camera;
         if (!cam || typeof cam !== 'object') return null;
         if (![cam.x, cam.y, cam.w, cam.h].every(Number.isFinite)) return null;
@@ -373,7 +375,8 @@ export class Store {
           current.x === camera.x &&
           current.y === camera.y &&
           current.w === camera.w &&
-          current.h === camera.h
+          current.h === camera.h &&
+          (current.rotation ?? 0) === camera.rotation
         ) {
           return null;
         }

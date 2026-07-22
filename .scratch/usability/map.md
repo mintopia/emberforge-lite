@@ -182,3 +182,24 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   before the drag gate — first press selects, second press within 450 ms / 6 px toggles On/Off. Works on locked
   Lights (the `isLightDoublePress` block precedes `if (o.locked) return`). CSS: `chip--light` / `chip--light:not(.is-on)`
   added after `chip--door`. Suite 546 → 546.
+
+- **12 camera-rotation**: `public/camera.js` (the ADR-0005 pure core) grows `rotation ∈
+  {0,90,180,270}` — `normalizeRotation` snaps any inbound angle to a legal 90° step,
+  `cameraAspect(rotation)` returns 16:9 upright / 9:16 on its side, and `defaultCamera`
+  seeds `rotation:0`. `maxCameraWidth`/`clampCamera`/`resizeCamera` all took a rotation
+  arg so they derive height from the *swapped* aspect (a rotated frame is 9:16 in Scene
+  Space, keeping the Viewer's 16:9 undistorted); a new `rotateCamera(cam,'cw'|'ccw',scene)`
+  turns the rect literally about its centre (w/h swap) + clamps back in-bounds. `projectToViewer`
+  grew the rotation too (turns the normalized point so it lands where players see it); new
+  `viewerTopEdge(rotation)` names the frame edge at screen-top (top/right/bottom/left per CW step).
+  Server `scene/set-camera` (store.js) re-clamps through the core so a rotated frame can't be
+  "corrected" back to 16:9, and its no-op check compares rotation. Viewer (viewer.html): a
+  `rot-{90,180,270}` class on `.viewer-layer` spins the whole crop on the fixed 16:9 screen —
+  90/270 size the SVG to the screen's transpose then quarter-turn it, so a 9:16 rect fills 16:9
+  with no distortion (CSS in app.css). DM View never rotates: the frame gains a `cam-top` ember
+  bar riding the Viewer's-top edge, and a new Camera selection panel (`cameraSelectionBody`,
+  routed through `contextSection` when `cameraSelected`) carries CW/CCW `chip--cam` action chips
+  (the chip idiom — no free rotation) that send `scene/set-camera` with the turned rect; chips
+  fall away on a locked Camera. Verified in-browser (sandbox :4599): rotate CW→90 turns the
+  Viewer crop undistorted, top marker moves to the frame's right edge, CCW returns to upright.
+  Suite 546 → 561.

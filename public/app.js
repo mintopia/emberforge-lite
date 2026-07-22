@@ -4,7 +4,7 @@
 // concerns (which campaigns are collapsed) live here.
 
 import { connectSync } from './sync.js';
-import { panCamera, resizeCamera, defaultCamera, maxCameraWidth } from './camera.js';
+import { panCamera, resizeCamera, rotateCamera, defaultCamera, maxCameraWidth, viewerTopEdge } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
@@ -680,10 +680,50 @@ function cameraFrame(cam, scene) {
         .map((h) => `<span class="handle ${h}" data-handle="${h}"></span>`)
         .join('')
     : '';
+  // The frame marks which edge is the Viewer's top, so the DM always reads the
+  // orientation at a glance — the DM stage itself never turns (ticket 12). The
+  // marker rides the edge that ends up at screen-top for the current rotation:
+  // top at 0, right at 90, bottom at 180, left at 270 (CW steps).
+  const topEdge = viewerTopEdge(cam.rotation);
   return `
     <div class="camera${locked ? ' is-locked' : ''}${inert ? ' is-inert' : ''}${selected ? ' is-selected' : ''}" data-camera style="${style}">
+      <span class="cam-top cam-top--${topEdge}" aria-hidden="true"></span>
       <span class="cam-label">${locked ? '<span class="cam-lock" aria-hidden="true">🔒</span> ' : ''}Camera · <span class="mono" data-zoom>${zoomPct(cam, scene)}%</span></span>
       ${handles}
+    </div>`;
+}
+
+// The Select-tool panel for the picked Camera: the two rotation chips (CW/CCW in
+// 90° steps, the chip idiom — no free rotation, ticket 12) and the zoom readout.
+// Pan/zoom happen on the map (drag the frame, its handles); lock lives on the
+// pinned Camera row. A locked Camera can't be rotated either — the chips fall
+// away, matching the frame's disabled drag.
+function cameraSelectionBody(scene) {
+  const cam = scene.camera ?? defaultCamera(scene.background);
+  const locked = cameraLockedNow();
+  const deg = cam.rotation ?? 0;
+  const orient =
+    deg === 0
+      ? 'upright'
+      : `turned ${deg}° — the highlighted frame edge is the Viewer’s top`;
+  const chips = locked
+    ? ''
+    : `<div class="cam-rotate">
+        <button type="button" class="chip chip--cam sel-chip" data-cam-rotate="ccw"
+            title="Rotate the Viewer a quarter turn anticlockwise">${ICON_ROTATE_CCW} CCW</button>
+        <button type="button" class="chip chip--cam sel-chip" data-cam-rotate="cw"
+            title="Rotate the Viewer a quarter turn clockwise">${ICON_ROTATE_CW} CW</button>
+      </div>`;
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">Camera</span>
+        <span class="mono sel-focus-size" data-zoom>${zoomPct(cam, scene.background)}%</span>
+      </div>
+      <p class="insp-sub">Drag the frame to pan, its handles to zoom. ${
+        locked ? 'The Camera is locked — unlock it on its row below to move or turn it.' : `It is ${orient}.`
+      }</p>
+      ${chips}
     </div>`;
 }
 
@@ -1506,6 +1546,10 @@ function contextSection(scene, campaign) {
     return singleSelected()?.type === 'door' ? doorSelectionBody() : doorBody(scene);
   }
   if (isSelectTool()) {
+    // The Camera picked (its frame grabbed, or its pinned row) → the Camera panel:
+    // the rotation chips and the zoom readout. Exclusive — the Camera isn't an
+    // Object, so it never coexists with a stack selection (ticket 12).
+    if (cameraSelected) return cameraSelectionBody(scene);
     // A Group picked by its row → the Group panel (rename + the three override
     // toggles, Ungroup, Delete) — the OBS model, ADR-0011.
     if (selectedGroupId) {
@@ -1648,6 +1692,23 @@ inspectorEl.addEventListener('click', (e) => {
   if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch: { lit: o.lit === false } });
 });
 
+// The Camera rotation chips — one 90° step per press about the frame's centre
+// (ticket 12). The pure core swaps the aspect and clamps back in-bounds; the
+// server re-clamps as the authority and echoes, and this stage + the Viewer
+// re-render from the broadcast. Blur on a pointer click so the chip can't trap
+// Space+drag pan (the chrome-button ruling). No-op on a locked Camera (the chips
+// aren't rendered then anyway).
+inspectorEl.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-cam-rotate]');
+  if (!chip) return;
+  if (e.detail > 0) chip.blur();
+  const editing = editingScene();
+  if (!editing?.scene.background || cameraLockedNow()) return;
+  const cam = editing.scene.camera ?? defaultCamera(editing.scene.background);
+  const turned = rotateCamera(cam, chip.dataset.camRotate, editing.scene.background);
+  sync.send({ type: 'scene/set-camera', id: editing.scene.id, camera: turned });
+});
+
 // The Wall tool's inspector: nothing to configure — a Wall is bare geometry in
 // the one wall colour (ADR-0010), so like Ping the panel just teaches the
 // gestures.
@@ -1736,6 +1797,11 @@ const ICON_WALL =
 // A folder for a Group row — the one entry that gathers others (ADR-0011).
 const ICON_FOLDER =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/></svg>';
+// A curved arrow for the Camera rotation chips — clockwise and its mirror.
+const ICON_ROTATE_CW =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><polyline points="21 3 21 6.5 17.5 6.5"/></svg>';
+const ICON_ROTATE_CCW =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><polyline points="3 3 3 6.5 6.5 6.5"/></svg>';
 
 function typeFilterBarHtml() {
   const buttons = FILTERABLE_TYPES.map((t) => {

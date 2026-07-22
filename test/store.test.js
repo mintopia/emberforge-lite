@@ -286,7 +286,7 @@ function storeWithBackground() {
 
 test('setting a background frames the whole Scene as the default Camera', () => {
   const state = storeWithBackground().getState();
-  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900 });
+  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 0, y: 50, w: 1600, h: 900, rotation: 0 });
 });
 
 test('a scene with no background has no Camera to frame', () => {
@@ -299,7 +299,7 @@ test('panning the Camera stores a moved, clamped 16:9 rect', () => {
   // Zoom in first, then push it past the right/bottom edges.
   drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 200, y: 200, w: 800, h: 450 } }]);
   const state = store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: 5000, y: 5000, w: 800, h: 450 } });
-  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 800, y: 550, w: 800, h: 450 });
+  assert.deepEqual(state.campaigns[0].scenes[0].camera, { x: 800, y: 550, w: 800, h: 450, rotation: 0 });
 });
 
 test('a distorted Camera is snapped to 16:9 and capped at the overscan limit', () => {
@@ -323,6 +323,42 @@ test('re-sending the same Camera is a no-op (no needless broadcast)', () => {
   assert.equal(store.apply({ type: 'scene/set-camera', id: 'id2', camera: cam }), null);
 });
 
+test('a rotated Camera is stored on its swapped 9:16 aspect, not corrected to 16:9', () => {
+  // The DM rotates 90°: the client sends a 9:16 rect with rotation 90. The store's
+  // defensive clamp must honour the swap, not "fix" it back to a 16:9 upright frame.
+  const store = storeWithBackground(); // 1600x1000 Scene Space
+  const state = store.apply({
+    type: 'scene/set-camera',
+    id: 'id2',
+    camera: { x: 700, y: 100, w: 450, h: 800, rotation: 90 },
+  });
+  const cam = state.campaigns[0].scenes[0].camera;
+  assert.equal(cam.rotation, 90, 'rotation is kept');
+  assert.ok(Math.abs(cam.w / cam.h - 9 / 16) < 1e-9, 'clamped to 9:16, the turned aspect');
+});
+
+test('a stray non-step rotation is snapped to a legal 90° step', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'scene/set-camera',
+    id: 'id2',
+    camera: { x: 200, y: 200, w: 800, h: 450, rotation: 200 },
+  });
+  assert.equal(state.campaigns[0].scenes[0].camera.rotation, 180, 'snapped to the nearest step');
+});
+
+test('re-sending the same rect but a new rotation is not a no-op', () => {
+  const store = storeWithBackground();
+  drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 400, y: 275, w: 800, h: 450 } }]);
+  const state = store.apply({
+    type: 'scene/set-camera',
+    id: 'id2',
+    camera: { x: 575, y: 100, w: 450, h: 800, rotation: 90 },
+  });
+  assert.ok(state, 'a rotation change broadcasts');
+  assert.equal(state.campaigns[0].scenes[0].camera.rotation, 90);
+});
+
 test('replacing the background re-clamps the saved Camera to the new Scene', () => {
   const store = storeWithBackground();
   drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 900, y: 500, w: 700, h: 393.75 } }]);
@@ -342,7 +378,7 @@ test('duplicating a scene carries its Camera to the copy', () => {
   const store = storeWithBackground();
   drive(store, [{ type: 'scene/set-camera', id: 'id2', camera: { x: 300, y: 200, w: 800, h: 450 } }]);
   const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
-  assert.deepEqual(state.campaigns[0].scenes[1].camera, { x: 300, y: 200, w: 800, h: 450 });
+  assert.deepEqual(state.campaigns[0].scenes[1].camera, { x: 300, y: 200, w: 800, h: 450, rotation: 0 });
 });
 
 // --- Grid (per-Scene cells + scale) -----------------------------------------

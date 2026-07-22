@@ -16,6 +16,9 @@ import {
   clampCamera,
   panCamera,
   resizeCamera,
+  rotateCamera,
+  cameraAspect,
+  viewerTopEdge,
   cameraViewBox,
   projectToViewer,
 } from '../public/camera.js';
@@ -25,9 +28,12 @@ import {
 const MAP = { w: 1600, h: 1000 }; // 16:10 — width-limited
 const WIDE = { w: 3000, h: 1000 }; // much wider than 16:9 — height-limited
 
-// The Camera's aspect, to a hair — floating derivation must not drift.
+// The Camera's aspect, to a hair — floating derivation must not drift. A rotated
+// Camera (90/270) frames a 9:16 rect in Scene Space so the Viewer's 16:9 stays
+// undistorted after the turn; upright (0/180) it is 16:9.
 function assertAspect(cam) {
-  assert.ok(Math.abs(cam.w / cam.h - VIEWER_ASPECT) < 1e-9, `${cam.w}x${cam.h} is 16:9`);
+  const want = cameraAspect(cam.rotation);
+  assert.ok(Math.abs(cam.w / cam.h - want) < 1e-9, `${cam.w}x${cam.h} matches aspect ${want}`);
 }
 
 function assertInside(cam, scene) {
@@ -72,7 +78,7 @@ test('the default Camera is the largest 16:9 rect, centred in the Scene', () => 
 test('a 16:9 Scene gets a Camera equal to the whole Scene', () => {
   const scene = { w: 1920, h: 1080 };
   const cam = defaultCamera(scene);
-  assert.deepEqual(cam, { x: 0, y: 0, w: 1920, h: 1080 });
+  assert.deepEqual(cam, { x: 0, y: 0, w: 1920, h: 1080, rotation: 0 });
 });
 
 // --- Clamping keeps 16:9 and stays in-bounds --------------------------------
@@ -114,7 +120,7 @@ test('panning a zoomed Camera moves it and clamps at the Scene edges', () => {
 test('panning within bounds is a pure translation (no zoom)', () => {
   const start = { x: 200, y: 200, w: 800, h: 450 };
   const moved = panCamera(start, -50, 30, MAP);
-  assert.deepEqual(moved, { x: 150, y: 230, w: 800, h: 450 });
+  assert.deepEqual(moved, { x: 150, y: 230, w: 800, h: 450, rotation: 0 });
 });
 
 test('a full-width Camera cannot pan horizontally', () => {
@@ -179,4 +185,103 @@ test('projectToViewer places a point outside the frame outside the unit square',
   const cam = { x: 0, y: 0, w: 800, h: 450 };
   const p = projectToViewer(cam, 1200, 900); // well past the framed region
   assert.ok(p.u > 1 && p.v > 1, 'off-frame points fall beyond [0,1]');
+});
+
+// --- Rotation in 90° steps (ticket 12) --------------------------------------
+
+test('cameraAspect is 16:9 upright and 9:16 on its side', () => {
+  assert.equal(cameraAspect(0), VIEWER_ASPECT);
+  assert.equal(cameraAspect(180), VIEWER_ASPECT);
+  assert.equal(cameraAspect(90), 1 / VIEWER_ASPECT);
+  assert.equal(cameraAspect(270), 1 / VIEWER_ASPECT);
+  // Missing/odd values read as upright — the default Camera has no rotation.
+  assert.equal(cameraAspect(undefined), VIEWER_ASPECT);
+});
+
+test('the default Camera has rotation 0', () => {
+  assert.equal(defaultCamera(MAP).rotation, 0);
+});
+
+test('rotating CW turns the rect 90° about its centre, swapping w and h', () => {
+  const start = { x: 400, y: 300, w: 800, h: 450, rotation: 0 };
+  const cx = start.x + start.w / 2; // 800
+  const cy = start.y + start.h / 2; // 525
+  const turned = rotateCamera(start, 'cw', WIDE); // WIDE is roomy enough to not clamp
+  assert.equal(turned.rotation, 90);
+  assertAspect(turned); // now 9:16
+  // Literal rotation about the centre: the old height becomes the width.
+  assert.equal(turned.w, 450);
+  assert.equal(turned.h, 800);
+  // Centre is preserved.
+  assert.equal(turned.x + turned.w / 2, cx);
+  assert.equal(turned.y + turned.h / 2, cy);
+});
+
+test('rotating CCW steps the other way and wraps through 270', () => {
+  const start = { x: 400, y: 300, w: 800, h: 450, rotation: 0 };
+  assert.equal(rotateCamera(start, 'ccw', WIDE).rotation, 270);
+});
+
+test('four CW turns return to rotation 0', () => {
+  let cam = defaultCamera(WIDE);
+  for (let i = 0; i < 4; i++) cam = rotateCamera(cam, 'cw', WIDE);
+  assert.equal(cam.rotation, 0);
+  assertAspect(cam);
+});
+
+test('rotating clamps the swapped rect back inside the Scene', () => {
+  // A wide 16:9 frame near the top of a tall-ish Scene: turning it 90° makes a
+  // 9:16 rect that would overflow, so it must be pulled back in-bounds.
+  const scene = { w: 1000, h: 1000 };
+  const start = { x: 100, y: 100, w: 800, h: 450, rotation: 0 };
+  const turned = rotateCamera(start, 'cw', scene);
+  assert.equal(turned.rotation, 90);
+  assertAspect(turned);
+  assertInside(turned, scene);
+});
+
+test('clampCamera keeps a rotated Camera on its 9:16 aspect, not 16:9', () => {
+  // Hand it a 90°-rotated rect distorted toward landscape; it snaps to 9:16 and
+  // keeps the rotation, rather than "correcting" it back to a 16:9 upright frame.
+  const cam = clampCamera({ x: 100, y: 100, w: 450, h: 800, rotation: 90 }, { w: 2000, h: 2000 });
+  assert.equal(cam.rotation, 90);
+  assertAspect(cam);
+});
+
+test('clampCamera preserves an out-of-range/absent rotation as a valid step', () => {
+  assert.equal(clampCamera({ x: 0, y: 0, w: 800, h: 450 }, MAP).rotation, 0);
+  // A stray non-step rotation is snapped to the nearest legal step.
+  assert.equal(clampCamera({ x: 0, y: 0, w: 800, h: 450, rotation: 30 }, MAP).rotation, 0);
+  assert.equal(clampCamera({ x: 0, y: 0, w: 450, h: 800, rotation: 450 }, MAP).rotation, 90);
+});
+
+test('projectToViewer grows the rotation, so a point lands where the players see it', () => {
+  // A 16:9 rect; the rect's top-right corner (u0=1, v0=0). Upright it stays
+  // top-right; each CW turn walks it round the screen, since the framed region
+  // spins to put its marked edge at screen-top.
+  const base = { x: 0, y: 0, w: 800, h: 450 };
+  const topRight = [base.x + base.w, base.y]; // (u0,v0) = (1,0)
+  assert.deepEqual(projectToViewer({ ...base, rotation: 0 }, ...topRight), { u: 1, v: 0 });
+  assert.deepEqual(projectToViewer({ ...base, rotation: 90 }, ...topRight), { u: 1, v: 1 }); // → bottom-right
+  assert.deepEqual(projectToViewer({ ...base, rotation: 180 }, ...topRight), { u: 0, v: 1 }); // → bottom-left
+  assert.deepEqual(projectToViewer({ ...base, rotation: 270 }, ...topRight), { u: 0, v: 0 }); // → top-left
+  // The rect centre is invariant under any turn.
+  const centre = [base.x + base.w / 2, base.y + base.h / 2];
+  for (const r of [0, 90, 180, 270]) {
+    assert.deepEqual(projectToViewer({ ...base, rotation: r }, ...centre), { u: 0.5, v: 0.5 });
+  }
+});
+
+test('viewerTopEdge names the frame edge at the players screen-top per rotation', () => {
+  assert.equal(viewerTopEdge(0), 'top');
+  assert.equal(viewerTopEdge(90), 'right');
+  assert.equal(viewerTopEdge(180), 'bottom');
+  assert.equal(viewerTopEdge(270), 'left');
+  assert.equal(viewerTopEdge(undefined), 'top');
+});
+
+test('panning and resizing preserve the Camera rotation', () => {
+  const cam = clampCamera({ x: 200, y: 200, w: 450, h: 800, rotation: 90 }, { w: 2000, h: 2000 });
+  assert.equal(panCamera(cam, 50, 50, { w: 2000, h: 2000 }).rotation, 90);
+  assert.equal(resizeCamera(cam, 'se', 100, 0, { w: 2000, h: 2000 }).rotation, 90);
 });

@@ -1,7 +1,7 @@
 # Camera rotation in 90° steps
 
 Type: feature
-Status: open
+Status: resolved
 
 User request (2026-07-22): "Allow camera viewport to be rotated — suggest
 fixed 90 degree increments."

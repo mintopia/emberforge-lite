@@ -22,7 +22,7 @@
 
     <script type="module">
       import { connectSync } from "./sync.js";
-      import { cameraViewBox, defaultCamera } from "./camera.js";
+      import { cameraViewBox, defaultCamera, normalizeRotation } from "./camera.js";
       import { normalizeGrid, gridPath } from "./grid.js";
       import { createFogMask, sceneStampToMask, stampFog } from "./fog.js";
       import { loadFogMask, fogDisplayDataURL, FOG_VIEWER_STYLE } from "./fog-canvas.js";
@@ -163,9 +163,15 @@
           // just missed it (spec, stories 57-58).
           const pingSvgStr =
             ping.sceneId === p.scene.id ? ping.list.map((pg) => pingSvg(grid, pg)).join("") : "";
+          // The Camera can be turned in 90° steps (ticket 12): the crop is the
+          // same declarative viewBox, and the class spins the whole layer on the
+          // fixed 16:9 screen — 180° faces the map across the table, 90/270 fill
+          // the screen from a 9:16 Scene-Space rect. Upright needs no class.
+          const rot = normalizeRotation(cam.rotation);
+          const rotClass = rot ? ` rot-${rot}` : "";
           stageEl.innerHTML = `
             <div class="viewer-out">
-              <svg class="viewer-layer" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
+              <svg class="viewer-layer${rotClass}" viewBox="${cameraViewBox(cam)}" preserveAspectRatio="none" aria-label="Presented scene">
                 <g style="isolation:isolate">
                   <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
                   ${gridSvg}
