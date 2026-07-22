@@ -72,16 +72,31 @@ export function segmentToDoorPlan(w, segIndex) {
   return { door, wall: removeWallSegment(s, segIndex) };
 }
 
+// An Open Door's leaf: the segment swung 90° off its frame around the first
+// point (the hinge), full door length — the battle-map convention. Which side
+// it swings is pure chrome (occlusion only ever reads the frame segment), so
+// it is simply always the segment's left; what matters is that an Open Door
+// reads by *shape* — a tick sticking out of the wall line — at any zoom,
+// where solid-vs-dashed dies once a door is ten screen pixels long
+// (Jess's table report, 2026-07-22).
+function doorLeafD([a, b]) {
+  return `M ${a.x} ${a.y} L ${round(a.x - (b.y - a.y))} ${round(a.y + (b.x - a.x))}`;
+}
+
 // The Door as an SVG group in Scene Space — one segment, DM View only (players
-// never see door geometry, only the light it passes or blocks). The whole
-// presentation — the amber door hue, the zoom-stable stroke, the Open state's
-// gapped dash — lives in CSS keyed off the classes here, the wall idiom; this
-// markup stays bare. The invisible fat `door-hit` twin drawn first is the pick
-// surface, armed by CSS only under the tools that pick Doors.
+// never see door geometry, only the light it passes or blocks). Closed is the
+// bare frame segment; Open adds the swung `door-leaf` and the frame fades to
+// a dashed ghost. The rest of the presentation — the amber door hue, the
+// zoom-stable stroke — lives in CSS keyed off the classes here, the wall
+// idiom; this markup stays bare. The invisible fat `door-hit` twin drawn
+// first is the pick surface, armed by CSS only under the tools that pick
+// Doors; it never covers the leaf — the doorway, not the swing, is the Door's
+// grabbable body.
 export function doorSvg(d, extraClass = '') {
   const s = normalizeDoor(d);
   if (!s.points.length) return '';
   const path = wallPathD({ points: s.points });
   const cls = `door-object${s.open ? ' is-open' : ''}${extraClass ? ` ${extraClass}` : ''}`;
-  return `<g class="${cls}" data-door-id="${s.id ?? ''}"><path class="door-hit" d="${path}" /><path class="door-line" d="${path}" /></g>`;
+  const leaf = s.open ? `<path class="door-leaf" d="${doorLeafD(s.points)}" />` : '';
+  return `<g class="${cls}" data-door-id="${s.id ?? ''}"><path class="door-hit" d="${path}" />${leaf}<path class="door-line" d="${path}" /></g>`;
 }

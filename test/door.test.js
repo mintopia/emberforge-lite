@@ -67,6 +67,13 @@ test('doorSvg draws the segment with a fat hit twin and the Open/Closed state as
   assert.match(open, /class="door-object is-open is-selected"/);
 });
 
+test('an Open Door swings: the leaf is the segment turned 90° about the hinge, Closed has no leaf', () => {
+  const closed = doorSvg({ id: 'd1', points: SEG });
+  assert.doesNotMatch(closed, /door-leaf/);
+  const open = doorSvg({ id: 'd1', points: SEG, open: true });
+  assert.match(open, /<path class="door-leaf" d="M 10 20 L 10 120" \/>/);
+});
+
 test('doorSvg of a shapeless Door is nothing', () => {
   assert.equal(doorSvg({ points: [{ x: 1, y: 1 }] }), '');
 });

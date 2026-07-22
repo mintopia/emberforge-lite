@@ -46,7 +46,9 @@ amended Object entry).
   the Door leaves the gap — accepted; bridging the gap re-fuses. Toggle =
   double-click on stage or the Open/Closed chip in the selection header.
 - **Rendering**: dedicated colours (orange/red walls, amber Doors — never the
-  azure/DM signal palette), Open Doors gapped/dashed. View-local, unsynced
+  azure/DM signal palette), Open Doors swing — the solid leaf turns 90° off
+  the frame, the frame fades to a dashed ghost (ticket 10; superseded the
+  original gapped-dash-only look). View-local, unsynced
   **"show wall lines"** toggle hides the chrome without touching occlusion;
   Wall/Door tools force lines on while active.
 
@@ -65,6 +67,8 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
    move whole; Alt-click deletes a segment (loop opens / chain splits).
 9. `09-snap-to-any-wall-vertex` — user request: a drawn end lands exactly on
    any wall vertex (weld, not merge); open ends still outrank (fuse).
+10. `10-open-door-swing` — user report post-05: dashes are illegible at table
+    zoom; an Open Door's leaf swings 90° off the frame instead.
 
 ## Notes
 
@@ -181,3 +185,13 @@ Frontier: 01 → (02 ∥ 03) → 04 → … ; 05 needs 02+03; 06 needs 04+05; 07
   the Wall tool's pick — a plain vertex weld doesn't, or dense hand-traced
   walls (73 corners) become unpickable; start a welded trace by pressing
   just off the line.
+- 10 resolved (user report, 2026-07-22): solid-vs-dashed died at table zoom —
+  a ten-screen-px door tick can't show a dash pattern, so every door read
+  identical. Open now renders the **leaf swung 90° about the hinge (the first
+  point, always the segment's left — pure chrome, occlusion reads only the
+  frame)** plus the frame as a faint dashed ghost (`opacity .45`); state
+  reads by shape at any zoom. `doorLeafD` in the door core, presentation in
+  CSS; Closed markup unchanged, `door-hit` still covers only the frame — the
+  doorway, not the swing, is the grabbable body. Verified on the Icespire
+  Hold sandbox copy (16 doors): open doors pop at fit-to-screen zoom;
+  double-press and chip toggles swing the leaf live.

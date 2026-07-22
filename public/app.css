@@ -2346,9 +2346,11 @@ body.viewer {
 /* --- Doors (the wall that opens, ticket 05) --------------------------------- */
 
 /* A Door's segment rides the same DM-chrome layer as the walls, in the door
-   amber. Closed is solid — it blocks light like a wall; Open is the same
-   segment gapped into dashes — state legible from across the map without
-   selecting. The Viewer never renders any of this. */
+   amber. Closed is solid — it blocks light like a wall; Open swings: the
+   solid leaf sticks out of the wall line while the frame fades to a dashed
+   ghost across the gap. State reads by shape, not stroke pattern — legible
+   from across the map, where dashes vanish on a ten-pixel door (Jess,
+   2026-07-22). The Viewer never renders any of this. */
 .door-object path {
   fill: none;
   stroke: var(--door);
@@ -2359,6 +2361,7 @@ body.viewer {
 
 .door-object.is-open .door-line {
   stroke-dasharray: calc(7 / var(--zoom, 1)) calc(7 / var(--zoom, 1));
+  opacity: 0.45;
 }
 
 /* Selection brightens, never recolours — the wall rule. */
