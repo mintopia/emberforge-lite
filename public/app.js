@@ -11,6 +11,7 @@ import { isFogLayer, objectListRows, rowDropToStackIndex } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
+import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE } from './fog-canvas.js';
 import {
@@ -202,6 +203,12 @@ let objectListOpen = true;
 // Mutually exclusive with cameraSelected (the Camera isn't in the stack and
 // can't join a group).
 const selection = new Set();
+// The internal copy/paste clipboard (ticket 03): the last copied payload, held
+// in memory only — no navigator.clipboard, lost on reload, shared across every
+// Scene this window edits. `lastPointer` tracks the cursor's screen point so a
+// paste can anchor on the map under it (else the DM View's visible centre).
+let clipboard = null;
+let lastPointer = null;
 let objDrag = null; // in-flight group move / single-overlay scale, or null when idle
 let marquee = null; // in-flight marquee drag on empty canvas, or null when idle
 let rotDrag = null; // in-flight rotation-grabber drag, or null when idle
@@ -3989,6 +3996,12 @@ stageEl.addEventListener('pointermove', (e) => {
   }
   updateFogCursor(inside ? { rect, x: e.clientX, y: e.clientY, scene } : null);
 });
+// Track the cursor's screen point so a paste can drop the payload under it (the
+// paste anchor). A window-level listener so the last point is known wherever the
+// pointer rests — over the canvas, the inspector, anywhere.
+window.addEventListener('pointermove', (e) => {
+  lastPointer = { clientX: e.clientX, clientY: e.clientY };
+});
 stageEl.addEventListener('pointerleave', () => {
   if (sbPosEl) sbPosEl.textContent = '—';
   updateFogCursor(null);
@@ -4705,6 +4718,74 @@ window.addEventListener('keydown', (e) => {
       };
     }
     sendObject({ type: 'object/update', objectId: o.id, patch });
+  }
+});
+
+// Where a paste drops the payload's bounding-box centre (ticket 03): the cursor's
+// Scene-Space point when it rests over the canvas, else the centre of the DM
+// View's visible area. The canvas rect already folds in the pan/zoom transform,
+// so mapping a client point through it lands in Scene Space either way. Returns
+// null when there's no map to paste onto.
+function pasteAnchor() {
+  const scene = editingScene()?.scene.background;
+  const canvas = stageEl.querySelector('[data-canvas]');
+  if (!scene || !canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  const p = lastPointer;
+  const overCanvas =
+    p &&
+    p.clientX >= rect.left &&
+    p.clientX <= rect.right &&
+    p.clientY >= rect.top &&
+    p.clientY <= rect.bottom;
+  if (overCanvas) return scenePoint(rect, scene, p.clientX, p.clientY);
+  // The DM View centre: the stage's visible middle, mapped through the (panned,
+  // zoomed) canvas rect — clamps naturally to Scene Space as scenePoint divides
+  // by the rect's on-screen size.
+  const stage = stageEl.getBoundingClientRect();
+  return scenePoint(rect, scene, stage.left + stage.width / 2, stage.top + stage.height / 2);
+}
+
+// Ctrl/Cmd-C copies the current selection into the internal clipboard; Ctrl/Cmd-V
+// pastes it at the paste anchor (ticket 03). Ignored while typing in a field, so
+// the browser's own text copy/paste still works there. The clipboard is a plain
+// in-memory snapshot: cross-Scene, lost on reload, no navigator.clipboard. A
+// paste mints fresh ids client-side (the store accepts a fresh UUID, like a
+// Drawing pass), pre-selects them, and sends one object/paste each — the echo
+// renders them on top and the selection already points at them.
+window.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (key !== 'c' && key !== 'v') return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+
+  if (key === 'c') {
+    if (!selection.size) return;
+    const payload = copyPayload(selectedObjects());
+    if (payload) {
+      clipboard = payload;
+      e.preventDefault();
+    }
+    return;
+  }
+
+  // Paste.
+  if (!clipboard) return;
+  const anchor = pasteAnchor();
+  if (!anchor) return;
+  e.preventDefault();
+  const pasted = pastePayload(clipboard, anchor, () => crypto.randomUUID());
+  if (!pasted.length) return;
+  // The paste becomes the new selection: drop what was picked, then add each
+  // fresh id. No optimistic render — render() prunes selection ids absent from
+  // state, and the pasted objects only exist once their object/paste echoes
+  // back. The Set holds the ids meanwhile; the echo's render outlines them (the
+  // ids are in state by then) and repaints both windows.
+  clearSelection();
+  for (const object of pasted) {
+    selection.add(object.id);
+    sendObject({ type: 'object/paste', object });
   }
 });
 

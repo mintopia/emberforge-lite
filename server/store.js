@@ -25,6 +25,7 @@ import {
   fogLayer,
   fogIndex,
   migrateLibrary,
+  OBJECT_TYPES,
   FOG_LAYER_ID,
 } from '../public/objects.js';
 
@@ -490,6 +491,42 @@ export class Store {
         }
         const nextObjects = objects.slice();
         nextObjects.splice(at, 0, object);
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'object/paste': {
+        // Land a copied Object (ticket 03). Unlike object/add — which re-derives
+        // an overlay's placement and lets each type keep its own birth defaults —
+        // a paste trusts the descriptor the DM View already snapshotted: full
+        // geometry and every state axis, run once through the shared normalizeObject
+        // gate (which sanitizes each type uniformly and strips a Wall/Door's stray
+        // Shared axis), then forced unlocked — a paste always arrives unlocked,
+        // whatever the copy held (ADR-0011's per-placement lock ruling). The client
+        // mints the id so it can pre-select the paste before the echo; that id is
+        // accepted only in the crypto.randomUUID shape and only when fresh, like a
+        // Drawing pass — anything else gets a server id. Lands on top of the stack,
+        // like a drawn annotation. Groups ride this same command in ticket 06.
+        const desc = message.object;
+        if (!desc || typeof desc !== 'object') return null;
+        if (!OBJECT_TYPES.includes(desc.type)) return null; // an unknown type is nothing
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.background) return null;
+        const objects = found.scene.objects ?? [];
+        const id =
+          typeof desc.id === 'string' && UUID_PATTERN.test(desc.id) && !objects.some((o) => o.id === desc.id)
+            ? desc.id
+            : this.#newId();
+        const object = normalizeObject({ ...desc, id, locked: false });
+        // Refuse a shape that normalized to nothing — the same emptiness gates
+        // object/add enforces per type, so a paste can't wedge an unpickable Object.
+        if (object.type === 'overlay' && !isNonEmptyString(object.file)) return null;
+        if (object.type === 'measurement' && measurementPixels(object) <= 0) return null;
+        if (object.type === 'text' && object.text.trim() === '') return null;
+        if (object.type === 'drawing' && object.strokes.length === 0) return null;
+        if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
+        const nextObjects = [...objects, object];
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };

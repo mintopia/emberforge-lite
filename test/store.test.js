@@ -713,6 +713,103 @@ test('updating a Drawing replaces strokes and restyles through the gate', () => 
   assert.equal(objectsOf(spun)[0].rotation, 270, 'rotation wraps like every Object');
 });
 
+// --- object/paste (ticket 03) ----------------------------------------------
+
+// A paste id in the one shape the store accepts from a client (crypto.randomUUID),
+// distinct from the drawing PASS_ID so the two tests never collide.
+const PASTE_ID = '7a2c1d4b-5c3e-4f6a-9b0c-1d2e3f4a5b6c';
+
+test('object/paste lands a full descriptor on top with the client id, forced unlocked', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: {
+      id: PASTE_ID,
+      type: 'light',
+      name: 'Torch',
+      visible: false,
+      shared: false,
+      locked: true, // a copy may have held a lock; the paste must strip it
+      x: 500,
+      y: 600,
+      color: '#ffcc88',
+      intensity: 0.8,
+      radius: 300,
+    },
+  });
+  const objects = state.campaigns[0].scenes[0].objects;
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['fog', 'light'],
+    'a paste lands on top of the stack, like a drawn annotation',
+  );
+  const o = objects[1];
+  assert.equal(o.id, PASTE_ID, 'the client-minted id is kept, so the paste can pre-select it');
+  assert.equal(o.locked, false, 'a paste always arrives unlocked, whatever the copy held');
+  assert.equal(o.visible, false, 'every other state axis survives the paste');
+  assert.equal(o.shared, false);
+  assert.deepEqual([o.x, o.y], [500, 600], 'the pasted geometry is trusted, not re-placed');
+});
+
+test('a pasted overlay keeps its pasted placement, unlike a fresh add', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: {
+      id: PASTE_ID,
+      type: 'overlay',
+      file: 'ov.png',
+      mime: 'image/png',
+      x: 700,
+      y: 300,
+      w: 120,
+      h: 90,
+      rotation: 90,
+      opacity: 0.5,
+    },
+  });
+  const o = objectsOf(state)[0];
+  // A fresh object/add would re-centre via defaultOverlay; a paste trusts the copy.
+  assert.deepEqual([o.x, o.y, o.w, o.h], [700, 300, 120, 90]);
+  assert.deepEqual([o.rotation, o.opacity], [90, 0.5]);
+});
+
+test('object/paste refuses a taken or junk id, and refuses junk targets', () => {
+  const store = storeWithBackground();
+  const desc = { id: PASTE_ID, type: 'light', x: 10, y: 10 };
+  store.apply({ type: 'object/paste', id: 'id2', object: desc });
+
+  // A colliding id gets a fresh server id rather than clobbering the first paste.
+  const again = store.apply({ type: 'object/paste', id: 'id2', object: { ...desc, x: 20, y: 20 } });
+  const ids = objectsOf(again).map((o) => o.id);
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[1], PASTE_ID, 'a colliding id gets a fresh server id');
+
+  // A non-UUID id would ride unescaped into both windows' markup — refused.
+  const freeform = store.apply({ type: 'object/paste', id: 'id2', object: { ...desc, id: '"><img onerror=x>' } });
+  assert.notEqual(objectsOf(freeform).at(-1).id, '"><img onerror=x>');
+
+  // A scene with no background can't hold Objects; an unknown type is nothing.
+  assert.equal(store.apply({ type: 'object/paste', id: 'ghost', object: desc }), null);
+  assert.equal(store.apply({ type: 'object/paste', id: 'id2', object: { type: 'wormhole' } }), null);
+  assert.equal(store.apply({ type: 'object/paste', id: 'id2', object: null }), null);
+});
+
+test('a pasted Wall keeps its chain and carries no Shared axis', () => {
+  const store = storeWithBackground();
+  const state = store.apply({
+    type: 'object/paste',
+    id: 'id2',
+    object: { id: PASTE_ID, type: 'wall', points: [{ x: 0, y: 0 }, { x: 60, y: 0 }], shared: true },
+  });
+  const o = objectsOf(state)[0];
+  assert.equal(o.type, 'wall');
+  assert.deepEqual(o.points, [{ x: 0, y: 0 }, { x: 60, y: 0 }]);
+  assert.equal('shared' in o, false, 'a Wall never gains a Shared axis, even from a stray paste');
+});
+
 test('object/rename sets the DM’s label; empty clears it; a no-op returns null', () => {
   const store = storeWithBackground();
   const id = objectsOf(addDrawing(store, 'id2'))[0].id;

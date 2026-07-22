@@ -90,3 +90,12 @@ Frontier: 01 → 02; 05 → 06; 08 after 01+04+05; rest independent.
   `grid.js` (14 tests); global keydown handler in app.js nudges unlocked non-Wall/Door
   selected objects. Toolbar Arrow/Home/End tab-nav removed (letter shortcuts kept).
   Step: snap active → cell × fraction; snap off → 1 Scene-Space px. Shift inverts.
+- **03 copy-paste**: pure `public/clipboard.js` — `copyPayload(objects)` snapshots the
+  selection (ids stripped, bbox centre recorded, all state kept) and `pastePayload(payload,
+  anchor, newId)` re-anchors + mints fresh ids + forces `locked:false`; Ctrl+C/V global
+  keydown in app.js (respects focus, tool-agnostic), anchor = cursor-on-canvas else DM view
+  centre via `pasteAnchor()`. New server command `object/paste` (store.js): trusts the full
+  descriptor through `normalizeObject`, accepts a fresh client UUID (Drawing-pass rule) else
+  mints, forces unlocked, lands on top — the ONE seam ticket 06 extends for Group paste. The
+  paste pre-selects client-side and skips an optimistic render (render prunes ids absent from
+  state; the echo carries them). No Ctrl+X. In-memory only, cross-scene, lost on reload.
