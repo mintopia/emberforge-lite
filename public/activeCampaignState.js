@@ -1,0 +1,109 @@
+// The pure reconcile/boot core of "One Active Campaign" (ADR-0018). No DOM, no
+// network, no history/localStorage — a sibling in spirit to hashRoute.js and
+// sceneViewState.js: app.js holds the live `activeCampaignId`/`editingSceneId`
+// fields and all the wiring (history.replaceState, view teardown, render), and
+// delegates the *decision* — which Campaign is active, which Scene is open — to
+// these two functions so it can be unit-tested in isolation.
+//
+// Both return the same shape, `{ activeCampaignId, editingSceneId }`:
+//   - resolveActive  → boot resolution, run exactly ONCE (behind app.js's
+//     `bootResolved` flag). Order: surviving Presented Scene's Campaign → valid
+//     hash route → first-Campaign fallback → Landing. (The "remembered" tier lands
+//     in a later slice; for now the fallback is simply the first Campaign.)
+//   - reconcileActive → the steady-state keep-valid pass, run on every snapshot.
+//     It NEVER scans into another Campaign: the Active Campaign is the whole world.
+//
+// `editingSceneId` is always constrained to belong to the Active Campaign or be
+// null; a null `activeCampaignId` is the Landing state (no Scene, ever).
+
+// The Campaign that owns a Scene id, or undefined. Scans the library — used only
+// for the Presented-Scene boot tier, where we genuinely don't yet know which
+// Campaign holds the survivor.
+function campaignOfScene(campaigns, sceneId) {
+  if (!sceneId) return undefined;
+  return campaigns.find((c) => c.scenes.some((s) => s.id === sceneId));
+}
+
+// The first Scene id of a Campaign, or null for an empty Campaign. An empty
+// Campaign is a legitimate active state (Landing is the *no Campaign* state, not
+// the *no Scene* state), so null here means "active, nothing open".
+function firstSceneOf(campaign) {
+  return campaign?.scenes[0]?.id ?? null;
+}
+
+// Boot-time resolution of the Active Campaign, run exactly once. Presented wins so
+// crash-recovery never flickers the Viewer; an explicit hash (deep link / menu
+// start URL) beats the implicit first-Campaign fallback; else Landing.
+//
+// @param {object} args
+// @param {Array<{id:string, scenes:Array<{id:string}>}>} args.campaigns
+// @param {string|null} args.presentedSceneId  the surviving server-side On-Air Scene
+// @param {{campaignId:string, sceneId:string|null}|null} args.route  parsed hash
+// @returns {{activeCampaignId:string|null, editingSceneId:string|null}}
+export function resolveActive({ campaigns, presentedSceneId, route }) {
+  const list = campaigns ?? [];
+
+  // 1. A surviving Presented Scene forces its own Campaign active — free
+  //    crash-recovery, players' view never interrupted.
+  const presenting = campaignOfScene(list, presentedSceneId);
+  if (presenting) {
+    return { activeCampaignId: presenting.id, editingSceneId: presentedSceneId };
+  }
+
+  // 2. A valid hash route — explicit intent beats the remembered/implicit tier.
+  if (route) {
+    const routed = list.find((c) => c.id === route.campaignId);
+    if (routed) {
+      const editingSceneId =
+        route.sceneId && routed.scenes.some((s) => s.id === route.sceneId)
+          ? route.sceneId
+          : firstSceneOf(routed);
+      return { activeCampaignId: routed.id, editingSceneId };
+    }
+  }
+
+  // 3. First-Campaign fallback (the "remembered" tier arrives in a later slice).
+  //    An empty first Campaign is still active, with no Scene open.
+  const first = list[0];
+  if (first) {
+    return { activeCampaignId: first.id, editingSceneId: firstSceneOf(first) };
+  }
+
+  // 4. Nothing to open — Landing.
+  return { activeCampaignId: null, editingSceneId: null };
+}
+
+// Steady-state reconciliation: keep `editingSceneId` valid *within* the Active
+// Campaign, and drop to Landing when the Active Campaign itself is gone. This is
+// the boot-once guarantee's other half — it runs on every snapshot echo and, with
+// a null `activeCampaignId`, deliberately stays on Landing rather than re-resuming
+// a Campaign (that would undo an intentional Close). It never scans other
+// Campaigns: the fallback is always the Active Campaign's own first Scene or null.
+//
+// @param {object} args
+// @param {Array<{id:string, scenes:Array<{id:string}>}>} args.campaigns
+// @param {string|null} args.activeCampaignId
+// @param {string|null} args.editingSceneId
+// @returns {{activeCampaignId:string|null, editingSceneId:string|null}}
+export function reconcileActive({ campaigns, activeCampaignId, editingSceneId }) {
+  const list = campaigns ?? [];
+
+  // Landing stays Landing — no scan for a Campaign to resume.
+  if (activeCampaignId == null) {
+    return { activeCampaignId: null, editingSceneId: null };
+  }
+
+  // The Active Campaign was deleted (or the last one went) → Landing.
+  const active = list.find((c) => c.id === activeCampaignId);
+  if (!active) {
+    return { activeCampaignId: null, editingSceneId: null };
+  }
+
+  // A Scene that still belongs to the Active Campaign is kept; anything missing or
+  // foreign-to-active falls back to the Active Campaign's first Scene, or null for
+  // an empty Campaign (which stays active).
+  if (editingSceneId && active.scenes.some((s) => s.id === editingSceneId)) {
+    return { activeCampaignId, editingSceneId };
+  }
+  return { activeCampaignId, editingSceneId: firstSceneOf(active) };
+}

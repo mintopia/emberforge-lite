@@ -1,7 +1,7 @@
 // DM View controller. The library is a pure function of server state: every
 // action sends a message and the resulting broadcast re-renders the panel, so
 // the client never keeps its own copy of the truth (ADR-0002). Only view-local
-// concerns (which campaigns are collapsed) live here.
+// concerns (which Campaign is active, which Scene is open) live here.
 
 import { connectSync } from './sync.js';
 import { startProgress, uploadWithProgress, downloadWithProgress } from './progress.js';
@@ -61,6 +61,7 @@ import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash, routeTargetScene } from './hashRoute.js';
+import { resolveActive, reconcileActive } from './activeCampaignState.js';
 import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
@@ -77,12 +78,27 @@ const promptModal = document.getElementById('prompt-modal');
 const importModal = document.getElementById('import-modal');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
-const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
+
+// The one Campaign the DM View currently has open — the Active Campaign (ADR-0018).
+// DM-View-local state, the same never-synced class as editingSceneId (ADR-0012):
+// never written to a Scene document, never sent to the server, held per window.
+// null is the Landing state (no Campaign open). It is NOT derived from
+// editingSceneId, because a freshly created or empty Campaign must be active with
+// no Scene open. The sidebar shows only this Campaign; every other Campaign is
+// reached through the app menu / Landing (later slices).
+let activeCampaignId = null;
 
 // The Scene the DM is looking at / editing in the DM View. This is deliberately
 // separate from state.presentedSceneId (what's On Air): switching Scenes in the
 // library only opens one for editing — a distinct "Put on air" presents it.
+// Constrained to belong to the Active Campaign or be null (reconcileActive).
 let editingSceneId = null;
+
+// Boot resolution (resolveActive) runs exactly ONCE, gated by this flag rather
+// than "editingSceneId === null" — Landing and empty Campaigns legitimately have
+// no Scene, and a later state echo must not re-run boot and undo an intentional
+// Close (ADR-0018).
+let bootResolved = false;
 
 // The DM's local pan/zoom of the stage — a pure view transform on the map, wholly
 // independent of the Camera (which frames the Viewer). Reset on Scene change.
@@ -516,20 +532,9 @@ const FOG_UNDO_MAX = 40;
 const sync = connectSync({
   onState(next) {
     state = next;
-    // On first load editingSceneId is null; if the URL carries a hash route,
-    // try to honour it before reconcileEditing picks its own fallback.
-    if (editingSceneId === null) {
-      const route = parseHash(window.location.hash);
-      if (route) {
-        const found = findScene(route.sceneId);
-        if (found) {
-          editingSceneId = route.sceneId;
-          // The hash resolved the Scene directly, so reconcileEditing will
-          // early-return and never restore — do it here for this first paint.
-          restoreViewState();
-        }
-      }
-    }
+    // Boot resolution (the Active Campaign, honouring a hash route) and
+    // steady-state reconciliation both live in reconcileEditing now, the first
+    // render phase — a single source, gated by bootResolved (ADR-0018).
     // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
     // that no longer match a live scene id every time the library arrives.
     pruneViewState(viewStore, allSceneIds());
@@ -757,24 +762,118 @@ function editingScene() {
   return editingSceneId ? findScene(editingSceneId) : null;
 }
 
-// Keep editingSceneId pointing at a Scene that still exists. On first load, or when
-// the edited Scene is deleted, fall back to the Presented Scene, else the first
-// Scene in the library. A change of target resets the pan/zoom to a fresh fit.
+// The Active Campaign object (ADR-0018), or null on Landing. Mirrors editingScene():
+// a live lookup against server state, never a cached copy.
+function activeCampaign() {
+  return activeCampaignId ? state.campaigns.find((c) => c.id === activeCampaignId) ?? null : null;
+}
+
+// The Active Campaign's first Scene id, or null (empty Campaign, or Landing) — the
+// default open target when activating a Campaign.
+function firstSceneOfCampaign(campaignId) {
+  if (campaignId == null) return null;
+  const camp = state.campaigns.find((c) => c.id === campaignId);
+  return camp?.scenes[0]?.id ?? null;
+}
+
+// Make the hash a faithful mirror of active state (ADR-0018): #/campaign/<id>
+// [/scene/<id>] for an Active Campaign, #/ for Landing. replaceState (not push) —
+// this is canonicalization, not navigation — and it never fires hashchange/
+// popstate, so it can't re-enter applyRoute. Guarded so an already-canonical hash
+// doesn't churn history.
+function canonicalizeHash() {
+  const hash = activeCampaignId ? formatHash(activeCampaignId, editingSceneId) : '#/';
+  if (window.location.hash !== hash) {
+    history.replaceState(history.state, '', hash);
+  }
+}
+
+// The first render phase. On the very first render it resolves the Active Campaign
+// exactly once (resolveActive: Presented Scene's Campaign → hash route → first
+// Campaign → Landing), gated by bootResolved so a later state echo can't re-run
+// boot and undo a Close. Every render after that reconciles the live fields
+// (reconcileActive: keep editingSceneId valid *within* the Active Campaign; drop
+// to Landing when the Campaign is gone — never scanning another Campaign). A change
+// of Scene resets the pan/zoom to a fresh fit; the hash is re-canonicalized each
+// pass so it always mirrors active state.
 function reconcileEditing() {
-  if (editingSceneId && findScene(editingSceneId)) return;
-  const fallback =
-    (state.presentedSceneId && findScene(state.presentedSceneId) && state.presentedSceneId) ||
-    state.campaigns.find((c) => c.scenes.length)?.scenes[0]?.id ||
-    null;
-  editingSceneId = fallback;
+  const beforeScene = editingSceneId;
+  let next;
+  if (!bootResolved) {
+    bootResolved = true;
+    next = resolveActive({
+      campaigns: state.campaigns,
+      presentedSceneId: state.presentedSceneId,
+      route: parseHash(window.location.hash),
+    });
+  } else {
+    next = reconcileActive({ campaigns: state.campaigns, activeCampaignId, editingSceneId });
+  }
+  activeCampaignId = next.activeCampaignId;
+  if (next.editingSceneId !== beforeScene) {
+    editingSceneId = next.editingSceneId;
+    resetView();
+    restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  }
+  canonicalizeHash();
+}
+
+// Drop any in-flight pointer gesture without applying it — the teardown a Campaign
+// switch performs so a fog/measure/wall/drag stroke half-drawn on the Scene being
+// left can't finish on the one being entered. Defensive: the switch entry points
+// (menu Close, Landing/recent click, a foreign Scene row) don't run mid-gesture,
+// but activateCampaign is the one primitive every leave routes through.
+function cancelGestures() {
+  camDrag = null;
+  objDrag = null;
+  fogDrag = null;
+  measureDrag = null;
+  measureMove = null;
+  panDrag = null;
+  marquee = null;
+  rotDrag = null;
+  textDrag = null;
+  drawDrag = null;
+  lightDrag = null;
+  wallEdit = null;
+  tokenDrag = null;
+}
+
+// The single primitive every Campaign-open / Close path routes through (ADR-0018):
+// a switch to another Campaign, opening a foreign Scene, and Close (activateCampaign
+// (null)). It performs the same view-local teardown the Scene-switch path does,
+// sets the live active/editing fields, resets/restores the view, and canonicalizes
+// the hash so it always mirrors active state.
+//
+// NOTE (walking skeleton, issue #90): present-stop-on-leave, offline safety, and
+// cross-launch persistence are separate slices — this may leave a dangling Present
+// on Close, which the invariant slice completes.
+function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(nextCampaignId)) {
+  commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
+  commitTokenLabel(true); // and an open Token label edit belongs to its Scene
+  clearSelection();
+  activeTool = 'select'; // land on the neutral Select tool
+  drawPass = null; // a drawing pass belongs to the Scene it was drawn on
+  cancelGestures(); // no half-drawn gesture bleeds across the switch
+  activeCampaignId = nextCampaignId;
+  editingSceneId = targetSceneId;
   resetView();
-  restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  restoreViewState(); // remembered chrome for the newly-opened Scene (or defaults)
+  canonicalizeHash();
+  render(); // render's reconcileEditing constrains a foreign target to the Campaign
 }
 
 // Open a Scene for editing in the DM View (view-local; sends nothing). Presenting
-// it is a separate, explicit action.
+// it is a separate, explicit action. A Scene in *another* Campaign switches the
+// Active Campaign through activateCampaign; a Scene within the Active Campaign is a
+// plain in-Campaign switch (never touches the Active Campaign, pushes history).
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
+  const found = findScene(sceneId);
+  if (found && found.campaign.id !== activeCampaignId) {
+    activateCampaign(found.campaign.id, sceneId);
+    return;
+  }
   commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
   commitTokenLabel(true); // and an open Token label edit belongs to its Scene
   drawPass = null; // a drawing pass belongs to the Scene it was drawn on
@@ -784,7 +883,6 @@ function openForEditing(sceneId) {
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
   // Push a history entry so back/forward walk the DM's scene-switch history.
-  const found = findScene(sceneId);
   if (found) {
     history.pushState({ sceneId }, '', formatHash(found.campaign.id, sceneId));
   }
@@ -1804,21 +1902,58 @@ function renderStage() {
   }
 }
 
+// The sidebar shows only the Active Campaign (ADR-0018); every other Campaign is
+// reached through the app menu / the Landing Recent list, never a sidebar switcher.
+// With no Active Campaign (null → Landing) it renders the Landing panel instead.
 function renderLibrary() {
-  if (state.campaigns.length === 0) {
-    libraryEl.innerHTML = `<p class="empty">No campaigns yet. Use <b>+</b> above to create one.</p>`;
+  const active = activeCampaign();
+  if (!active) {
+    libraryEl.innerHTML = renderLanding();
     return;
   }
-
-  libraryEl.innerHTML = state.campaigns.map(renderCampaign).join('');
+  libraryEl.innerHTML = renderCampaign(active);
   wireDragAndDrop();
 }
 
+// The Landing panel (ADR-0018): the neutral state with no Campaign open. New /
+// Import reuse the existing header actions (the delegated handler clicks the header
+// buttons — the ADR-0016 menu-bridge idiom); the Recent list reopens an existing
+// Campaign by activating it. (Cross-launch "recently opened" ordering is a later
+// slice; for now this simply lists the library so every Campaign stays reachable
+// once the sidebar shows only the active one.)
+function renderLanding() {
+  const others = [...state.campaigns].sort((a, b) => a.name.localeCompare(b.name));
+  const recent = others.length
+    ? `<ul class="landing-recent" role="list">
+         ${others
+           .map(
+             (c) => `<li>
+             <button type="button" class="landing-recent-item" data-action="open-campaign" data-id="${c.id}">
+               <span class="landing-recent-name">${esc(c.name)}</span>
+               <span class="count">${c.scenes.length}</span>
+             </button>
+           </li>`,
+           )
+           .join('')}
+       </ul>`
+    : `<p class="empty">No campaigns yet.</p>`;
+  return `
+    <div class="landing">
+      <h3 class="landing-title">No campaign open</h3>
+      <p class="landing-hint">Create a new Campaign or open an existing one to start.</p>
+      <div class="landing-actions">
+        <button type="button" class="btn" data-action="new-campaign">+ New campaign</button>
+        <button type="button" class="btn btn--ghost" data-action="import-campaign">Import…</button>
+      </div>
+      <h4 class="landing-subhead">Recent campaigns</h4>
+      ${recent}
+    </div>`;
+}
+
 function renderCampaign(campaign) {
-  const open = collapsed.has(campaign.id) ? '' : ' open';
   const scenes = campaign.scenes.map((s) => renderScene(s, campaign)).join('');
   return `
-    <details class="campaign"${open} draggable="true" data-campaign="${campaign.id}">
+    <details class="campaign" open draggable="true" data-campaign="${campaign.id}">
       <summary>
         <span class="caret">▸</span>
         <span class="campaign-name">${esc(campaign.name)}</span>
@@ -4655,6 +4790,19 @@ libraryEl.addEventListener('click', async (e) => {
     case 'edit':
       openForEditing(id);
       break;
+    // Landing affordances (ADR-0018). New / Import reuse the header actions by
+    // clicking the header buttons — the same DOM controls the menu bridge drives
+    // (ADR-0016) — so their flows are never duplicated. Open reopens a Campaign by
+    // activating it, the one switch primitive every open routes through.
+    case 'new-campaign':
+      document.querySelector('.panel-head [data-action="new-campaign"]')?.click();
+      break;
+    case 'import-campaign':
+      document.querySelector('.panel-head [data-action="import-campaign"]')?.click();
+      break;
+    case 'open-campaign':
+      activateCampaign(id);
+      break;
     case 'new-scene': {
       const name = await promptDialog({
         title: 'New scene',
@@ -4757,14 +4905,9 @@ libraryEl.addEventListener('click', (e) => {
   if (e.target.closest('summary .row-actions')) e.preventDefault();
 });
 
-// Remember which campaigns the DM folds shut so a re-render doesn't reopen them.
-libraryEl.addEventListener('toggle', (e) => {
-  const details = e.target;
-  if (!details.matches?.('.campaign')) return;
-  const id = details.dataset.campaign;
-  if (details.open) collapsed.delete(id);
-  else collapsed.add(id);
-}, true);
+// The library-level per-Campaign collapse state is retired (ADR-0018): the sidebar
+// shows one Campaign now, so there is nothing to fold between — it always renders
+// expanded (<details open>).
 
 document.querySelector('[data-action="new-campaign"]').addEventListener('click', async () => {
   const name = await promptDialog({
@@ -8596,23 +8739,24 @@ function paintWallObject(id, w) {
   }
 }
 
-// The single hash-route application path (ADR-0018, issue #89). The browser has
-// already updated location.hash, so we read the target from it and switch Scenes
-// without pushing another history entry. A Scene-less Campaign route resolves to
-// that Campaign's first Scene; Landing / stale / unknown ids fall through to the
-// existing reconcileEditing behaviour on the next render.
+// The single hash-route application path (ADR-0018, issue #89/#90). The browser
+// has already updated location.hash, so we read the target from it and sync active
+// state through activateCampaign — the one primitive every switch routes through —
+// without pushing another history entry (canonicalizeHash replaceStates the
+// canonical form). A Scene-less Campaign route resolves to that Campaign's first
+// Scene (routeTargetScene); the Landing hash Closes to Landing; an unknown Campaign
+// id falls through to reconcileEditing on the next render.
 function applyRoute(route) {
+  if (!route) {
+    // Back/forward (or a menu nav) to the Landing hash → Close to Landing.
+    if (activeCampaignId !== null) activateCampaign(null);
+    return;
+  }
+  const campaign = state.campaigns.find((c) => c.id === route.campaignId);
+  if (!campaign) return; // unknown Campaign — reconcileEditing owns the fallback
   const sceneId = routeTargetScene(route, state.campaigns);
-  if (!sceneId) return; // Landing, empty Campaign, or stale id — reconcileEditing owns the fallback
-  if (editingSceneId === sceneId) return;
-  commitTextEdit();
-  drawPass = null;
-  editingSceneId = sceneId;
-  clearSelection();
-  activeTool = 'select';
-  resetView();
-  restoreViewState(); // remembered chrome for the Scene we navigated to (ticket 08)
-  render();
+  if (campaign.id === activeCampaignId && sceneId === editingSceneId) return;
+  activateCampaign(campaign.id, sceneId);
 }
 
 // Wire applyRoute to BOTH events the route can change under: back/forward fires
