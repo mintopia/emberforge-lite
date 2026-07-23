@@ -21,6 +21,7 @@ import {
   tileRenderRect,
   tilesInRect,
   selectLevel,
+  selectLevelSticky,
   backgroundThumbnailTile,
 } from '../public/tile-geometry.js';
 
@@ -225,6 +226,41 @@ test('selectLevel clamps to the coarsest available Level when zoomed far out', (
   // it clamps to the last Level.
   const last = levelCount(WIDE) - 1;
   assert.equal(selectLevel(WIDE, 1e-6, 1e-6), last);
+});
+
+// --- selectLevelSticky: hysteresis that stops a hovering zoom from flip-flopping
+
+test('selectLevelSticky with no previous Level matches bare selectLevel', () => {
+  // The first cull has nothing to be sticky about.
+  assert.equal(selectLevelSticky(SQUARE, 0.5, 0.5, null), selectLevel(SQUARE, 0.5, 0.5));
+  assert.equal(selectLevelSticky(SQUARE, 0.75, 0.75, null), selectLevel(SQUARE, 0.75, 0.75));
+});
+
+test('selectLevelSticky holds the previous Level inside the deadband', () => {
+  // SQUARE's Level 0/1 boundary is density 0.5. Sitting on Level 1, a nudge to 0.55
+  // (which bare selectLevel would answer 0) is inside the 20% deadband — stay on 1.
+  assert.equal(selectLevel(SQUARE, 0.55, 0.55), 0); // bare would flip
+  assert.equal(selectLevelSticky(SQUARE, 0.55, 0.55, 1), 1); // sticky holds
+  // Symmetrically, sitting on Level 0, a nudge to 0.45 stays on 0.
+  assert.equal(selectLevel(SQUARE, 0.45, 0.45), 1); // bare would flip
+  assert.equal(selectLevelSticky(SQUARE, 0.45, 0.45, 0), 0); // sticky holds
+});
+
+test('selectLevelSticky commits the change once the density clears the deadband', () => {
+  // Zoom in decisively (density well past 0.5 + margin): Level 1 → 0.
+  assert.equal(selectLevelSticky(SQUARE, 0.7, 0.7, 1), 0);
+  // Zoom out decisively (density well below 0.5 − margin): Level 0 → 1.
+  assert.equal(selectLevelSticky(SQUARE, 0.38, 0.38, 0), 1);
+});
+
+test('selectLevelSticky does not oscillate while the zoom hovers on a boundary', () => {
+  // A slow zoom parked around the 0.5 boundary must never flip Level — that flip is
+  // the flicker. Track the chosen Level frame to frame across a hovering sweep.
+  let level = selectLevel(SQUARE, 0.5, 0.5); // start where bare selection lands (1)
+  for (const d of [0.5, 0.52, 0.48, 0.55, 0.45, 0.51, 0.49, 0.53, 0.47]) {
+    level = selectLevelSticky(SQUARE, d, d, level);
+    assert.equal(level, 1, `hovering density ${d} must not swap the Tile set`);
+  }
 });
 
 // --- Culling: the Tiles intersecting a visible Scene-Space rect ---------------

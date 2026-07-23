@@ -68,7 +68,13 @@ import {
   pendingStopApplies,
   activationForTarget,
 } from './activeCampaignState.js';
-import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
+import {
+  selectLevelSticky,
+  levelCount,
+  tilesInRect,
+  tileRenderRect,
+  backgroundThumbnailTile,
+} from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 import { loadRememberedActive, saveRememberedActive, pruneRememberedActive } from './activeCampaignStore.js';
 
@@ -1099,11 +1105,15 @@ function bgThumbUrl(campaignId, sceneId, background) {
 
 // The empty Tile layer for the background: a Scene-Space SVG (identical framing
 // to the grid and Overlay layers, so Scene-Space coordinates stay exact for
-// free) with two groups — a coarse `L+1` fallback painted underneath and the
-// display-matched detail Level on top. Both are filled and re-culled by
-// cullBackgroundTiles(); the whole-image <img> path is gone (ADR-0017). A
-// pre-tiling background (no descriptor yet) renders an empty layer rather than
-// decoding the whole map.
+// free) with three stacked groups, painted bottom-to-top:
+//   - base:     the single coarsest Tile (whole map in one small image), ALWAYS
+//               present — once decoded it never swaps, so a Level change can never
+//               flash the background blank (ADR-0017 flicker fix);
+//   - fallback: the `L+1` Level, a sharper-than-base cover under the detail;
+//   - detail:   the display-matched Level on top.
+// All three are filled and re-culled by cullBackgroundTiles(); the whole-image
+// <img> path is gone (ADR-0017). A pre-tiling background (no descriptor yet)
+// renders an empty layer rather than decoding the whole map.
 function backgroundTileLayer(scene) {
   const bg = scene.background;
   // `width`/`height` are the native pixel size: as an in-flow replaced element the
@@ -1113,6 +1123,7 @@ function backgroundTileLayer(scene) {
   // <image> Tiles land at their Scene-Space render rects.
   return `
     <svg class="tiles-layer" data-tiles width="${bg.w}" height="${bg.h}" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none" aria-hidden="true">
+      <g data-tiles-base></g>
       <g data-tiles-fallback></g>
       <g data-tiles-detail></g>
     </svg>`;
@@ -1178,9 +1189,11 @@ function cullBackgroundTiles() {
   const bg = scene?.background;
   const svg = stageEl.querySelector('[data-tiles]');
   if (!svg) return;
+  const baseGroup = svg.querySelector('[data-tiles-base]');
   const fallbackGroup = svg.querySelector('[data-tiles-fallback]');
   const detailGroup = svg.querySelector('[data-tiles-detail]');
   if (!bg?.tiles) {
+    reconcileTiles(baseGroup, [], '', '', '');
     reconcileTiles(fallbackGroup, [], '', '', '');
     reconcileTiles(detailGroup, [], '', '', '');
     return;
@@ -1189,6 +1202,7 @@ function cullBackgroundTiles() {
   const native = { w: bg.w, h: bg.h };
   const rect = visibleSceneRect(bg);
   if (!rect) {
+    reconcileTiles(baseGroup, [], campaignId, scene.id, bg.tiles.baseId);
     reconcileTiles(fallbackGroup, [], campaignId, scene.id, bg.tiles.baseId);
     reconcileTiles(detailGroup, [], campaignId, scene.id, bg.tiles.baseId);
     return;
@@ -1200,13 +1214,25 @@ function cullBackgroundTiles() {
   // decodes roughly one screen of pixels without looking soft.
   const xDensity = cr ? (cr.width / bg.w) * dpr : 1;
   const yDensity = cr ? (cr.height / bg.h) * dpr : 1;
-  const level = selectLevel(native, xDensity, yDensity);
+  // Hysteresis on the detail Level, remembering the Level chosen last frame on the
+  // SVG itself (so it resets naturally when the stage rebuilds for a new Scene).
+  // A slow zoom parked on a Level boundary must not flip every frame — each flip
+  // swaps the whole detail set and is exactly the flicker we're killing.
+  const prevLevel = svg.dataset.level === undefined ? null : Number.parseInt(svg.dataset.level, 10);
+  const level = selectLevelSticky(native, xDensity, yDensity, Number.isNaN(prevLevel) ? null : prevLevel);
+  svg.dataset.level = String(level);
   const fallbackLevel = Math.min(level + 1, maxLevel);
+  // The always-on coarse base: the single coarsest Tile covers the whole map, so
+  // even mid-swap (detail + fallback both changing Level) there is never a blank
+  // frame. It's keyed on maxLevel and so is never removed by a Level change —
+  // decoded once, it stays put underneath everything.
+  const base = [{ level: maxLevel, col: 0, row: 0, rect: tileRenderRect(native, maxLevel, 0, 0) }];
   const detail = tilesInRect(native, level, rect).map((t) => ({ ...t, level }));
   const fallback =
     fallbackLevel !== level
       ? tilesInRect(native, fallbackLevel, rect).map((t) => ({ ...t, level: fallbackLevel }))
       : [];
+  reconcileTiles(baseGroup, base, campaignId, scene.id, bg.tiles.baseId);
   reconcileTiles(fallbackGroup, fallback, campaignId, scene.id, bg.tiles.baseId);
   reconcileTiles(detailGroup, detail, campaignId, scene.id, bg.tiles.baseId);
 }

@@ -178,6 +178,31 @@ export function selectLevel(native, xDensity, yDensity) {
   return selected;
 }
 
+// Level selection with hysteresis — the anti-flicker guard for a live pan/zoom
+// (ADR-0017). A slow zoom parked right on the boundary between two adjacent Levels
+// makes bare selectLevel oscillate every frame, and each flip swaps the whole Tile
+// set and flashes the background. Given the Level chosen last frame (`prevLevel`,
+// null on the first cull), keep it until the density moves a clear `margin` past
+// the boundary in the direction of travel; only then commit the freshly-ideal
+// Level. `margin` is a fraction of density (0.2 = 20%) — a deadband that sits
+// comfortably inside the 2x gap between adjacent Levels, so it never lags a real
+// zoom yet swallows the jitter of a hovering one.
+export function selectLevelSticky(native, xDensity, yDensity, prevLevel, margin = 0.2) {
+  const ideal = selectLevel(native, xDensity, yDensity);
+  if (prevLevel == null || ideal === prevLevel) return ideal;
+  // Re-test one deadband away, in the direction of the proposed change: if the
+  // choice still holds after backing the density off by `margin`, the crossing is
+  // decisive; otherwise we're inside the deadband, so stay on prevLevel.
+  if (ideal < prevLevel) {
+    // proposing a finer (higher-index→lower) Level: confirm at a lower density
+    const decisive = selectLevel(native, xDensity / (1 + margin), yDensity / (1 + margin));
+    return decisive < prevLevel ? ideal : prevLevel;
+  }
+  // proposing a coarser Level: confirm at a higher density
+  const decisive = selectLevel(native, xDensity * (1 + margin), yDensity * (1 + margin));
+  return decisive > prevLevel ? ideal : prevLevel;
+}
+
 // The single Tile that previews a whole background as a thumbnail (ADR-0017,
 // issue #86): the coarsest Pyramid Level — the one whose whole background fits a
 // single Tile — at col 0, row 0. Rendering a Scene's library-row and header
