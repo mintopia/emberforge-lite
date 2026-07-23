@@ -13,6 +13,7 @@ import { app, screen } from 'electron';
 import { bootServer, serverUrl, createShutdown } from './lifecycle.js';
 import { createDmWindow, focusDmWindow } from './windows.js';
 import { installViewerInterception } from './viewer.js';
+import { installAppMenu } from './app-menu.js';
 import { createSettings } from './settings.js';
 
 // The booted server handle ({ server, store, port, flush, close }), captured for
@@ -33,18 +34,24 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     serverHandle = await bootServer({ electronApp: app });
-    const dmWindow = createDmWindow(serverUrl(serverHandle));
+
+    // One shared desktop settings store: the Viewer's last-used monitor (#72),
+    // the DM window's bounds, and the recent-campaigns list (#73) all live here.
+    const settings = createSettings(app.getPath('userData'));
+    const viewerUrl = `${serverUrl(serverHandle)}viewer.html`;
+
+    // Restore the DM window to its last bounds, clamped to a currently-available
+    // display (#73 — never off-screen), and save them on move/resize/close.
+    const dmWindow = createDmWindow(serverUrl(serverHandle), { settings, screen });
 
     // The in-app "Open Viewer" control calls window.open('viewer.html', …); we
     // deny that popup and open the native Viewer window instead (#72), so the web
-    // client is unchanged. The picker's last-used-monitor memory persists in the
-    // shared desktop settings store (also reused by #73).
-    const settings = createSettings(app.getPath('userData'));
-    installViewerInterception(dmWindow, {
-      viewerUrl: `${serverUrl(serverHandle)}viewer.html`,
-      screen,
-      settings,
-    });
+    // client is unchanged.
+    installViewerInterception(dmWindow, { viewerUrl, screen, settings });
+
+    // The native app menu (#73): shortcuts, Viewer commands, About, and the
+    // Recent Campaigns list, kept current as the DM navigates.
+    installAppMenu({ dmWindow, store: serverHandle.store, settings, viewerUrl, screen });
   }).catch((err) => {
     // The server couldn't start (a port bind or disk failure): there is nothing
     // for the app to show, so surface it and quit rather than hang windowless.

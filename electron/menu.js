@@ -1,0 +1,128 @@
+// The native application menu (issue #73), built as a PURE function of its
+// inputs so the whole template is unit-testable without an `electron` runtime.
+// main.js passes the real command callbacks and the current recents, calls this,
+// and hands the result to `Menu.buildFromTemplate` / `Menu.setApplicationMenu`.
+//
+// `commands` is a named indirection — an object of zero-arg callbacks the menu
+// items invoke. Keeping the menu's knowledge of "what New/Export/Import do" down
+// to a name means #74 can repoint `exportCampaign` / `importCampaign` at native
+// dialogs by swapping those callbacks, with no change here. The command names:
+//
+//   newCampaign, exportCampaign, importCampaign  — bridge to the web app's
+//       header/row controls (main.js drives the DOM via the DM webContents).
+//   openViewer, moveViewerDisplay, toggleViewerFullscreen — the native Viewer
+//       actions from windows.js / viewer.js (#72).
+//   openRecent(id) — navigate the DM window to a recent campaign; the only
+//       command that takes an argument (the chosen campaign id).
+//   about — show the About panel.
+//
+// `recentCampaigns` is the pruned { id, name } list (recents.js); it becomes the
+// Recent Campaigns submenu. `platform` is process.platform — on darwin the app
+// gets the conventional app-name menu (About/Quit live there, not under File).
+
+// The Recent Campaigns submenu items — one per recent, newest first, each
+// navigating to its campaign; a disabled placeholder when the list is empty so
+// the submenu is never a dead blank. Accelerators aren't assigned per-item (the
+// list is dynamic); the top-level menu carries the shortcuts that matter.
+function recentItems(recentCampaigns, commands) {
+  const list = Array.isArray(recentCampaigns) ? recentCampaigns : [];
+  if (list.length === 0) {
+    return [{ label: 'No recent campaigns', enabled: false }];
+  }
+  return list.map((r) => ({
+    label: r.name || 'Untitled campaign',
+    click: () => commands.openRecent(r.id),
+  }));
+}
+
+// Build the application menu template — a plain array of role/label descriptors
+// in the exact shape Menu.buildFromTemplate accepts. Pure: no `electron`, no
+// side effects; the click handlers close over the injected `commands`.
+export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {} } = {}) {
+  const isMac = platform === 'darwin';
+  const template = [];
+
+  // The macOS app-name menu: the conventional home for About and Quit on darwin
+  // (they do NOT belong under File there). Other platforms fold About into Help
+  // and Quit into File, below.
+  if (isMac) {
+    template.push({
+      role: 'appMenu',
+      submenu: [
+        { label: 'About EmberForge Lite', click: () => commands.about() },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    });
+  }
+
+  // File: the campaign actions (New / Export / Import) plus Quit off-mac. Each
+  // carries an accelerator; CmdOrCtrl maps to ⌘ on mac and Ctrl elsewhere.
+  const fileSubmenu = [
+    { label: 'New Campaign', accelerator: 'CmdOrCtrl+N', click: () => commands.newCampaign() },
+    { type: 'separator' },
+    { label: 'Export Campaign…', accelerator: 'CmdOrCtrl+E', click: () => commands.exportCampaign() },
+    { label: 'Import Campaign…', accelerator: 'CmdOrCtrl+I', click: () => commands.importCampaign() },
+    { type: 'separator' },
+    { label: 'Recent Campaigns', submenu: recentItems(recentCampaigns, commands) },
+  ];
+  if (!isMac) {
+    fileSubmenu.push({ type: 'separator' }, { role: 'quit' });
+  }
+  template.push({ label: '&File', role: 'fileMenu', submenu: fileSubmenu });
+
+  // Edit: standard roles so the OS wires copy/paste/undo for the DM's text
+  // inputs (rename dialogs, Text objects) for free.
+  template.push({
+    label: '&Edit',
+    role: 'editMenu',
+    submenu: [
+      { role: 'undo' },
+      { role: 'redo' },
+      { type: 'separator' },
+      { role: 'cut' },
+      { role: 'copy' },
+      { role: 'paste' },
+      { role: 'selectAll' },
+    ],
+  });
+
+  // Viewer: the native Viewer actions (#72's window/viewer modules). Open, move
+  // to another display (a no-op with one monitor; the callback guards that), and
+  // toggle fullscreen — each with an accelerator.
+  template.push({
+    label: '&Viewer',
+    submenu: [
+      { label: 'Open Viewer', accelerator: 'CmdOrCtrl+Shift+V', click: () => commands.openViewer() },
+      {
+        label: 'Move Viewer to Another Display',
+        accelerator: 'CmdOrCtrl+Shift+M',
+        click: () => commands.moveViewerDisplay(),
+      },
+      {
+        label: 'Toggle Viewer Fullscreen',
+        accelerator: 'CmdOrCtrl+Shift+F',
+        click: () => commands.toggleViewerFullscreen(),
+      },
+    ],
+  });
+
+  // Window: standard minimise/zoom/close roles (macOS also gets the window list).
+  template.push({ role: 'windowMenu' });
+
+  // Help: About lives here off-mac (on mac it's in the app menu above). Keep the
+  // command wired through the same `about` indirection.
+  const helpSubmenu = [];
+  if (!isMac) {
+    helpSubmenu.push({ label: 'About EmberForge Lite', click: () => commands.about() });
+  }
+  template.push({ label: '&Help', role: 'help', submenu: helpSubmenu });
+
+  return template;
+}

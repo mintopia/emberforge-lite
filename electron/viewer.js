@@ -21,11 +21,12 @@ import { dirname, join } from 'node:path';
 import {
   viewerOpenPlan,
   rememberedIdentity,
+  resolveRemembered,
   preselectIndex,
   isViewerUrl,
   displayForRenderer,
 } from './displays.js';
-import { createViewerWindow } from './windows.js';
+import { createViewerWindow, getViewerWindow, moveViewerToDisplay } from './windows.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PICKER_HTML = join(__dirname, 'viewer-picker.html');
@@ -151,6 +152,22 @@ export async function openViewer({ viewerUrl, screen, settings }) {
 
   settings.set(SETTINGS_KEY, rememberedIdentity(chosen));
   createViewerWindow({ url: viewerUrl, display: chosen });
+}
+
+// Move an already-open Viewer to another monitor (#73's menu: "Move Viewer to
+// Another Display"). Reuses the same picker the open flow shows so the DM chooses
+// which screen, then repositions and re-fullscreens the existing window there
+// (windows.js). A no-op when there's no Viewer open or fewer than two displays —
+// there is nowhere else to move it — and the choice is remembered like an open.
+export async function moveViewer({ screen, settings }) {
+  if (!getViewerWindow()) return; // nothing open to move
+  const displays = screen.getAllDisplays();
+  if (displays.length < 2) return; // only one screen: nowhere to move
+  const remembered = settings.get(SETTINGS_KEY, null);
+  const chosen = await pickDisplay(displays, resolveRemembered(displays, remembered) ? remembered : null);
+  if (!chosen) return; // DM cancelled
+  settings.set(SETTINGS_KEY, rememberedIdentity(chosen));
+  moveViewerToDisplay(chosen);
 }
 
 // Install the interception on the DM window: deny the Viewer popup and run the

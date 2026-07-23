@@ -10,9 +10,17 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import { createDisplaySleepGuard } from './sleep-guard.js';
+import { restoreBounds, DEFAULT_WIDTH, DEFAULT_HEIGHT } from './window-bounds.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PRELOAD = join(__dirname, 'preload.js');
+
+// The settings key the DM window's bounds persist under (#73). Its own key,
+// distinct from #72's viewer.lastDisplay.
+const DM_BOUNDS_KEY = 'dmWindow.bounds';
+
+// Coalesce the flurry of move/resize events a single drag emits into one write.
+const BOUNDS_SAVE_DEBOUNCE_MS = 400;
 
 // The one DM View window. Held at module scope so `second-instance` can focus
 // the running app rather than spawn a second one.
@@ -35,14 +43,40 @@ export function getViewerWindow() {
   return viewerWindow;
 }
 
+// Capture the DM window's current bounds + maximized state for persistence
+// (#73). When maximized, `getBounds()` returns the maximized rect; the pre-
+// maximize rect (what un-maximize restores to) is `getNormalBounds()`, so we
+// save that as the geometry and the flag separately. restoreBounds re-clamps it
+// on the next launch.
+function boundsSnapshot(win) {
+  const isMaximized = win.isMaximized();
+  const rect = isMaximized ? win.getNormalBounds() : win.getBounds();
+  return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, isMaximized };
+}
+
 // Create the DM View window and point it at the loopback server's `/` route
 // (index.html — the DM app). The renderer is locked down per ADR-0016:
 // contextIsolation on, nodeIntegration off, everything the page needs crosses
 // the preload bridge.
-export function createDmWindow(url) {
+//
+// `settings` + `screen` (#73) drive window-bounds memory: the saved rect is
+// clamped to a currently-available display on open (restoreBounds — off-screen or
+// missing falls back to a centred default), and the current bounds are saved,
+// debounced, on move/resize and on close. When the saved state was maximized we
+// restore the pre-maximize rect and then maximize on top of it, so un-maximizing
+// lands where the DM last had the floating window.
+export function createDmWindow(url, { settings = null, screen = null } = {}) {
+  const saved = settings ? settings.get(DM_BOUNDS_KEY, null) : null;
+  const displays = screen ? screen.getAllDisplays() : [];
+  const restored = settings
+    ? restoreBounds(saved, displays)
+    : { x: undefined, y: undefined, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, isMaximized: false };
+
   dmWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
+    x: restored.x,
+    y: restored.y,
+    width: restored.width,
+    height: restored.height,
     show: false, // reveal once painted, so there's no white flash on load
     webPreferences: {
       preload: PRELOAD,
@@ -52,7 +86,33 @@ export function createDmWindow(url) {
     },
   });
 
+  if (restored.isMaximized) dmWindow.maximize();
+
   dmWindow.once('ready-to-show', () => dmWindow.show());
+
+  // Persist bounds on move/resize (debounced — one drag fires many events) and
+  // on the maximize/unmaximize toggles. The close save is synchronous (settings
+  // writes are), so the final geometry lands even as the window tears down.
+  if (settings) {
+    let saveTimer = null;
+    const saveBounds = () => {
+      if (!dmWindow || dmWindow.isDestroyed()) return;
+      settings.set(DM_BOUNDS_KEY, boundsSnapshot(dmWindow));
+    };
+    const scheduleSave = () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveBounds, BOUNDS_SAVE_DEBOUNCE_MS);
+    };
+    dmWindow.on('move', scheduleSave);
+    dmWindow.on('resize', scheduleSave);
+    dmWindow.on('maximize', saveBounds);
+    dmWindow.on('unmaximize', saveBounds);
+    dmWindow.on('close', () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveBounds();
+    });
+  }
+
   dmWindow.on('closed', () => {
     dmWindow = null;
   });
