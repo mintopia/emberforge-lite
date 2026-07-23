@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 
-import { createServer } from '../server/index.js';
+import { createServer, startServer } from '../server/index.js';
 import { Store } from '../server/store.js';
 import { createPersistence, createAssetStore } from '../server/persistence.js';
 
@@ -838,5 +838,62 @@ test('replacing a background retires the old fog mask file', async () => {
     assert.equal((await fetch(`${ctx.base}/assets/c/s1/${first}`)).status, 404, 'old mask gone');
   } finally {
     await ctx.cleanup();
+  }
+});
+
+// --- startServer integration -------------------------------------------------
+//
+// Verifies the programmatic boot seam used by Electron (issue #71): a real
+// data directory is created on disk, startServer boots against it, a client
+// can reach /, a state change persists to library.json, and close() flushes
+// and tears down cleanly.
+
+test('startServer: binds an ephemeral port, serves /, persists state, close flushes', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'ef-startserver-'));
+  let handle;
+  try {
+    handle = await startServer({ host: '127.0.0.1', dataDir, port: 0 });
+
+    assert.ok(handle.port > 0, 'bound to a real port');
+    assert.ok(handle.server, 'server handle present');
+    assert.ok(handle.store, 'store handle present');
+    assert.equal(typeof handle.flush, 'function', 'flush is a function');
+    assert.equal(typeof handle.close, 'function', 'close is a function');
+
+    // The HTTP server must respond to a static request.
+    const res = await fetch(`http://127.0.0.1:${handle.port}/`);
+    assert.equal(res.status, 200, 'GET / returns 200');
+
+    // A state-mutating WS message should land on disk after close() flushes.
+    // Use the buffering Client helper so the initial state frame can't race the
+    // `next()` calls — the same pattern every other test in this file uses.
+    const wsClient = new Client(`ws://127.0.0.1:${handle.port}/ws`);
+    await new Promise((resolve, reject) => {
+      wsClient.ws.once('open', resolve);
+      wsClient.ws.once('error', reject);
+    });
+
+    // Consume the initial state frame then create a campaign.
+    await wsClient.next();
+    wsClient.send({ type: 'campaign/create', name: 'Prefactor Test' });
+    // Wait for the echoed state broadcast confirming the mutation landed.
+    const broadcast = await wsClient.next();
+    assert.equal(broadcast.type, 'state');
+    wsClient.close();
+
+    // close() must flush the debounced save before tearing down.
+    await handle.close();
+    handle = null;
+
+    // The library.json must now record the new campaign.
+    const raw = await readFile(join(dataDir, 'library.json'), 'utf8');
+    const library = JSON.parse(raw);
+    assert.ok(
+      library.campaigns.some((c) => c.name === 'Prefactor Test'),
+      'persisted campaign found in library.json',
+    );
+  } finally {
+    if (handle) await handle.close();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });

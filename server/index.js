@@ -666,25 +666,35 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
   };
 }
 
-// Start listening when run directly (`npm start`), not when imported by a test.
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
-if (isMain) {
-  const port = Number(process.env.PORT) || 4173;
-  const host = process.env.HOST || 'localhost';
-
+// Boot the server with explicit bind host and data directory. Extracted from
+// the `isMain` block so Electron (issue #71) can start the exact same server
+// without duplicating the load/persist/debounce/flush/shutdown logic.
+//
+// Signal handlers are intentionally NOT installed here — they belong to the
+// host process. `npm start` installs SIGINT/SIGTERM below; Electron uses its
+// own `before-quit` + `app.quit()` lifecycle and must not double-install them.
+//
+// Returns { server, store, port, flush(), close() }:
+//   server  — the raw createServer handle (http, wss, store, listen, close)
+//   store   — the live Store (for assertions / Electron IPC introspection)
+//   port    — the actual bound port number
+//   flush() — awaitable flush of the pending debounced save (safe to call
+//             when nothing is pending; resolves immediately)
+//   close() — flush then close all connections; awaitable
+export async function startServer({ host = '127.0.0.1', dataDir = DATA_DIR, port = 0 } = {}) {
   // Restore the library from disk, then persist every change through the same
   // handle (autosave). This is the whole of ADR-0001's "survives a restart".
   // Saves are debounced: a drag commits at frame rate, and writing the whole
   // library per frame keeps the event loop busy serialising JSON. The trailing
-  // write always lands, and an interrupt flushes before exit.
-  const persistence = createPersistence(DATA_DIR);
-  const assets = createAssetStore(DATA_DIR);
+  // write always lands, and the caller (isMain / Electron) flushes before exit.
+  const persistence = createPersistence(dataDir);
+  const assets = createAssetStore(dataDir);
   const store = new Store(await persistence.load());
 
   const SAVE_DEBOUNCE_MS = 400;
   let unsaved = null;
   let saveTimer = null;
-  function flushSave() {
+  function flush() {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -700,19 +710,42 @@ if (isMain) {
     coalesceMs: 25,
     onChange: (state) => {
       unsaved = state;
-      if (!saveTimer) saveTimer = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+      if (!saveTimer) saveTimer = setTimeout(flush, SAVE_DEBOUNCE_MS);
     },
     assets,
   });
 
+  const boundPort = await server.listen(port, host);
+
+  return {
+    server,
+    store,
+    port: boundPort,
+    flush,
+    close: async () => {
+      await flush();
+      await server.close();
+    },
+  };
+}
+
+// Start listening when run directly (`npm start`), not when imported by a test.
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  const port = Number(process.env.PORT) || 4173;
+  // Default to 0.0.0.0 so the Cloud Agent port-forward can reach the server
+  // (ADR-0016: npm start binds all interfaces for in-browser dev testing;
+  // Electron calls startServer with '127.0.0.1' directly).
+  const host = process.env.HOST || '0.0.0.0';
+
+  const handle = await startServer({ host, dataDir: DATA_DIR, port });
+
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {
-      await flushSave();
+      await handle.flush();
       process.exit(0);
     });
   }
 
-  server.listen(port, host).then((bound) => {
-    console.log(`EmberForge Lite — DM View: http://${host}:${bound}/`);
-  });
+  console.log(`EmberForge Lite — DM View: http://${host}:${handle.port}/`);
 }
