@@ -846,10 +846,17 @@ body {
   max-width: 100%;
   max-height: 100%;
   border-radius: var(--r-md);
-  /* visible, not hidden, so an oversized Camera frame (zoomed out past the Scene)
-     and its handles show in the margin around the map rather than being clipped at
-     the map edge. The map image keeps its own rounded corners below. */
-  overflow: visible;
+  /* `clip` with a margin, NOT `visible`. `overflow: visible` let Chromium expand
+     this promoted (will-change) layer to bound its full-scene SVG/image content at
+     the map's NATIVE resolution — a 47-megapixel software-rastered layer for a
+     ~7000px battlemap, re-painted on every interaction (frames of ~1.5s; measured).
+     `clip` caps the layer to this element's box → ~6MP, a 7× paint cut, the DM
+     View's core performance fix. The clip margin keeps the Camera frame's grab-
+     handles and edge markers/rotate-arms visible past the map edge (they only
+     reach a few px out), so the "handles show in the margin" behaviour is kept.
+     The map image keeps its own rounded corners below. */
+  overflow: clip;
+  overflow-clip-margin: 64px;
   box-shadow: 0 8px 30px oklch(0 0 0 / 0.5);
   outline: 1px solid var(--border);
   /* The DM's pan/zoom is a transform written here from JS. Centre origin so the

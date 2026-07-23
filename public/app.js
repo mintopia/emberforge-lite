@@ -873,16 +873,52 @@ function cameraSelectionBody(scene) {
 
 // --- rendering -------------------------------------------------------------
 
+// Full-render phases, in order. render() calls them all; the perf harness below
+// times them individually. Each is zero-arg and reads module state directly.
+const RENDER_PHASES = [
+  ['reconcileEditing', reconcileEditing],
+  ['pruneSelection', pruneSelection],
+  ['syncPingScene', syncPingScene],
+  ['renderPresentStatus', renderPresentStatus],
+  ['renderToolbar', renderToolbar],
+  ['renderStage', renderStage],
+  ['renderInspector', renderInspector],
+  ['renderLibrary', renderLibrary],
+  ['renderStatusbar', renderStatusbar],
+];
+
+// Opt-in render profiling. Turn on from the DevTools console with
+//   localStorage.setItem('ef:perf', '1')   (then reload), or  window.__efPerf = true
+// and every render logs a per-phase breakdown so the "almost unusable" lag can be
+// traced to the phase that actually dominates. Off by default — zero overhead.
+function renderPerfOn() {
+  if (window.__efPerf) return true;
+  try {
+    return localStorage.getItem('ef:perf') === '1';
+  } catch {
+    return false;
+  }
+}
+
 function render() {
-  reconcileEditing();
-  pruneSelection();
-  syncPingScene();
-  renderPresentStatus();
-  renderToolbar();
-  renderStage();
-  renderInspector();
-  renderLibrary();
-  renderStatusbar();
+  if (!renderPerfOn()) {
+    for (const [, fn] of RENDER_PHASES) fn();
+    return;
+  }
+  const t0 = performance.now();
+  const breakdown = [];
+  for (const [name, fn] of RENDER_PHASES) {
+    const s = performance.now();
+    fn();
+    breakdown.push([name, +(performance.now() - s).toFixed(2)]);
+  }
+  const total = +(performance.now() - t0).toFixed(2);
+  const top = breakdown
+    .filter(([, ms]) => ms >= 0.5)
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, ms]) => `${name} ${ms}ms`)
+    .join(', ');
+  console.log(`[render ${total}ms] ${top}`);
 }
 
 // Pings belong to the Scene they were dropped on. When the presented Scene
@@ -5056,19 +5092,81 @@ function resetView() {
   applyView();
 }
 
-// Paint the current transform onto the live canvas and refresh the zoom readout.
+// Write the current pan/zoom onto the live canvas and refresh the zoom readout.
 // `--zoom` is published so the chrome layered over the map (the Camera frame, its
 // grab handles, and Measurement rulers) can counter-scale by 1/zoom in CSS and
-// hold a constant on-screen size at any zoom.
-function applyView() {
+// hold a constant on-screen size at any zoom. Split out from applyView() so the
+// hot gesture path can write the transform without the label's forced reflow
+// (clampCamLabel reads getBoundingClientRect); the frame flush does the label
+// once. This function reads nothing — pure writes, no layout thrash.
+function writeViewTransform() {
   const c = stageEl.querySelector('[data-canvas]');
   if (c) {
     c.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
     c.style.setProperty('--zoom', String(view.zoom));
   }
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+  invalidateCanvasRect(); // the canvas just moved/scaled; the cached rect is stale
+}
+
+// The transform plus the label clamp. Used by the one-shot callers (a fresh
+// stage rebuild, resetView, the +/- zoom buttons) where a single forced reflow
+// is fine. The continuous pan/wheel path goes through scheduleView() instead.
+function applyView() {
+  writeViewTransform();
   clampCamLabel();
 }
+
+// Pan and wheel fire far above the frame rate on high-Hz mice and trackpads;
+// writing the transform (and forcing the label's reflow) on every raw event
+// pegs the CPU. Coalesce to one visual update per frame: the handlers record
+// intent into `view` (a pan) or `pendingZoom` (a wheel burst), and this flush
+// applies it once. A wheel burst accumulates its factor onto the pending target
+// and pins the last cursor point, so N notches in a frame cost one zoom solve.
+let viewFlushQueued = false;
+let pendingZoom = null; // { x, y, zoom } target for a coalesced wheel/zoom burst
+function flushView() {
+  viewFlushQueued = false;
+  if (pendingZoom) {
+    const { x, y, zoom } = pendingZoom;
+    pendingZoom = null;
+    zoomAt(x, y, zoom); // synchronous pin math + its own single label clamp
+  } else {
+    applyView();
+  }
+}
+function scheduleView() {
+  if (viewFlushQueued) return;
+  viewFlushQueued = true;
+  requestAnimationFrame(flushView);
+}
+
+// Cached on-screen rect of the Scene canvas. The hover/move path reads it on
+// every pointermove — to map screen → Scene Space for the coordinate readout,
+// the fog-brush cursor, and wall/door snapping. Calling getBoundingClientRect
+// there forced a synchronous layout of the whole map DOM on every move, and
+// because Blink couples SVG layout with paint, that re-rasterised every full-
+// scene SVG layer (grid, walls, measures — all non-scaling-stroke). On a busy
+// Scene that is the "whole map flashes green on hover" jank; an empty Scene
+// barely notices. The rect only changes when the canvas moves or resizes, so
+// cache it and recompute lazily. (Firefox stayed smooth because it doesn't
+// couple the two the same way.)
+let canvasRectCache = null;
+function canvasRect() {
+  const c = stageEl.querySelector('[data-canvas]');
+  if (!c) return null;
+  if (!canvasRectCache) canvasRectCache = c.getBoundingClientRect();
+  return canvasRectCache;
+}
+function invalidateCanvasRect() {
+  canvasRectCache = null;
+}
+// The stage container is stable across scene rebuilds; observing it catches every
+// size change (window, library collapse, inspector) without enumerating them. A
+// scroll anywhere can shift the canvas's viewport position without resizing it,
+// so drop the cache on scroll too. Pan/zoom invalidate directly (writeViewTransform).
+new ResizeObserver(invalidateCanvasRect).observe(stageEl);
+window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true });
 
 // Keep the Camera label readable when the frame's top-left corner is panned or
 // zoomed out of view: nudge it along the inside of the frame so it hugs the
@@ -5104,11 +5202,12 @@ function zoomAt(clientX, clientY, nextZoom) {
   const fx = (clientX - before.left) / before.width;
   const fy = (clientY - before.top) / before.height;
   view.zoom = z;
-  applyView();
+  writeViewTransform();
   const after = c.getBoundingClientRect();
   view.panX += clientX - (after.left + fx * after.width);
   view.panY += clientY - (after.top + fy * after.height);
-  applyView();
+  writeViewTransform();
+  clampCamLabel(); // one label reflow for the whole zoom step, not one per write
 }
 
 // Zoom by a factor about the viewport centre (used by the +/- buttons).
@@ -5146,7 +5245,11 @@ stageEl.addEventListener(
   (e) => {
     if (!stageEl.querySelector('[data-canvas]')) return;
     e.preventDefault();
-    zoomAt(e.clientX, e.clientY, view.zoom * Math.exp(-e.deltaY * 0.0015));
+    // Accumulate the notch onto any zoom already pending this frame, pinning the
+    // latest cursor point; the frame flush solves it once (see scheduleView).
+    const base = pendingZoom ? pendingZoom.zoom : view.zoom;
+    pendingZoom = { x: e.clientX, y: e.clientY, zoom: base * Math.exp(-e.deltaY * 0.0015) };
+    scheduleView();
     scheduleSaveViewState(); // coalesce a wheel burst into one write (ticket 08)
   },
   { passive: false },
@@ -5179,7 +5282,7 @@ function onPanMove(e) {
   if (!panDrag) return;
   view.panX = panDrag.panX + (e.clientX - panDrag.startX);
   view.panY = panDrag.panY + (e.clientY - panDrag.startY);
-  applyView();
+  scheduleView(); // coalesce high-Hz pointermove into one transform write per frame
 }
 function onPanUp() {
   window.removeEventListener('pointermove', onPanMove);
@@ -5344,13 +5447,12 @@ fogDisplayEl?.addEventListener('click', () => {
 // and drive the Fog brush ring (criterion 7).
 stageEl.addEventListener('pointermove', (e) => {
   const scene = editingScene()?.scene.background;
-  const canvas = stageEl.querySelector('[data-canvas]');
-  if (!scene || !canvas) {
+  const rect = canvasRect();
+  if (!scene || !rect) {
     if (sbPosEl) sbPosEl.textContent = '—';
     updateFogCursor(null);
     return;
   }
-  const rect = canvas.getBoundingClientRect();
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   if (sbPosEl) {
@@ -7717,10 +7819,9 @@ function paintWallPreview() {
 // The rubber band and snap ring follow the bare pointer — no button held.
 stageEl.addEventListener('pointermove', (e) => {
   if (!isWallTool()) return;
-  const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
-  if (!canvas || !scene?.background) return;
-  const rect = canvas.getBoundingClientRect();
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   wallHover = inside ? resolveWallPoint(e, rect, scene) : null;
@@ -8082,10 +8183,9 @@ function paintDoorPreview() {
 // placement ring rests — one pointer, one promise at a time.
 stageEl.addEventListener('pointermove', (e) => {
   if (!isDoorTool() || doorDraw) return;
-  const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
-  if (!canvas || !scene?.background) return;
-  const rect = canvas.getBoundingClientRect();
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   doorConvert = inside ? doorConvertTarget(e, rect, scene) : null;
