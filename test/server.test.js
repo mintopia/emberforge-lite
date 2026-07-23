@@ -107,6 +107,69 @@ test('a connecting client receives the current library state', async () => {
   }
 });
 
+test('subscribeCommit fans out to extra subscribers alongside the autosave onChange', async () => {
+  // The Store commits before the DM window and menu exist (main.js boots the
+  // server first), and its single onChange slot is autosave. The menu needs a
+  // post-boot commit observer to keep Open Campaign… / Recent live on
+  // create/delete/rename (ADR-0018 §6, issue #92) — a fan-out beside autosave.
+  const onChangeStates = [];
+  const { server, url } = await startTestServer({
+    store: seededStore(),
+    onChange: (state) => onChangeStates.push(state),
+  });
+  const menuRebuildStates = [];
+  const unsubscribe = server.subscribeCommit((state) => menuRebuildStates.push(state));
+
+  const client = new Client(url);
+  try {
+    await client.next(); // initial snapshot — a connect, not a commit
+
+    // A rename commits; the fan-out runs synchronously before the broadcast, so
+    // once the client sees the new state both observers have already fired.
+    client.send({ type: 'campaign/rename', id: 'c', name: 'Renamed Reach' });
+    await client.next();
+
+    assert.equal(onChangeStates.length, 1, 'autosave saw the commit');
+    assert.equal(menuRebuildStates.length, 1, 'the extra subscriber saw the commit');
+    assert.equal(
+      menuRebuildStates[0].campaigns.find((c) => c.id === 'c').name,
+      'Renamed Reach',
+      'the subscriber receives the committed next state',
+    );
+
+    // Unsubscribing detaches the menu observer WITHOUT touching autosave.
+    unsubscribe();
+    client.send({ type: 'campaign/rename', id: 'c', name: 'Renamed Again' });
+    await client.next();
+
+    assert.equal(menuRebuildStates.length, 1, 'unsubscribe stops the extra subscriber');
+    assert.equal(onChangeStates.length, 2, 'autosave/persistence is unaffected by the fan-out');
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('subscribeCommit supports several subscribers and each fires per commit', async () => {
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const a = [];
+  const b = [];
+  server.subscribeCommit((s) => a.push(s));
+  server.subscribeCommit((s) => b.push(s));
+
+  const client = new Client(url);
+  try {
+    await client.next();
+    client.send({ type: 'campaign/rename', id: 'c', name: 'Two Ears' });
+    await client.next();
+    assert.equal(a.length, 1);
+    assert.equal(b.length, 1);
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
 test('presenting a scene broadcasts it to the Viewer', async () => {
   const { server, url } = await startTestServer({ store: seededStore() });
   const dm = new Client(url);

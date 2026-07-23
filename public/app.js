@@ -8862,3 +8862,11 @@ function applyRoute(route) {
 // left menu-driven navigation a silent no-op.
 window.addEventListener('hashchange', () => applyRoute(parseHash(window.location.hash)));
 window.addEventListener('popstate', () => applyRoute(parseHash(window.location.hash)));
+
+// The native File → Close Campaign menu item (issue #92, ADR-0018 §6) drives this
+// directly rather than by assigning location.hash. The hash is canonicalized to #/
+// on every active-state change, so it can already be #/ while a Campaign is active —
+// assigning #/ would then fire no hashchange and the Close would silently no-op.
+// applyRoute(null) is the same Landing close handler back/forward uses; it reads the
+// live activeCampaignId, not the hash, so it always lands on Landing.
+window.emberforgeCloseCampaign = () => applyRoute(null);

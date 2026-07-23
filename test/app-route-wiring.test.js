@@ -47,3 +47,14 @@ test('applyRoute resolves its target through the pure routeTargetScene decision'
     'applyRoute should delegate the route decision to routeTargetScene',
   );
 });
+
+// The native File → Close Campaign item (issue #92) drives a renderer-owned close.
+// It must NOT hash-diff: the hash is canonicalized to #/ on every active-state
+// change, so it can already be #/ while a Campaign is active — assigning #/ would
+// fire no hashchange and the Close would silently no-op. So the renderer exposes a
+// close that runs applyRoute(null) (the Landing close handler, keyed off the live
+// activeCampaignId, not the hash).
+test('a renderer-owned Close handler runs applyRoute(null), not a hash assignment', () => {
+  const m = src.match(/window\.emberforgeCloseCampaign\s*=\s*\(\)\s*=>\s*applyRoute\(\s*null\s*\)/);
+  assert.ok(m, 'window.emberforgeCloseCampaign closes via applyRoute(null)');
+});

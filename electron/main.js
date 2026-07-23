@@ -66,7 +66,14 @@ if (process.env[SMOKE_ENV]) {
 
     // The native app menu (#73): shortcuts, Viewer commands, About, and the
     // Recent Campaigns list, kept current as the DM navigates.
-    installAppMenu({ dmWindow, store: serverHandle.store, settings, viewerUrl, screen });
+    installAppMenu({
+      dmWindow,
+      store: serverHandle.store,
+      subscribeCommit: serverHandle.subscribeCommit,
+      settings,
+      viewerUrl,
+      screen,
+    });
   }).catch((err) => {
     // The server couldn't start (a port bind or disk failure): there is nothing
     // for the app to show, so surface it and quit rather than hang windowless.

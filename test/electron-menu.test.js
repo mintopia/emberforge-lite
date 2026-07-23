@@ -21,6 +21,7 @@ function spyCommands() {
     'toggleViewerFullscreen',
     'closeViewer',
     'openRecent',
+    'closeCampaign',
     'about',
     'checkForUpdates',
   ];
@@ -197,4 +198,83 @@ test('a recent with a blank name falls back to a readable label', () => {
   });
   const recents = findItem(template, 'Recent Campaigns');
   assert.equal(recents.submenu[0].label, 'Untitled campaign');
+});
+
+// --- Open Campaign… (issue #92): the all-Campaigns switcher (name-sorted),
+// above Recent Campaigns; reuses openRecent(id) for its navigation path. ------
+
+test('Open Campaign… lists every campaign name-sorted and navigates on click', () => {
+  const { commands, calls } = spyCommands();
+  // Deliberately out of order so the assertion proves name-sorting, not input order.
+  const openCampaignList = [
+    { id: 'c2', name: 'Zephyr Vale' },
+    { id: 'c1', name: 'Ashfall Reach' },
+    { id: 'c3', name: 'Mistmoor' },
+  ];
+  const template = buildMenuTemplate({ platform: 'linux', openCampaignList, commands });
+  const open = findItem(template, 'Open Campaign…');
+  assert.ok(open, 'an Open Campaign… submenu exists');
+  assert.deepEqual(
+    open.submenu.map((i) => i.label),
+    ['Ashfall Reach', 'Mistmoor', 'Zephyr Vale'],
+  );
+
+  open.submenu[0].click(); // Ashfall Reach → c1
+  open.submenu[2].click(); // Zephyr Vale → c2
+  assert.deepEqual(calls, [
+    { name: 'openRecent', args: ['c1'] },
+    { name: 'openRecent', args: ['c2'] },
+  ]);
+});
+
+test('Open Campaign… shows a disabled placeholder when there are no campaigns', () => {
+  const { commands } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', openCampaignList: [], commands });
+  const open = findItem(template, 'Open Campaign…');
+  assert.equal(open.submenu.length, 1);
+  assert.equal(open.submenu[0].enabled, false);
+});
+
+test('Open Campaign… defaults to an empty (placeholder) list when unset', () => {
+  const { commands } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  const open = findItem(template, 'Open Campaign…');
+  assert.ok(open, 'Open Campaign… exists even with no list supplied');
+  assert.equal(open.submenu.length, 1);
+  assert.equal(open.submenu[0].enabled, false);
+});
+
+test('Open Campaign… sits above Recent Campaigns in the File menu', () => {
+  const { commands } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  const file = template.find((m) => m.label === '&File');
+  const labels = file.submenu.map((i) => i.label);
+  const openIdx = labels.indexOf('Open Campaign…');
+  const recentIdx = labels.indexOf('Recent Campaigns');
+  assert.ok(openIdx >= 0, 'Open Campaign… is a File-menu item');
+  assert.ok(recentIdx >= 0, 'Recent Campaigns is a File-menu item');
+  assert.ok(openIdx < recentIdx, 'Open Campaign… is above Recent Campaigns');
+});
+
+test('Open Campaign… falls back to a readable label for a blank name', () => {
+  const { commands } = spyCommands();
+  const template = buildMenuTemplate({
+    platform: 'linux',
+    openCampaignList: [{ id: 'c1', name: '' }],
+    commands,
+  });
+  const open = findItem(template, 'Open Campaign…');
+  assert.equal(open.submenu[0].label, 'Untitled campaign');
+});
+
+// --- Close Campaign (issue #92): the File-menu item that returns to Landing. --
+
+test('Close Campaign is a File-menu item that fires its command', () => {
+  const { commands, calls } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  const file = template.find((m) => m.label === '&File');
+  const close = findItem(file.submenu, 'Close Campaign');
+  assert.ok(close, 'a Close Campaign item exists under File');
+  close.click();
+  assert.deepEqual(calls, [{ name: 'closeCampaign', args: [] }]);
 });

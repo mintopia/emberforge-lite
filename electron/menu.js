@@ -38,10 +38,36 @@ function recentItems(recentCampaigns, commands) {
   }));
 }
 
+// The Open Campaign… submenu items (issue #92): EVERY campaign, name-sorted, each
+// navigating to it. Sits above Recent Campaigns because Recent is capped
+// (recents.js) — a campaign that ages off would otherwise be unreachable once the
+// sidebar shows only the Active Campaign (ADR-0018). It reuses openRecent(id) — the
+// same hash-nav path a recent uses — so a menu switch inherits the leave-stops-
+// Present invariant for free. A disabled placeholder keeps the submenu from being a
+// dead blank when the library is empty (the Landing case).
+function openCampaignItems(openCampaignList, commands) {
+  const list = Array.isArray(openCampaignList) ? openCampaignList : [];
+  if (list.length === 0) {
+    return [{ label: 'No campaigns', enabled: false }];
+  }
+  const label = (c) => c.name || 'Untitled campaign';
+  return [...list]
+    .sort((a, b) => label(a).localeCompare(label(b)))
+    .map((c) => ({
+      label: label(c),
+      click: () => commands.openRecent(c.id),
+    }));
+}
+
 // Build the application menu template — a plain array of role/label descriptors
 // in the exact shape Menu.buildFromTemplate accepts. Pure: no `electron`, no
 // side effects; the click handlers close over the injected `commands`.
-export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {} } = {}) {
+export function buildMenuTemplate({
+  platform,
+  recentCampaigns = [],
+  openCampaignList = [],
+  commands = {},
+} = {}) {
   const isMac = platform === 'darwin';
   const template = [];
 
@@ -70,10 +96,13 @@ export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {
   const fileSubmenu = [
     { label: 'New Campaign', accelerator: 'CmdOrCtrl+N', click: () => commands.newCampaign() },
     { type: 'separator' },
+    // Open Campaign… (all campaigns) directly above Recent Campaigns (issue #92).
+    { label: 'Open Campaign…', submenu: openCampaignItems(openCampaignList, commands) },
+    { label: 'Recent Campaigns', submenu: recentItems(recentCampaigns, commands) },
+    { label: 'Close Campaign', click: () => commands.closeCampaign() },
+    { type: 'separator' },
     { label: 'Export Campaign…', accelerator: 'CmdOrCtrl+E', click: () => commands.exportCampaign() },
     { label: 'Import Campaign…', accelerator: 'CmdOrCtrl+I', click: () => commands.importCampaign() },
-    { type: 'separator' },
-    { label: 'Recent Campaigns', submenu: recentItems(recentCampaigns, commands) },
   ];
   if (!isMac) {
     fileSubmenu.push({ type: 'separator' }, { role: 'quit' });

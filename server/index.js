@@ -215,8 +215,27 @@ export function createServer({
   let flushTimer = null;
   let lastFlush = 0;
 
+  // Post-boot commit observers (issue #92, ADR-0018 §6), a fan-out BESIDE the
+  // autosave `onChange`. The Store commits before the DM window and menu exist
+  // (main.js boots the server first), and the single `onChange` slot is already
+  // autosave — so the menu can't compose into it at construction time. Instead it
+  // subscribes here after the window+menu are up, and rebuilds Open Campaign… /
+  // Recent on every commit (create/delete/rename). A subscriber must never break
+  // the commit path (autosave/persistence must be unaffected), so each is guarded.
+  const commitSubscribers = [];
+  function fanoutCommit(nextState) {
+    for (const fn of commitSubscribers) {
+      try {
+        fn(nextState);
+      } catch (err) {
+        console.error('[commit-subscriber] observer threw; commit unaffected', err);
+      }
+    }
+  }
+
   function commit(nextState) {
-    onChange?.(nextState);
+    onChange?.(nextState); // autosave first, exactly as before
+    fanoutCommit(nextState);
     if (!coalesceMs) {
       broadcast({ type: 'state', state: nextState });
       return;
@@ -995,6 +1014,13 @@ export function createServer({
     // Now that the library is durable, tell every window.
     broadcast({ type: 'state', state: nextState });
 
+    // An import is a create too, so post-boot commit observers (the app menu's
+    // Open Campaign… / Recent rebuild — issue #92) must see it. Fanned out HERE,
+    // after the durable save and broadcast, not beside the `onChange` above: a
+    // flush failure rolls the apply back before this line, so a rolled-back import
+    // never leaves a phantom campaign in the menu.
+    fanoutCommit(nextState);
+
     // The replacement is the source of truth now, so the old campaign's assets
     // can go. Its library entry is already gone (its slot holds the import).
     if (mode === 'replace') await assets.removeCampaign(target);
@@ -1131,6 +1157,16 @@ export function createServer({
     // The startup/after-import gate, exposed so the boot sequence can ensure the
     // restored Presented Scene is tiled before the port opens (ADR-0017, #88).
     ensurePresentedTiles,
+    // Post-boot commit observer (issue #92): register `fn(nextState)` to run on
+    // every commit, beside autosave. Returns an unsubscribe. The app menu uses it
+    // to keep Open Campaign… / Recent live on create/delete/rename (ADR-0018 §6).
+    subscribeCommit(fn) {
+      commitSubscribers.push(fn);
+      return () => {
+        const i = commitSubscribers.indexOf(fn);
+        if (i >= 0) commitSubscribers.splice(i, 1);
+      };
+    },
     listen(port = 0, host) {
       return new Promise((resolve, reject) => {
         http.once('error', reject);
@@ -1213,6 +1249,9 @@ export async function startServer({ host = '127.0.0.1', dataDir = DATA_DIR, port
     store,
     port: boundPort,
     flush,
+    // Forwarded so the app menu can observe commits without reaching into the
+    // raw createServer handle (issue #92).
+    subscribeCommit: server.subscribeCommit,
     close: async () => {
       await flush();
       await server.close();

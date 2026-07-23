@@ -106,7 +106,7 @@ async function promptOpenReleasesPage(dmWindow, { type, title, message, detail, 
 // command callbacks, builds + sets the menu, and observes DM navigation so the
 // Recent Campaigns list tracks what the DM opens. Returns a `rebuild()` the
 // caller can invoke if it needs to force a refresh.
-export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen }) {
+export function installAppMenu({ dmWindow, store, subscribeCommit, settings, viewerUrl, screen }) {
   const commands = {
     newCampaign: () => clickNewCampaign(dmWindow.webContents),
     importCampaign: () => clickImportCampaign(dmWindow.webContents),
@@ -128,6 +128,15 @@ export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen })
     openRecent: (campaignId) => {
       const hash = hashForCampaign(store, campaignId);
       if (hash) dmWindow.webContents.executeJavaScript(`location.hash = ${JSON.stringify(hash)};`, true);
+    },
+    // Close the Active Campaign back to Landing (issue #92, ADR-0018 §6). It drives
+    // a renderer-owned close directly rather than assigning location.hash: the hash
+    // is canonicalized to `#/` on every active-state change, so it may already be
+    // `#/` while a Campaign is still active — a hash-diff close would then fire no
+    // hashchange and silently no-op. The renderer's own close handler reads
+    // active-state, not the hash, so it always lands on Landing.
+    closeCampaign: () => {
+      dmWindow.webContents.executeJavaScript(`window.emberforgeCloseCampaign?.();`, true);
     },
     about: () => {
       dialog.showMessageBox(dmWindow, {
@@ -188,16 +197,29 @@ export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen })
   };
 
   function rebuild() {
+    const campaigns = store.getState().campaigns;
     // Prune against the live Store on every rebuild so a deleted/replaced
     // campaign never lingers as a dead item, and a rename shows current.
-    const recents = prunedRecents(settings.get(RECENTS_KEY, []), store.getState().campaigns);
+    const recents = prunedRecents(settings.get(RECENTS_KEY, []), campaigns);
+    // Open Campaign… lists EVERY campaign (id + name); menu.js sorts it by name.
+    const openCampaignList = campaigns.map((c) => ({ id: c.id, name: c.name }));
     const template = buildMenuTemplate({
       platform: process.platform,
       recentCampaigns: recents,
+      openCampaignList,
       commands,
     });
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   }
+
+  // The signature of what the menu actually renders from the campaign list — its
+  // ids and names. Open Campaign… and Recent depend on nothing else, so a commit
+  // that doesn't touch this (an object drag streams commits at frame rate) needn't
+  // rebuild the native menu. This keeps Menu.setApplicationMenu off the per-frame
+  // path while still catching every create / delete / rename.
+  const campaignSignature = () =>
+    JSON.stringify(store.getState().campaigns.map((c) => [c.id, c.name]));
+  let lastSignature = null;
 
   // Track what the DM opens. Hash navigation is in-page (the SPA route changes
   // without a full load), so did-navigate-in-page is the event that fires.
@@ -218,5 +240,20 @@ export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen })
   });
 
   rebuild();
+  lastSignature = campaignSignature();
+
+  // Keep Open Campaign… / Recent live on create / delete / rename, not just on
+  // navigation (issue #92, ADR-0018 §6). The Store commits before this window and
+  // menu exist, and its one onChange slot is autosave — so we subscribe the
+  // server's post-boot commit fan-out AFTER the window+menu are up. Rebuild only
+  // when the campaign id/name signature actually changed, so a frame-rate stream
+  // of scene-edit commits doesn't thrash Menu.setApplicationMenu.
+  subscribeCommit?.(() => {
+    const sig = campaignSignature();
+    if (sig === lastSignature) return;
+    lastSignature = sig;
+    rebuild();
+  });
+
   return { rebuild };
 }
