@@ -12,13 +12,16 @@
   "scripts": {
     "start": "node server/index.js",
     "electron": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
   },
   "dependencies": {
     "adm-zip": "^0.6.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "electron": "^43.2.0"
+    "electron": "^43.2.0",
+    "electron-builder": "^25.1.8"
   }
 }
