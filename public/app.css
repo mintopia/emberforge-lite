@@ -3140,6 +3140,11 @@ body.viewer {
 .progress-toast.is-fail .pt-fill {
   background: var(--warning);
 }
+/* A neutral transient notice (ADR-0018 Viewer-blanked status): no progress bar,
+   just the label. Hide the track so the pill reads as a plain status line. */
+.progress-toast.is-note .pt-track {
+  display: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .progress-toast.is-indeterminate .pt-fill {
     animation: none;

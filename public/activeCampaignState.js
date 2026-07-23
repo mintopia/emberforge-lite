@@ -107,3 +107,44 @@ export function reconcileActive({ campaigns, activeCampaignId, editingSceneId })
   }
   return { activeCampaignId, editingSceneId: firstSceneOf(active) };
 }
+
+// The leave-stops-Present rule — the pure core of the ADR-0018 invariant: the
+// Presented Scene always belongs to the Active Campaign, so leaving a Campaign that
+// owns the Presented Scene must stop the presentation and blank the Viewer. Given
+// the Campaign being left and the server's current `presentedSceneId`, returns the
+// Scene id to stop (the "stale" id a pending-stop is then tracked against), or null
+// when the leave does not touch the Viewer:
+//   - nothing is presented, or
+//   - the leave is *from* Landing (no Campaign to leave), or
+//   - the Presented Scene belongs to a *different* Campaign — the invariant's
+//     single-window scope: a foreign window's presentation from another Campaign is
+//     never ours to stop, and a within-Campaign Scene switch never leaves at all.
+//
+// @param {object} args
+// @param {Array<{id:string, scenes:Array<{id:string}>}>} args.campaigns
+// @param {string|null} args.leavingCampaignId  the Active Campaign being left
+// @param {string|null} args.presentedSceneId
+// @returns {string|null}
+export function presentStopForLeave({ campaigns, leavingCampaignId, presentedSceneId }) {
+  if (!presentedSceneId || leavingCampaignId == null) return null;
+  const leaving = (campaigns ?? []).find((c) => c.id === leavingCampaignId);
+  if (!leaving) return null;
+  return leaving.scenes.some((s) => s.id === presentedSceneId) ? presentedSceneId : null;
+}
+
+// The pending present-stop clear condition (ADR-0018 §3.8). `sync.send` drops
+// silently while the DM socket is down, so an issued stop is best-effort: we keep a
+// pending stop keyed by the stale Scene id and re-assert it on each state snapshot /
+// reconnect *while the server still reports that Scene presented*. It clears the
+// moment the Presented Scene is no longer the stale one — cleared to null, OR
+// another window presented something else — never keyed on null alone (that would
+// let us keep fighting a second window's fresh presentation). Returns true while the
+// pending stop still applies (re-assert), false to clear it.
+//
+// @param {object} args
+// @param {string|null} args.presentedSceneId  the server's current On-Air Scene
+// @param {string} args.staleSceneId           the id the pending stop is tracking
+// @returns {boolean}
+export function pendingStopApplies({ presentedSceneId, staleSceneId }) {
+  return presentedSceneId === staleSceneId;
+}

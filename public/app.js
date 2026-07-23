@@ -61,7 +61,12 @@ import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash, routeTargetScene } from './hashRoute.js';
-import { resolveActive, reconcileActive } from './activeCampaignState.js';
+import {
+  resolveActive,
+  reconcileActive,
+  presentStopForLeave,
+  pendingStopApplies,
+} from './activeCampaignState.js';
 import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
@@ -99,6 +104,20 @@ let editingSceneId = null;
 // no Scene, and a later state echo must not re-run boot and undo an intentional
 // Close (ADR-0018).
 let bootResolved = false;
+
+// The DM socket's link state, mirrored from onStatus (connectSync). The invariant's
+// leave-stops-Present is a real send, and sync.send drops silently unless the socket
+// is OPEN (sync.js) — so a Viewer-blanking leave is only finalized while 'connected'
+// (ADR-0018 §3.8). 'connecting'/'disconnected' both mean the stop can't be delivered.
+let linkStatus = 'connecting';
+
+// A pending present-stop, `{ staleSceneId }` or null (ADR-0018 §3.8). When leaving a
+// Campaign stops its presentation, the stop is best-effort — it can drop while the
+// DM socket reconnects — so we track the stale Scene id and re-assert the stop on
+// each snapshot / reconnect while the server still reports it presented, clearing it
+// the moment the Presented Scene is no longer the stale one (cleared, or another
+// window presented something else — pendingStopApplies), never only on null.
+let pendingPresentStop = null;
 
 // The DM's local pan/zoom of the stage — a pure view transform on the map, wholly
 // independent of the Camera (which frames the Viewer). Reset on Scene change.
@@ -538,10 +557,14 @@ const sync = connectSync({
     // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
     // that no longer match a live scene id every time the library arrives.
     pruneViewState(viewStore, allSceneIds());
+    // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
+    // the fresh snapshot before rendering (ADR-0018 §3.8).
+    reassertPendingPresentStop();
     reapplyOptimistic(state);
     scheduleStateRender();
   },
   onStatus(link) {
+    linkStatus = link;
     statusEl.dataset.status = link;
     statusTextEl.textContent =
       link === 'connected' ? 'Connected' : link === 'disconnected' ? 'Reconnecting…' : 'Connecting…';
@@ -550,6 +573,9 @@ const sync = connectSync({
     // reconnect loop rather than flickering.
     if (link === 'connected') connBanner.hidden = true;
     else if (link === 'disconnected') connBanner.hidden = false;
+    // On reconnect, re-assert any pending present-stop that dropped while we were
+    // down — the socket is open again, so the stop can now be delivered.
+    if (link === 'connected') reassertPendingPresentStop();
   },
   onMessage(msg) {
     if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
@@ -839,16 +865,87 @@ function cancelGestures() {
   tokenDrag = null;
 }
 
+// Whether the DM socket can deliver a message right now. sync.send drops silently
+// unless the socket is OPEN (sync.js), which onStatus reports as 'connected'; both
+// 'connecting' and 'disconnected' mean a present-stop would be lost (ADR-0018 §3.8).
+function isConnected() {
+  return linkStatus === 'connected';
+}
+
+// The present-stop message: a `present` naming no Scene, which the store nulls
+// presentedSceneId on (store.js), blanking the Viewer. Idempotent — the store no-ops
+// a `present` that doesn't change state — so re-asserting it is always safe.
+function sendPresentStop() {
+  sync.send({ type: 'present', sceneId: null });
+}
+
+// Issue the present-stop that blanks the Viewer and start tracking it. presentedSceneId
+// is server state, so this is a real sync message. Because the send is best-effort (it
+// drops while the DM socket is down and can be lost in a hiccup), we also record a
+// pendingPresentStop keyed by the stale Scene id, re-asserted on each snapshot /
+// reconnect until the server stops reporting it (reassertPendingPresentStop).
+function stopPresent(staleSceneId) {
+  pendingPresentStop = { staleSceneId };
+  sendPresentStop();
+}
+
+// Re-assert or clear the pending present-stop against the current server state
+// (ADR-0018 §3.8). While the server still reports the stale Scene presented, re-send
+// the stop (idempotent: the store no-ops a `present` that doesn't change state). The
+// moment the Presented Scene is no longer the stale one — cleared, OR another window
+// presented something else (pendingStopApplies keys on `!==`, never only on null) —
+// the pending stop has done its job and is dropped. Deliberately single-window: we
+// never chase a foreign window's fresh presentation.
+function reassertPendingPresentStop() {
+  if (!pendingPresentStop) return;
+  const applies = pendingStopApplies({
+    presentedSceneId: state.presentedSceneId,
+    staleSceneId: pendingPresentStop.staleSceneId,
+  });
+  if (!applies) {
+    pendingPresentStop = null;
+    return;
+  }
+  if (isConnected()) sendPresentStop();
+}
+
 // The single primitive every Campaign-open / Close path routes through (ADR-0018):
 // a switch to another Campaign, opening a foreign Scene, and Close (activateCampaign
 // (null)). It performs the same view-local teardown the Scene-switch path does,
 // sets the live active/editing fields, resets/restores the view, and canonicalizes
 // the hash so it always mirrors active state.
 //
-// NOTE (walking skeleton, issue #90): present-stop-on-leave, offline safety, and
-// cross-launch persistence are separate slices — this may leave a dangling Present
-// on Close, which the invariant slice completes.
+// The invariant: the Presented Scene always belongs to the Active Campaign, so a
+// leave that would strand a presentation from the Campaign being left must stop it
+// and blank the Viewer (presentStopForLeave). Because that stop is a real send that
+// drops silently while the DM socket is down — and the Viewer can stay connected
+// meanwhile, so a local blank without a delivered stop would desync players — a
+// Viewer-blanking leave is BLOCKED while disconnected (ADR-0018 §3.8): the switch/
+// Close is refused with a brief transient status and no active-state change.
 function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(nextCampaignId)) {
+  const staleSceneId = presentStopForLeave({
+    campaigns: state.campaigns,
+    leavingCampaignId: activeCampaignId,
+    presentedSceneId: state.presentedSceneId,
+  });
+  if (staleSceneId) {
+    if (!isConnected()) {
+      // Can't deliver the stop → don't finalize the leave (no local blank without a
+      // delivered stop). The disconnect banner is already up; add a brief notice and
+      // restore the hash the aborted navigation may have moved ahead of active state.
+      startProgress("Can't switch campaigns while reconnecting").note();
+      canonicalizeHash();
+      return;
+    }
+    const leaving = activeCampaign(); // captured before the fields change below
+    stopPresent(staleSceneId);
+    // Observability (ADR-0018): a transient status + dev diagnostic, no confirm modal.
+    startProgress(`Viewer blanked — switched away from ${leaving?.name ?? 'campaign'}`).note();
+    console.debug('[active-campaign] leave stopped Present', {
+      leftCampaignId: activeCampaignId,
+      staleSceneId,
+    });
+  }
   commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
   commitTokenLabel(true); // and an open Token label edit belongs to its Scene
   clearSelection();

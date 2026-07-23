@@ -7,7 +7,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveActive, reconcileActive } from '../public/activeCampaignState.js';
+import {
+  resolveActive,
+  reconcileActive,
+  presentStopForLeave,
+  pendingStopApplies,
+} from '../public/activeCampaignState.js';
 
 // A small three-Campaign library: one with two Scenes, one with one, one empty.
 const campaigns = [
@@ -155,4 +160,65 @@ test('reconcileActive: an empty Active Campaign stays active with no Scene open'
 test('reconcileActive: an empty Active Campaign drops a stale editing Scene but stays active', () => {
   const out = reconcileActive({ campaigns, activeCampaignId: 'c3', editingSceneId: 's1' });
   assert.deepEqual(out, { activeCampaignId: 'c3', editingSceneId: null });
+});
+
+// --- presentStopForLeave: the leave-stops-Present rule (ADR-0018 invariant) ----
+// A stop is issued iff the Presented Scene belongs to the Campaign being left; the
+// returned id is the "stale" id a pending-stop is then tracked against.
+
+test('presentStopForLeave: the Presented Scene belongs to the left Campaign → stop it', () => {
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: 'c1', presentedSceneId: 's2' });
+  assert.equal(stale, 's2');
+});
+
+test('presentStopForLeave: the Presented Scene is in ANOTHER Campaign → no stop', () => {
+  // s3 belongs to c2; leaving c1 must not stop a presentation it does not own.
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: 'c1', presentedSceneId: 's3' });
+  assert.equal(stale, null);
+});
+
+test('presentStopForLeave: nothing presented → no stop', () => {
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: 'c1', presentedSceneId: null });
+  assert.equal(stale, null);
+});
+
+test('presentStopForLeave: leaving from Landing (null Campaign) → no stop', () => {
+  // Opening a Campaign from Landing has no Campaign to leave, so it never stops
+  // a presentation (which, by the invariant, could only belong to the one you left).
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: null, presentedSceneId: 's2' });
+  assert.equal(stale, null);
+});
+
+test('presentStopForLeave: a within-Campaign Scene switch never stops Present', () => {
+  // The Presented Scene (s1) stays in the Active Campaign (c1) while another of its
+  // Scenes is opened; the rule is keyed on the *left* Campaign, and here you are not
+  // leaving c1 at all — but even asking "does leaving c1 stop s1?" is a stop, so the
+  // structural guard is that a within-Campaign switch never reaches this function.
+  // Sanity: presented s1 in c1, and c1 is NOT the campaign being left → no stop.
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: 'c2', presentedSceneId: 's1' });
+  assert.equal(stale, null);
+});
+
+test('presentStopForLeave: a vanished left Campaign yields no stop', () => {
+  const stale = presentStopForLeave({ campaigns, leavingCampaignId: 'gone', presentedSceneId: 's1' });
+  assert.equal(stale, null);
+});
+
+// --- pendingStopApplies: the pending present-stop clear condition (§3.8) --------
+// Re-assert while the server still reports the stale Scene presented; clear as soon
+// as the Presented Scene differs from the stale id — NOT only on null.
+
+test('pendingStopApplies: re-asserts while the server still reports the stale Scene', () => {
+  assert.equal(pendingStopApplies({ presentedSceneId: 's2', staleSceneId: 's2' }), true);
+});
+
+test('pendingStopApplies: clears when the Viewer is now blank (presented → null)', () => {
+  assert.equal(pendingStopApplies({ presentedSceneId: null, staleSceneId: 's2' }), false);
+});
+
+test('pendingStopApplies: clears when another window presented something else (not only on null)', () => {
+  // The clear condition must be "presented !== stale", not "presented === null":
+  // a second DM window presenting s5 must also retire our pending stop, or we would
+  // keep fighting it and blank their Scene.
+  assert.equal(pendingStopApplies({ presentedSceneId: 's5', staleSceneId: 's2' }), false);
 });
