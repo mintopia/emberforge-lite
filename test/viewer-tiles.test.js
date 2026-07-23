@@ -22,7 +22,14 @@ import {
   tileUrl,
   createSupersedeGate,
 } from '../public/viewer-tiles.js';
-import { selectLevel, levelCount, tilesInRect, levelScale } from '../public/tile-geometry.js';
+import {
+  selectLevel,
+  selectLevelSticky,
+  levelCount,
+  tilesInRect,
+  tileRenderRect,
+  levelScale,
+} from '../public/tile-geometry.js';
 
 // --- The 16:9 output box ------------------------------------------------------
 
@@ -149,6 +156,41 @@ test('viewerBackgroundTiles gives no fallback when detail is already the coarses
   assert.equal(got.level, maxLevel, 'clamped to the pyramid floor');
   assert.equal(got.fallbackLevel, maxLevel);
   assert.deepEqual(got.fallback, [], 'no coarser Level to fall back to');
+});
+
+test('viewerBackgroundTiles always emits the single coarsest Tile as a base cover', () => {
+  const native = { w: 4000, h: 3000 };
+  const box = { w: 1920, h: 1080 };
+  const maxLevel = levelCount(native) - 1;
+  // Whatever the Camera frames, the base is always the one coarsest Tile (0,0) at
+  // the pyramid floor, placed at its whole-Scene render rect — a permanent cover.
+  for (const cam of [
+    { x: 0, y: 0, w: 4000, h: 2250, rotation: 0 },
+    { x: 1000, y: 500, w: 800, h: 450, rotation: 0 },
+    { x: 200, y: 200, w: 600, h: 337.5, rotation: 90 },
+  ]) {
+    const got = viewerBackgroundTiles(native, cam, box, 1);
+    assert.deepEqual(got.base, [
+      { level: maxLevel, col: 0, row: 0, rect: tileRenderRect(native, maxLevel, 0, 0) },
+    ]);
+  }
+});
+
+test('viewerBackgroundTiles picks the Level with hysteresis off prevLevel', () => {
+  const native = { w: 1024, h: 1024 }; // Levels 0 (scale 1) and 1 (scale 0.5)
+  const box = { w: 1024, h: 576 };
+  // A Camera rect + box giving a density parked just past the 0.5 boundary: bare
+  // selection would flip, but with prevLevel it must hold — no whole-set swap.
+  const cam = { x: 0, y: 0, w: 1024 / 0.55, h: (1024 / 0.55) * (576 / 1024), rotation: 0 };
+  const density = viewerTileDensity(cam, box, 1);
+  assert.ok(density.x > 0.5 && density.x < 0.6, 'density sits inside the deadband');
+  // First cull (prevLevel null) matches bare selectLevel.
+  const first = viewerBackgroundTiles(native, cam, box, 1, null);
+  assert.equal(first.level, selectLevel(native, density.x, density.y));
+  // Sitting on the coarser Level 1, the same density holds Level 1 (sticky).
+  const held = viewerBackgroundTiles(native, cam, box, 1, 1);
+  assert.equal(held.level, selectLevelSticky(native, density.x, density.y, 1));
+  assert.equal(held.level, 1, 'hysteresis keeps the previous Level inside the deadband');
 });
 
 // --- Tile URL -----------------------------------------------------------------

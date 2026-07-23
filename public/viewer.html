@@ -201,6 +201,10 @@
       // slowly never regresses the players' screen to an older, coarser frame.
       const SVG_NS = "http://www.w3.org/2000/svg";
       const tileGate = createSupersedeGate();
+      // The Pyramid Level chosen last cull, for selectLevelSticky's hysteresis, and
+      // the background it belonged to — reset the Level when the background swaps.
+      let prevTileLevel = null;
+      let lastTileBaseId = null;
 
       // Reconcile one Tile group's <image> children against the wanted set, keyed
       // by baseId/level/col/row: drop the Tiles that left the Camera rect, append
@@ -241,24 +245,41 @@
       // in-flight cull can never re-add Tiles after a clear.
       function cullBackgroundTiles(bg, cam, campaignId, sceneId) {
         const baseId = bg?.tiles?.baseId ?? "";
+        // Reset the hysteresis when the background changes (new Presented Scene or a
+        // replaced background) — the previous Scene's Level must not stick to this
+        // one. Otherwise carry the last Level so a slow DM zoom doesn't flip-flop.
+        if (baseId !== lastTileBaseId) {
+          prevTileLevel = null;
+          lastTileBaseId = baseId;
+        }
+        let base = [];
         let detail = [];
         let fallback = [];
         if (bg?.tiles) {
           const native = { w: bg.w, h: bg.h };
           const box = viewerOutputBox(window.innerWidth, window.innerHeight);
           const dpr = window.devicePixelRatio || 1;
-          ({ detail, fallback } = viewerBackgroundTiles(native, cam, box, dpr));
+          let level;
+          ({ level, base, detail, fallback } = viewerBackgroundTiles(native, cam, box, dpr, prevTileLevel));
+          prevTileLevel = level;
         }
         return tileGate.run(
           () =>
             decodeImages(
-              [...fallback, ...detail].map((t) =>
+              [...base, ...fallback, ...detail].map((t) =>
                 tileUrl(campaignId, sceneId, baseId, t.level, t.col, t.row),
               ),
             ),
           () => {
             // Re-query the groups inside the apply: a shape rebuild between cull
             // start and here replaced them, and we must fill the live ones.
+            reconcileTileGroup(
+              stageEl.querySelector("[data-tiles-base]"),
+              base,
+              campaignId,
+              sceneId,
+              baseId,
+            );
             reconcileTileGroup(
               stageEl.querySelector("[data-tiles-fallback]"),
               fallback,
@@ -436,6 +457,7 @@
             <div class="viewer-out">
               <svg class="viewer-layer${rotClass}" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Presented scene">
                 <g style="isolation:isolate">
+                  <g data-tiles-base></g>
                   <g data-tiles-fallback></g>
                   <g data-tiles-detail></g>
                   ${gridSvg}

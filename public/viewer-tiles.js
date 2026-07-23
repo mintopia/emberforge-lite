@@ -15,7 +15,7 @@
 // Terms: Viewer, Camera, Presented Scene, Tile Pyramid, Pyramid Level, Scene Space.
 
 import { normalizeRotation, VIEWER_ASPECT } from './camera.js';
-import { selectLevel, levelCount, tilesInRect } from './tile-geometry.js';
+import { selectLevelSticky, levelCount, tilesInRect, tileRenderRect } from './tile-geometry.js';
 
 // The 16:9 output box (CSS px) the Viewer paints into, for a window of
 // `innerW × innerH`. This mirrors the `.viewer-out` element sized by
@@ -43,24 +43,33 @@ export function viewerTileDensity(cam, box, dpr = 1) {
 }
 
 // The culled Tile set for the Viewer at the current Camera and window: the
-// display-matched detail Level plus the coarser `L+1` fallback painted underneath
-// as a gap-filler, each restricted to the Tiles whose render rects intersect the
-// Camera rect in Scene Space. Mirrors the DM View's cull (app.js) but drives the
-// Level off the rotation-aware density above. `native` is the background's native
-// pixel size `{ w, h }`. Returns `{ level, fallbackLevel, detail, fallback }`, each
-// Tile `{ col, row, rect, level }` ready to drop onto an SVG <image>.
-export function viewerBackgroundTiles(native, cam, box, dpr = 1) {
+// display-matched detail Level, the coarser `L+1` fallback under it as a gap-
+// filler, and the single coarsest Tile as an always-on base beneath both — each
+// detail/fallback Tile restricted to those whose render rects intersect the Camera
+// rect in Scene Space. Mirrors the DM View's cull (app.js): the Level is picked
+// with hysteresis off the rotation-aware density (a slow DM zoom parked on a Level
+// boundary must not flip-flop the whole Tile set), and the base Tile guarantees
+// full coverage so a Level change can never expose a gap. `native` is the
+// background's native pixel size `{ w, h }`; `prevLevel` is the Level chosen last
+// cull (null on the first, or after a background swap) for the hysteresis to hold.
+// Returns `{ level, fallbackLevel, base, detail, fallback }`, each Tile
+// `{ col, row, rect, level }` ready to drop onto an SVG <image>.
+export function viewerBackgroundTiles(native, cam, box, dpr = 1, prevLevel = null) {
   const density = viewerTileDensity(cam, box, dpr);
   const maxLevel = levelCount(native) - 1;
-  const level = selectLevel(native, density.x, density.y);
+  const level = selectLevelSticky(native, density.x, density.y, prevLevel);
   const fallbackLevel = Math.min(level + 1, maxLevel);
   const rect = { x: cam.x, y: cam.y, w: cam.w, h: cam.h };
+  // The coarsest Tile covers the whole background in one small image; keyed on
+  // maxLevel it never swaps out on a Level change, so it stays decoded underneath
+  // as a permanent cover — no blank ever shows through mid-transition.
+  const base = [{ level: maxLevel, col: 0, row: 0, rect: tileRenderRect(native, maxLevel, 0, 0) }];
   const detail = tilesInRect(native, level, rect).map((t) => ({ ...t, level }));
   const fallback =
     fallbackLevel !== level
       ? tilesInRect(native, fallbackLevel, rect).map((t) => ({ ...t, level: fallbackLevel }))
       : [];
-  return { level, fallbackLevel, detail, fallback };
+  return { level, fallbackLevel, base, detail, fallback };
 }
 
 // The URL of one background Tile, served from its nested Pyramid path by the
