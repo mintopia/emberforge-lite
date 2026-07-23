@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
@@ -119,6 +119,60 @@ test('GET export skips a referenced file missing from disk (no 500)', async () =
     assert.ok(zip.getEntry('scenes/s1/bg.png'), 'present file is carried');
     assert.equal(zip.getEntry('scenes/s1/ov.png'), null, 'missing file is skipped');
     assert.equal(zip.getEntry('scenes/s1/fog.png'), null, 'missing fog is skipped');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('export strips the Tile Pyramid descriptor and bundles no tiles/ entries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-export-'));
+  const assets = createAssetStore(dir);
+
+  // Seed a Scene whose background already carries a Tile Pyramid descriptor —
+  // exactly what a live, tiled Scene looks like in the library (ADR-0017).
+  const ids = ['c', 's1'];
+  let i = 0;
+  const store = new Store(undefined, { newId: () => ids[i++] });
+  store.apply({ type: 'campaign/create', name: 'Ashfall Reach' });
+  store.apply({ type: 'scene/create', campaignId: 'c', name: 'Emberforge' });
+  const tiles = { size: 512, overlap: 1, format: 'webp', levels: 1, baseId: 'abc123def456' };
+  store.apply({
+    type: 'scene/set-background',
+    id: 's1',
+    background: { file: 'bg.png', w: 100, h: 100, mime: 'image/png', tiles },
+  });
+  // The descriptor is really in the library.
+  assert.ok(store.getState().campaigns[0].scenes[0].background.tiles, 'seed has a Pyramid');
+
+  // The original AND a generated Tile both sit on disk — the export must carry
+  // the original but never the derived Tile.
+  await assets.save('c', 's1', 'bg.png', PNG_1x1);
+  const tileDir = assets.tilesDir('c', 's1', 'abc123def456');
+  await mkdir(join(tileDir, '0'), { recursive: true });
+  await writeFile(join(tileDir, '0', '0_0.webp'), PNG_1x1);
+
+  const { server, base } = await startTestServer(store, assets);
+  try {
+    const res = await fetch(`${base}/api/campaigns/c/export`);
+    assert.equal(res.status, 200);
+    const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
+
+    // The envelope's background carries the original but NOT the tiles descriptor.
+    const manifest = JSON.parse(zip.getEntry('campaign.json').getData().toString('utf8'));
+    const bg = manifest.campaign.scenes[0].background;
+    assert.equal(bg.file, 'bg.png');
+    assert.equal(bg.tiles, undefined, 'the Pyramid descriptor is stripped from the export');
+
+    // Not a single zip entry lives under a tiles/ folder.
+    for (const entry of zip.getEntries()) {
+      assert.ok(
+        !/(^|\/)tiles\//.test(entry.entryName),
+        `no tiles/ entry in the export (found ${entry.entryName})`,
+      );
+    }
+    // The original is still there.
+    assert.ok(zip.getEntry('scenes/s1/bg.png'), 'the background original is carried');
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });

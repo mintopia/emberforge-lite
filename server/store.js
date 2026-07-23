@@ -284,6 +284,16 @@ export class Store {
     return structuredClone(this.#state);
   }
 
+  // Restore a previously captured snapshot as the current state. Used only by the
+  // import path's rollback: when a post-apply durability step (flush) fails, the
+  // in-memory library must return to exactly what getState() returned before the
+  // apply, so an aborted import is truly all-or-nothing (disk, memory, and any
+  // never-yet-broadcast clients all stay on the pre-import library). Deep-cloned
+  // and re-migrated like the constructor so the snapshot can't alias the caller.
+  restore(state) {
+    this.#state = migrateLibrary(structuredClone(state));
+  }
+
   // Apply an inbound change message and return the new state. Unknown, malformed
   // or no-op messages are ignored (null is returned, state unchanged) so a stray
   // client can never crash the server or trigger an empty broadcast.

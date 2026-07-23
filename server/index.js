@@ -20,6 +20,7 @@ import {
   buildEnvelope,
   collectAssetRefs,
   safeDownloadName,
+  stripTiles,
   parseImport,
   remapCampaignIds,
   IMPORT_ERROR_MESSAGES,
@@ -67,6 +68,21 @@ const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 // runaway upload can't grow without limit; this is just sized for a whole
 // campaign of maps rather than a single one.
 const MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
+
+// Import caps (ADR-0017): an import now regenerates every Scene's Tile Pyramid
+// with `sharp`, so a hostile or corrupt archive can no longer be a mere copy of
+// bytes — it can demand an unbounded amount of image-decode/tile work. These
+// bound that work BEFORE any generation runs: an over-count of Scenes, a single
+// background whose DECOMPRESSED pixels exceed the per-Scene ceiling, or a total
+// across the campaign beyond the aggregate ceiling all reject the whole import.
+// The per-Scene ceiling matches libvips' own decompression-bomb guard in
+// tiles.js so the two agree on "too big to decode". Injectable so tests can pin
+// the behaviour with tiny caps against tiny images.
+const DEFAULT_IMPORT_LIMITS = {
+  maxScenes: 1000,
+  maxScenePixels: 512 * 1024 * 1024, // 512 MP per background
+  maxTotalPixels: 8 * 1024 * 1024 * 1024, // 8 GP across the whole campaign
+};
 
 function contentTypeFor(filePath) {
   const dot = filePath.lastIndexOf('.');
@@ -153,7 +169,18 @@ function duplicatedScene(state, originalId) {
 //
 // `onChange(state)` fires after every applied change, before the broadcast — the
 // server uses it to autosave to disk; tests can inject their own or omit it.
-export function createServer({ store = new Store(), onChange, assets, coalesceMs = 0 } = {}) {
+export function createServer({
+  store = new Store(),
+  onChange,
+  assets,
+  coalesceMs = 0,
+  // Durably persist the current library and resolve once it is on disk. The
+  // import path awaits this so a committed import is on disk before it reports
+  // success; startServer wires its real debounced-save flush in. Defaults to a
+  // no-op resolve for the plain test/embedding case (no persistence attached).
+  flush = async () => {},
+  importLimits = DEFAULT_IMPORT_LIMITS,
+} = {}) {
   const http = createHttpServer(handleRequest);
   const wss = new WebSocketServer({ server: http, path: '/ws' });
 
@@ -597,9 +624,13 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     if (!campaign) return sendJson(res, 404, { error: 'unknown campaign' });
 
     const zip = new AdmZip();
-    // The envelope wraps the campaign subtree verbatim; pretty JSON so an unzipped
-    // archive is hand-readable (ADR-0001's plain-on-disk spirit carries to exports).
-    const envelope = buildEnvelope(campaign, new Date().toISOString());
+    // The envelope wraps the campaign subtree, but with every Scene's Tile Pyramid
+    // descriptor stripped (ADR-0017): the Pyramid is a derived cache rebuilt on
+    // import, so an Export ships the background original alone. collectAssetRefs
+    // only ever walks `.file` descriptors (background/fog/objects) — never the
+    // nested `tiles/<baseId>/…` tree — so no Tile bytes are bundled either.
+    // Pretty JSON so an unzipped archive is hand-readable (ADR-0001).
+    const envelope = buildEnvelope(stripTiles(campaign), new Date().toISOString());
     zip.addFile('campaign.json', Buffer.from(JSON.stringify(envelope, null, 2), 'utf8'));
 
     for (const ref of collectAssetRefs(campaign)) {
@@ -638,13 +669,25 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     sendJson(res, 200, { ok: true, name: campaign.name, collisionId: match?.id ?? null });
   }
 
-  // Commit an import: write every referenced asset under a fresh campaign id
-  // FIRST, then land the campaign in the library — the same write-then-apply
-  // order the upload handlers use, so the index never points at bytes that aren't
-  // on disk. All-or-nothing: any write failure, or a store apply that comes back
-  // null, removes the just-written folder and leaves library.json + disk exactly
-  // as they were. For Replace, the old campaign's folder is retired only AFTER the
-  // replacement has fully landed.
+  // Commit an import (ADR-0017, amending ADR-0015). The archive ships background
+  // ORIGINALS only, so import regenerates every Scene's Tile Pyramid as part of
+  // the all-or-nothing transaction. The staging→promote→apply→flush ordering is
+  // the correctness-critical part:
+  //
+  //   1. Unpack the originals under a throwaway STAGING campaign id.
+  //   2. Measure the DECOMPRESSED originals and enforce caps (Scene count, per-
+  //      Scene and total pixels) BEFORE any generation runs.
+  //   3. Generate every Scene's Pyramid in the staging tree, reporting progress.
+  //   4. PROMOTE the completed staging tree to the final campaign id — an atomic
+  //      rename, so the library is only ever pointed at assets already complete
+  //      on disk under their final id.
+  //   5. Apply the library change, then FLUSH it durably.
+  //
+  // Any failure up to and including the promote removes the staging tree and
+  // changes nothing (all-or-nothing). An apply-null or a flush failure removes
+  // the just-promoted final dir (and, for flush, restores the in-memory library),
+  // so a committed library can never reference missing assets. For Replace, the
+  // old campaign's folder is retired only AFTER the replacement has fully landed.
   async function importCampaign(req, res, params) {
     if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
 
@@ -669,25 +712,101 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
 
     // Fresh identity for the whole subtree; `assetOps` pairs each referenced file
     // with the (old) zip-entry scene folder and the (new) on-disk scene folder.
-    const { campaign: fresh, assetOps } = remapCampaignIds(campaign, randomUUID);
+    // stripTiles discards any Tile Pyramid descriptor an older or tampered archive
+    // carries — the Pyramid is a derived cache, rebuilt from the original below
+    // (ADR-0017) — using the SAME helper the export side strips with, so the two
+    // directions can't drift on what "no Pyramid in the archive" means.
+    const { campaign: remapped, assetOps } = remapCampaignIds(campaign, randomUUID);
+    const fresh = stripTiles(remapped);
+
+    // Cap the Scene count before touching disk — a runaway archive is refused
+    // before a single byte is staged.
+    if (fresh.scenes.length > importLimits.maxScenes) {
+      return sendJson(res, 413, { error: 'This campaign has too many scenes to import.' });
+    }
 
     // parseImport already opened this buffer to validate; re-open it here to lift
-    // each entry's bytes for the copy-through. (It guaranteed every referenced
-    // entry exists, so a null entry below would be a genuine I/O surprise, caught
-    // by the same rollback as a failed write.)
+    // each entry's bytes. (It guaranteed every referenced entry exists, so a null
+    // entry below is a genuine I/O surprise, caught by the same rollback.)
     const zip = new AdmZip(body);
+    const staging = `staging-${randomUUID()}`;
+
+    // Phase A — stage the originals. A write failure here rolls the staging tree
+    // back and reports the same message the pre-tiling import always did.
     try {
       for (const op of assetOps) {
         const entry = zip.getEntry(`scenes/${op.oldSceneId}/${op.file}`);
         if (!entry) throw new Error(`missing entry scenes/${op.oldSceneId}/${op.file}`);
-        await assets.save(fresh.id, op.newSceneId, op.file, entry.getData());
+        await assets.save(staging, op.newSceneId, op.file, entry.getData());
       }
     } catch {
-      await assets.removeCampaign(fresh.id);
+      await assets.removeCampaign(staging);
       return sendJson(res, 500, { error: 'Import failed while writing files; nothing was changed.' });
     }
 
-    // Only after every byte has landed do we mutate the library index.
+    // Phase B — caps + generation. Everything runs against the staging tree; a
+    // failure anywhere removes it whole, so disk and the library are untouched.
+    try {
+      const bgScenes = fresh.scenes.filter((s) => s?.background?.file);
+
+      // Measure the decompressed originals and enforce the pixel caps BEFORE any
+      // Pyramid is generated. The exported w/h is untrusted, so the server reads
+      // the real dimensions from the staged bytes (readBackgroundMeta) and tiles
+      // against THOSE — the same value the cap was checked with.
+      const natives = [];
+      let totalPixels = 0;
+      for (const scene of bgScenes) {
+        const meta = await readBackgroundMeta(assets.pathOf(staging, scene.id, scene.background.file));
+        if (meta.animated) {
+          const e = new Error('animated images are not supported — flatten to a single frame');
+          e.code = 'ANIMATED';
+          throw e;
+        }
+        const pixels = meta.w * meta.h;
+        if (pixels > importLimits.maxScenePixels) {
+          const e = new Error('A background in this campaign is too large to import.');
+          e.status = 413;
+          throw e;
+        }
+        totalPixels += pixels;
+        natives.push({ w: meta.w, h: meta.h });
+      }
+      if (totalPixels > importLimits.maxTotalPixels) {
+        const e = new Error('This campaign is too large to import.');
+        e.status = 413;
+        throw e;
+      }
+
+      // Generate every Scene's Pyramid in the staging tree, reporting progress
+      // over the socket (ADR-0017: a large import is slower and progress-reported).
+      for (let i = 0; i < bgScenes.length; i += 1) {
+        const scene = bgScenes[i];
+        const native = natives[i];
+        const { tiles } = await buildPyramid(staging, scene.id, scene.background.file, native, 'import');
+        // Publish the server-measured Scene Space alongside the fresh descriptor.
+        scene.background = { ...scene.background, w: native.w, h: native.h, tiles };
+        broadcast({ type: 'import/progress', done: i + 1, total: bgScenes.length });
+      }
+    } catch (err) {
+      await assets.removeCampaign(staging);
+      const status = err.status ?? tileErrorStatus(err);
+      return sendJson(res, status, { error: err.message });
+    }
+
+    // Phase C — promote the completed staging tree to the final campaign id. Only
+    // after this rename do the fresh subtree's asset references resolve on disk.
+    try {
+      await assets.promoteCampaign(staging, fresh.id);
+    } catch {
+      await assets.removeCampaign(staging);
+      await assets.removeCampaign(fresh.id);
+      return sendJson(res, 500, { error: 'Import failed while finalising files; nothing was changed.' });
+    }
+
+    // Phase D — land the campaign in the library (assets already under its final
+    // id), then persist it durably. A snapshot BEFORE the apply lets a flush
+    // failure roll the in-memory library back to exactly what it was.
+    const before = store.getState();
     const message =
       mode === 'replace'
         ? { type: 'campaign/import', campaign: fresh, replaceId: target }
@@ -695,12 +814,28 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     const nextState = store.apply(message);
     if (!nextState) {
       // The subtree normalised to nothing, or the Replace target vanished after
-      // our re-check: undo the bytes so disk matches the untouched library.
+      // our re-check: remove the promoted dir so the untouched library never
+      // references orphaned assets.
       await assets.removeCampaign(fresh.id);
       return sendJson(res, 409, { error: 'Could not import this campaign.' });
     }
 
-    commit(nextState);
+    onChange?.(nextState);
+    try {
+      await flush();
+    } catch {
+      // The library never made it to disk. Undo the in-memory apply and remove
+      // the promoted dir so the whole import is as if it never happened — the
+      // clients were not told about the applied state yet, so nothing to unwind
+      // there.
+      store.restore(before);
+      await assets.removeCampaign(fresh.id);
+      return sendJson(res, 500, { error: 'Import failed while saving; nothing was changed.' });
+    }
+
+    // Now that the library is durable, tell every window.
+    broadcast({ type: 'state', state: nextState });
+
     // The replacement is the source of truth now, so the old campaign's assets
     // can go. Its library entry is already gone (its slot holds the import).
     if (mode === 'replace') await assets.removeCampaign(target);
@@ -877,6 +1012,9 @@ export async function startServer({ host = '127.0.0.1', dataDir = DATA_DIR, port
       unsaved = state;
       if (!saveTimer) saveTimer = setTimeout(flush, SAVE_DEBOUNCE_MS);
     },
+    // The import path awaits a durable save before reporting success (ADR-0017),
+    // so a committed import is on disk before the DM sees it land.
+    flush,
     assets,
   });
 

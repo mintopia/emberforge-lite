@@ -6,10 +6,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, readdir, stat } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, stat, access, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
+import sharp from 'sharp';
 
 import { createServer } from '../server/index.js';
 import { Store } from '../server/store.js';
@@ -26,6 +27,74 @@ const PNG_1x1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
   'base64',
 );
+
+// A minimal 2-frame animated GIF (spelled out; synthesised animated output is
+// unreliable across libvips builds). readBackgroundMeta reports pages > 1, so
+// generation must reject it — and the whole import with it.
+const ANIMATED_GIF = Buffer.from([
+  0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+  0x21, 0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30, 0x03, 0x01, 0x00, 0x00, 0x00,
+  0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+  0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+  0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+  0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+  0x3b,
+]);
+
+// A real, decodable PNG of an exact pixel size — a genuine background original
+// the server can measure and tile (ADR-0017: the server owns Scene Space).
+function imageOf(w, h) {
+  return sharp({ create: { width: w, height: h, channels: 3, background: { r: 20, g: 30, b: 40 } } })
+    .png()
+    .toBuffer();
+}
+
+async function pathExists(p) {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Build an import zip from a campaign subtree plus explicit entry bytes
+// (`[sceneId, file, bytes]`). Lets a test drive any background the generation
+// path must handle — a real image, an animated GIF, a stale tiles descriptor.
+function zipOf(campaign, entries) {
+  const zip = new AdmZip();
+  zip.addFile('campaign.json', Buffer.from(JSON.stringify(buildEnvelope(campaign, 'now'), null, 2), 'utf8'));
+  for (const [sceneId, file, bytes] of entries) zip.addFile(`scenes/${sceneId}/${file}`, bytes);
+  return zip.toBuffer();
+}
+
+// A one-scene campaign subtree referencing a single background (bg.png). An
+// optional `tiles` descriptor lets a test seed a STALE Pyramid an import must
+// discard.
+function oneSceneCampaign({ name = 'Imported', tiles } = {}) {
+  const background = { file: 'bg.png', w: 100, h: 100, mime: 'image/png' };
+  if (tiles) background.tiles = tiles;
+  return {
+    id: 'c',
+    name,
+    scenes: [{ id: 's1', name: 'Scene', background, fog: null, objects: [{ id: 'fog', type: 'fog' }] }],
+  };
+}
+
+// A two-scene campaign, each scene with its own small background — enough to
+// drive the per-Scene / total-pixel caps and the multi-scene progress stream.
+function twoSceneCampaign({ name = 'Imported' } = {}) {
+  const bg = () => ({ file: 'bg.png', w: 2, h: 2, mime: 'image/png' });
+  return {
+    id: 'c',
+    name,
+    scenes: [
+      { id: 's1', name: 'A', background: bg(), fog: null, objects: [{ id: 'fog', type: 'fog' }] },
+      { id: 's2', name: 'B', background: bg(), fog: null, objects: [{ id: 'fog', type: 'fog' }] },
+    ],
+  };
+}
 
 // A Store whose ids are stable (id1, id2, …) so tests can name what they mint.
 function seededStore(state) {
@@ -403,6 +472,218 @@ test('a write failure rolls back: library.json and disk are exactly as before', 
     assert.deepEqual(store.getState(), before);
     const left = await readdir(join(dir, 'campaigns')).catch(() => []);
     assert.deepEqual(left, [], 'the partial campaign folder was rolled back');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- ADR-0017: import regenerates each Scene's Tile Pyramid ------------------
+
+test('import regenerates every Scene Pyramid: a fresh descriptor and Tiles on disk', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  const { server, base } = await startTestServer(store, assets);
+  try {
+    // A real 1200×700 background → a multi-Level Pyramid the server must build.
+    const buf = zipOf(oneSceneCampaign(), [['s1', 'bg.png', await imageOf(1200, 700)]]);
+    const res = await fetch(`${base}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 200);
+    const { campaignId } = await res.json();
+
+    const scene = store.getState().campaigns[0].scenes[0];
+    const tiles = scene.background.tiles;
+    assert.ok(tiles, 'the imported Scene carries a rebuilt Pyramid descriptor');
+    assert.equal(tiles.size, 512);
+    assert.equal(tiles.format, 'webp');
+    assert.ok(tiles.levels >= 1, 'the Pyramid has at least one Level');
+    assert.ok(typeof tiles.baseId === 'string' && tiles.baseId.length > 0, 'a real baseId');
+    // The server, not the archive, owns Scene Space: w/h are the real dimensions.
+    assert.equal(scene.background.w, 1200);
+    assert.equal(scene.background.h, 700);
+
+    // The actual Tile bytes are on disk under the final campaign/scene folder.
+    const tileDir = assets.tilesDir(campaignId, scene.id, tiles.baseId);
+    assert.ok(await pathExists(join(tileDir, '0', '0_0.webp')), 'Level-0 Tile 0_0 exists');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('import discards an incoming (stale/tampered) tiles descriptor and rebuilds it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  const { server, base } = await startTestServer(store, assets);
+  try {
+    const stale = { size: 512, overlap: 1, format: 'webp', levels: 9, baseId: 'STALEBASEID0' };
+    const campaign = oneSceneCampaign({ tiles: stale });
+    const buf = zipOf(campaign, [['s1', 'bg.png', await imageOf(300, 200)]]);
+    const res = await fetch(`${base}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 200);
+    const { campaignId } = await res.json();
+
+    const scene = store.getState().campaigns[0].scenes[0];
+    assert.notEqual(scene.background.tiles.baseId, 'STALEBASEID0', 'the incoming baseId is discarded');
+    // Nothing was written under the stale baseId; the fresh one holds the Tiles.
+    assert.equal(
+      await pathExists(assets.tilesDir(campaignId, scene.id, 'STALEBASEID0')),
+      false,
+      'no directory under the discarded baseId',
+    );
+    assert.ok(
+      await pathExists(join(assets.tilesDir(campaignId, scene.id, scene.background.tiles.baseId), '0', '0_0.webp')),
+      'the rebuilt Pyramid is on disk',
+    );
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a generation failure changes nothing: library and disk untouched (all-or-nothing)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = seededStore();
+  store.apply({ type: 'campaign/create', name: 'Existing' }); // id1
+  const before = store.getState();
+  const { server, base } = await startTestServer(store, assets);
+  try {
+    // The background is an animated GIF — the Pyramid generator rejects it, so the
+    // whole import must roll back: no new campaign, no staged or promoted folder.
+    const buf = zipOf(oneSceneCampaign(), [['s1', 'bg.png', ANIMATED_GIF]]);
+    const res = await fetch(`${base}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 422, 'an animated background is the caller\'s fault');
+
+    assert.deepEqual(store.getState(), before, 'the library is byte-for-byte unchanged');
+    const left = await readdir(join(dir, 'campaigns')).catch(() => []);
+    assert.deepEqual(left, [], 'no staging or promoted folder survives');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- ADR-0017: import caps --------------------------------------------------
+
+test('import enforces the Scene-count cap before touching disk', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  const server = createServer({ store, assets, importLimits: { maxScenes: 1, maxScenePixels: 1e12, maxTotalPixels: 1e12 } });
+  const port = await server.listen(0);
+  try {
+    const buf = zipOf(twoSceneCampaign(), [
+      ['s1', 'bg.png', await imageOf(2, 2)],
+      ['s2', 'bg.png', await imageOf(2, 2)],
+    ]);
+    const res = await fetch(`http://127.0.0.1:${port}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 413);
+    assert.equal(store.getState().campaigns.length, 0, 'nothing landed in the library');
+    await assert.rejects(stat(join(dir, 'campaigns')), 'no bytes were staged');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('import rejects an oversized decompressed background before generation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  // A 2×2 image is 4 decompressed pixels; the per-Scene cap is 3.
+  const server = createServer({ store, assets, importLimits: { maxScenes: 100, maxScenePixels: 3, maxTotalPixels: 1e12 } });
+  const port = await server.listen(0);
+  try {
+    const buf = zipOf(oneSceneCampaign(), [['s1', 'bg.png', await imageOf(2, 2)]]);
+    const res = await fetch(`http://127.0.0.1:${port}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 413);
+    assert.equal(store.getState().campaigns.length, 0);
+    // Staged bytes are rolled back; no Pyramid was generated.
+    const left = await readdir(join(dir, 'campaigns')).catch(() => []);
+    assert.deepEqual(left, [], 'the staging tree was removed');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('import enforces the total-pixel cap across all Scenes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  // Two 2×2 backgrounds = 8 total pixels; the aggregate cap is 5.
+  const server = createServer({ store, assets, importLimits: { maxScenes: 100, maxScenePixels: 100, maxTotalPixels: 5 } });
+  const port = await server.listen(0);
+  try {
+    const buf = zipOf(twoSceneCampaign(), [
+      ['s1', 'bg.png', await imageOf(2, 2)],
+      ['s2', 'bg.png', await imageOf(2, 2)],
+    ]);
+    const res = await fetch(`http://127.0.0.1:${port}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 413);
+    assert.equal(store.getState().campaigns.length, 0);
+    const left = await readdir(join(dir, 'campaigns')).catch(() => []);
+    assert.deepEqual(left, [], 'nothing promoted');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- ADR-0017: promote-before-apply ordering --------------------------------
+
+test('an apply failure removes the promoted dir and leaves the library untouched', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  const before = store.getState();
+  // Generation + promote succeed; the library apply then returns null (as if the
+  // subtree normalised to nothing / a Replace target vanished). The just-promoted
+  // final dir must be removed so a committed library never references it.
+  const realApply = store.apply.bind(store);
+  store.apply = (m) => (m.type === 'campaign/import' ? null : realApply(m));
+
+  const { server, base } = await startTestServer(store, assets);
+  try {
+    const buf = zipOf(oneSceneCampaign(), [['s1', 'bg.png', await imageOf(64, 64)]]);
+    const res = await fetch(`${base}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 409);
+    assert.deepEqual(store.getState(), before, 'library unchanged');
+    const left = await readdir(join(dir, 'campaigns')).catch(() => []);
+    assert.deepEqual(left, [], 'the promoted dir was removed');
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a flush failure rolls the import back: promoted dir removed, in-memory library restored', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ef-import-'));
+  const assets = createAssetStore(dir);
+  const store = new Store();
+  const before = store.getState();
+  // The library apply lands in memory, but the durable flush fails — so the whole
+  // import must unwind: the promoted dir removed AND the in-memory library
+  // restored to exactly what it was (clients were never told about the apply).
+  const server = createServer({
+    store,
+    assets,
+    flush: async () => {
+      throw new Error('disk full');
+    },
+  });
+  const port = await server.listen(0);
+  try {
+    const buf = zipOf(oneSceneCampaign(), [['s1', 'bg.png', await imageOf(64, 64)]]);
+    const res = await fetch(`http://127.0.0.1:${port}/api/import?mode=new`, { method: 'POST', body: buf });
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: 'Import failed while saving; nothing was changed.' });
+    assert.deepEqual(store.getState(), before, 'the in-memory library is restored');
+    const left = await readdir(join(dir, 'campaigns')).catch(() => []);
+    assert.deepEqual(left, [], 'the promoted dir was removed');
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });

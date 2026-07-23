@@ -12,10 +12,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import sharp from 'sharp';
+import AdmZip from 'adm-zip';
 
 import { createServer, startServer } from '../server/index.js';
 import { Store } from '../server/store.js';
 import { createPersistence, createAssetStore } from '../server/persistence.js';
+import { buildEnvelope } from '../server/transfer.js';
 
 // --- helpers ---------------------------------------------------------------
 
@@ -1354,6 +1356,63 @@ test('startServer: binds an ephemeral port, serves /, persists state, close flus
     );
   } finally {
     if (handle) await handle.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// --- ADR-0017: import progress over the WebSocket ---------------------------
+
+test('import reports per-Scene progress over the WebSocket', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'ef-import-progress-'));
+  let handle = await startServer({ dataDir, host: '127.0.0.1' });
+  try {
+    const wsClient = new Client(`ws://127.0.0.1:${handle.port}/ws`);
+    await new Promise((resolve, reject) => {
+      wsClient.ws.once('open', resolve);
+      wsClient.ws.once('error', reject);
+    });
+    await wsClient.next(); // initial state snapshot
+
+    // A two-Scene campaign, each Scene a real background the server must tile —
+    // so generation yields two progress frames, one per Scene.
+    const campaign = {
+      id: 'c',
+      name: 'Progressed',
+      scenes: [
+        { id: 's1', name: 'A', background: { file: 'bg.png', w: 64, h: 64, mime: 'image/png' }, fog: null, objects: [{ id: 'fog', type: 'fog' }] },
+        { id: 's2', name: 'B', background: { file: 'bg.png', w: 64, h: 64, mime: 'image/png' }, fog: null, objects: [{ id: 'fog', type: 'fog' }] },
+      ],
+    };
+    const zip = new AdmZip();
+    zip.addFile('campaign.json', Buffer.from(JSON.stringify(buildEnvelope(campaign, 'now'))));
+    zip.addFile('scenes/s1/bg.png', await imageOf(64, 64));
+    zip.addFile('scenes/s2/bg.png', await imageOf(64, 64));
+
+    const res = await fetch(`http://127.0.0.1:${handle.port}/api/import?mode=new`, {
+      method: 'POST',
+      body: zip.toBuffer(),
+    });
+    assert.equal(res.status, 200);
+
+    // Drain frames until the final state broadcast; collect the progress ones.
+    const progress = [];
+    for (let i = 0; i < 20; i += 1) {
+      const msg = await wsClient.next();
+      if (msg.type === 'import/progress') progress.push(msg);
+      else if (msg.type === 'state') break;
+    }
+    wsClient.close();
+
+    assert.deepEqual(
+      progress.map((p) => ({ done: p.done, total: p.total })),
+      [
+        { done: 1, total: 2 },
+        { done: 2, total: 2 },
+      ],
+      'one progress frame per Scene, in order, up to the total',
+    );
+  } finally {
+    await handle.close();
     await rm(dataDir, { recursive: true, force: true });
   }
 });

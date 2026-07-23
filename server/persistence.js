@@ -152,6 +152,20 @@ export function createAssetStore(dir) {
     await rm(join(base, seg(campaignId)), { recursive: true, force: true });
   }
 
+  // Promote a fully-staged campaign tree to its final id (ADR-0017 import): an
+  // atomic rename of the whole `<from>` folder onto `<to>`. Import unpacks
+  // originals and generates every Scene's Tile Pyramid under a throwaway staging
+  // id, then promotes here — so the library is only ever pointed at assets that
+  // are already complete on disk under their FINAL id. `to` is a fresh, unused
+  // campaign id, so the rename lands on nothing; a same-filesystem rename is
+  // atomic, so a reader never sees a half-populated final folder.
+  async function promoteCampaign(fromId, toId) {
+    const src = join(base, seg(fromId));
+    const dst = join(base, seg(toId));
+    await mkdir(dirname(dst), { recursive: true });
+    await rename(src, dst);
+  }
+
   // Absolute path to an asset for serving, or null if `relPath` tries to escape
   // the Scene's folder. `relPath` is a client-supplied relative sub-path from an
   // asset URL — a single filename for the background/overlay/fog, or a nested
@@ -179,7 +193,7 @@ export function createAssetStore(dir) {
     }
   }
 
-  return { base, sceneDir, pathOf, tilesDir, save, read, remove, removeTiles, copyScene, removeCampaign, resolve };
+  return { base, sceneDir, pathOf, tilesDir, save, read, remove, removeTiles, copyScene, removeCampaign, promoteCampaign, resolve };
 }
 
 // Collapse a path segment to something that can't traverse the tree: no

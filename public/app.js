@@ -548,8 +548,21 @@ const sync = connectSync({
   },
   onMessage(msg) {
     if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
+    // While an import runs, the server generates each Scene's Tile Pyramid and
+    // reports progress (ADR-0017). Surface it in the same pill the import upload
+    // already owns, if one is live — otherwise it's a harmless no-op.
+    else if (msg.type === 'import/progress') onImportProgress(msg);
   },
 });
+
+// The progress pill for the import in flight, so a server-side generation frame
+// (import/progress) can update it. Set for the span of runCampaignImport's
+// commit and cleared when it settles; null the rest of the time.
+let activeImportTask = null;
+function onImportProgress({ done, total }) {
+  if (!activeImportTask || !Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return;
+  activeImportTask.label(`Generating backgrounds… ${done}/${total}`).fraction(done / total);
+}
 
 // --- optimistic local echo ---------------------------------------------------
 // The server stays the source of truth, but its echo takes a round trip, and
@@ -4798,7 +4811,11 @@ async function runCampaignImport(bytes) {
     }
     // Commit: send the same bytes. On success the WS broadcast re-renders the
     // library (appended, or in the replaced campaign's slot) — nothing to do here.
+    // The upload fraction drives the pill first; once the bytes land the server
+    // generates each Scene's Pyramid and streams import/progress, which
+    // onImportProgress folds into this same pill via activeImportTask.
     task.label('Importing campaign…').fraction(0);
+    activeImportTask = task;
     const commit = await uploadWithProgress(
       `/api/import?${query}`,
       { headers: { 'Content-Type': 'application/zip' }, body: bytes },
@@ -4814,6 +4831,8 @@ async function runCampaignImport(bytes) {
     console.error('Campaign import failed:', err);
     task.dismiss();
     await importFailed();
+  } finally {
+    activeImportTask = null;
   }
 }
 
