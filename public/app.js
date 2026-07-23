@@ -5,6 +5,7 @@
 
 import { connectSync } from './sync.js';
 import { startProgress, uploadWithProgress, downloadWithProgress } from './progress.js';
+import { filterDropFiles, dropRoute, rejectionMessage } from './drop-image.js';
 import { panCamera, resizeCamera, rotateCamera, defaultCamera, maxCameraWidth, viewerTopEdge } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapPointToCell, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
@@ -4869,9 +4870,19 @@ stageEl.addEventListener('keydown', (e) => {
   }
 });
 
-// Drag-and-drop an image file anywhere on the stage to set/replace the Presented
-// Scene's background. Only reacts to a file drag (not internal library reorders)
-// and only when something is presented to receive it.
+// OS drag-and-drop image import (ticket #75). Only intercepts drops that carry
+// actual files from the OS — not the app's internal library / group reorders
+// (those set dataTransfer.types to ['text/plain'] or similar, never 'Files').
+//
+// Routing rule: if the Scene has no background yet, the first dropped image
+// becomes the background (so a DM can drop a map directly from the file manager).
+// Once a background exists every dropped image is added as an overlay instead,
+// so subsequent drops augment without clobbering the map the DM chose. Multiple
+// files dropped at once follow the same rule — at most one background per drop
+// (the first), then overlays.
+//
+// Unsupported types and files over 64 MB are rejected via a progress-pill
+// task.fail(), matching how the existing upload functions surface errors.
 function draggingFiles(e) {
   return [...(e.dataTransfer?.types ?? [])].includes('Files');
 }
@@ -4887,11 +4898,33 @@ stageEl.addEventListener('drop', (e) => {
   if (!editingSceneId || !draggingFiles(e)) return;
   e.preventDefault();
   stageEl.classList.remove('is-drop');
-  const file = e.dataTransfer.files[0];
-  if (!file) return;
-  // A drop on the stage sets/replaces the background — the map's primary image.
-  // Overlays are added deliberately from the inspector's Overlays section (+ Add).
-  uploadBackground(editingSceneId, file);
+
+  const raw = [...e.dataTransfer.files];
+  if (raw.length === 0) return;
+
+  const { accepted, rejected } = filterDropFiles(raw);
+
+  // Surface rejected files via the progress-pill error channel so feedback is
+  // consistent with the rest of the upload validation UI.
+  const msg = rejectionMessage(rejected);
+  if (msg) {
+    const task = startProgress('Drop rejected');
+    task.fail(msg);
+  }
+
+  if (accepted.length === 0) return;
+
+  const found = findScene(editingSceneId);
+  const hasBackground = Boolean(found?.scene.background);
+  const routed = dropRoute(accepted, hasBackground);
+
+  for (const { file, route } of routed) {
+    if (route === 'background') {
+      uploadBackground(editingSceneId, file);
+    } else {
+      uploadOverlay(editingSceneId, file);
+    }
+  }
 });
 
 // --- camera framing ---------------------------------------------------------
