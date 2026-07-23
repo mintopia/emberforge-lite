@@ -22,6 +22,7 @@ function spyCommands() {
     'closeViewer',
     'openRecent',
     'about',
+    'checkForUpdates',
   ];
   const commands = {};
   for (const name of names) {
@@ -144,6 +145,19 @@ test('About fires the about command (off-mac, under Help)', () => {
   const template = buildMenuTemplate({ platform: 'linux', commands });
   findItem(template, 'About EmberForge Lite').click();
   assert.deepEqual(calls, [{ name: 'about', args: [] }]);
+});
+
+test('Check for updates… lives under Help on every platform, mac included', () => {
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const { commands, calls } = spyCommands();
+    const template = buildMenuTemplate({ platform, commands });
+    const help = template.find((m) => m.label === '&Help');
+    assert.ok(help, `a Help menu exists on ${platform}`);
+    const item = findItem(help.submenu, 'Check for updates…');
+    assert.ok(item, `Check for updates… is under Help on ${platform}`);
+    item.click();
+    assert.deepEqual(calls, [{ name: 'checkForUpdates', args: [] }]);
+  }
 });
 
 test('Recent Campaigns lists each recent and navigates on click', () => {

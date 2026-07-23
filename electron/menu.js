@@ -15,6 +15,9 @@
 //   openRecent(id) — navigate the DM window to a recent campaign; the only
 //       command that takes an argument (the chosen campaign id).
 //   about — show the About panel.
+//   checkForUpdates — manual update check (#78, ADR-0016): v1 ships unsigned
+//       so real auto-update is blocked, so this is a one-shot check against the
+//       latest published release rather than an electron-updater download.
 //
 // `recentCampaigns` is the pruned { id, name } list (recents.js); it becomes the
 // Recent Campaigns submenu. `platform` is process.platform — on darwin the app
@@ -135,12 +138,16 @@ export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {
   // Window: standard minimise/zoom/close roles (macOS also gets the window list).
   template.push({ role: 'windowMenu' });
 
-  // Help: About lives here off-mac (on mac it's in the app menu above). Keep the
-  // command wired through the same `about` indirection.
+  // Help: About lives here off-mac (on mac it's in the app menu above). Check
+  // for updates… lives here on EVERY platform, mac included — it's not an
+  // app-identity action like About/Quit, and ADR-0016 specifies it as a
+  // Help-menu link regardless of OS.
   const helpSubmenu = [];
   if (!isMac) {
     helpSubmenu.push({ label: 'About EmberForge Lite', click: () => commands.about() });
+    helpSubmenu.push({ type: 'separator' });
   }
+  helpSubmenu.push({ label: 'Check for updates…', click: () => commands.checkForUpdates() });
   template.push({ label: '&Help', role: 'help', submenu: helpSubmenu });
 
   return template;

@@ -15,13 +15,14 @@
 // Export/Import stay identical by construction. The "nothing open to export"
 // fallback below still applies — it fires before any dialog, when no campaign is open.
 
-import { Menu, dialog, app } from 'electron';
+import { Menu, dialog, app, shell } from 'electron';
 
 import { buildMenuTemplate } from './menu.js';
 import { pushRecent, prunedRecents } from './recents.js';
 import { openViewer, moveViewer } from './viewer.js';
 import { toggleViewerFullscreen, closeViewer } from './windows.js';
 import { parseHash, formatHash } from '../public/hashRoute.js';
+import { checkForUpdate } from './updates.js';
 
 const RECENTS_KEY = 'recentCampaigns';
 
@@ -79,6 +80,23 @@ function campaignName(store, campaignId) {
   return campaign ? campaign.name : null;
 }
 
+// Show a dialog offering "Open Releases Page" alongside a dismiss button, and
+// open `url` in the OS browser if the DM picks it. Shared by the
+// checkForUpdates command's failure and update-available cases below, which
+// differ only in dialog type/wording, not in this open-or-dismiss shape.
+async function promptOpenReleasesPage(dmWindow, { type, title, message, detail, dismissLabel, openIsDefault }, url) {
+  const { response } = await dialog.showMessageBox(dmWindow, {
+    type,
+    title,
+    message,
+    detail,
+    buttons: ['Open Releases Page', dismissLabel],
+    defaultId: openIsDefault ? 0 : 1,
+    cancelId: 1,
+  });
+  if (response === 0) shell.openExternal(url);
+}
+
 // Install the native application menu and keep it current. Wires the real
 // command callbacks, builds + sets the menu, and observes DM navigation so the
 // Recent Campaigns list tracks what the DM opens. Returns a `rebuild()` the
@@ -113,6 +131,54 @@ export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen })
         message: 'EmberForge Lite',
         detail: `Version ${app.getVersion()}`,
       });
+    },
+    // Manual update check (#78, ADR-0016): v1 ships unsigned, so real
+    // electron-updater auto-update is blocked (Squirrel.Mac refuses unsigned
+    // updates) until code signing lands. This is a one-shot check against the
+    // latest published GitHub Release — it only reports and links, it never
+    // downloads or installs anything itself.
+    checkForUpdates: async () => {
+      const result = await checkForUpdate({ currentVersion: app.getVersion() });
+
+      if (!result.ok) {
+        await promptOpenReleasesPage(
+          dmWindow,
+          {
+            type: 'warning',
+            title: 'Check for Updates',
+            message: "Couldn't check for updates",
+            detail: `${result.error}\n\nYou can check the releases page yourself.`,
+            dismissLabel: 'OK',
+            openIsDefault: false,
+          },
+          result.url,
+        );
+        return;
+      }
+
+      if (result.hasUpdate) {
+        await promptOpenReleasesPage(
+          dmWindow,
+          {
+            type: 'info',
+            title: 'Check for Updates',
+            message: `A new version is available: v${result.latestVersion}`,
+            detail:
+              `You're running v${app.getVersion()}. EmberForge Lite ships unsigned in v1, ` +
+              'so updates are manual — download the new build from the releases page.',
+            dismissLabel: 'Later',
+            openIsDefault: true,
+          },
+          result.url,
+        );
+      } else {
+        dialog.showMessageBox(dmWindow, {
+          type: 'info',
+          title: 'Check for Updates',
+          message: "You're up to date",
+          detail: `EmberForge Lite v${app.getVersion()} is the latest version.`,
+        });
+      }
     },
   };
 
