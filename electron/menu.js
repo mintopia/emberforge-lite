@@ -10,8 +10,8 @@
 //
 //   newCampaign, exportCampaign, importCampaign  — bridge to the web app's
 //       header/row controls (main.js drives the DOM via the DM webContents).
-//   openViewer, moveViewerDisplay, toggleViewerFullscreen — the native Viewer
-//       actions from windows.js / viewer.js (#72).
+//   openViewer, moveViewerDisplay, toggleViewerFullscreen, closeViewer — the
+//       native Viewer actions from windows.js / viewer.js (#72).
 //   openRecent(id) — navigate the DM window to a recent campaign; the only
 //       command that takes an argument (the chosen campaign id).
 //   about — show the About panel.
@@ -93,6 +93,23 @@ export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {
     ],
   });
 
+  // View: the DM window's own reload / DevTools / zoom, via standard roles. These
+  // are otherwise unreachable once a custom application menu replaces Electron's
+  // default (the default View submenu is where those accelerators normally live).
+  // Distinct from the Viewer menu below, which drives the separate player window.
+  template.push({
+    label: '&View',
+    submenu: [
+      { role: 'reload' },
+      { role: 'forceReload' },
+      { role: 'toggleDevTools' },
+      { type: 'separator' },
+      { role: 'resetZoom' },
+      { role: 'zoomIn' },
+      { role: 'zoomOut' },
+    ],
+  });
+
   // Viewer: the native Viewer actions (#72's window/viewer modules). Open, move
   // to another display (a no-op with one monitor; the callback guards that), and
   // toggle fullscreen — each with an accelerator.
@@ -110,6 +127,8 @@ export function buildMenuTemplate({ platform, recentCampaigns = [], commands = {
         accelerator: 'CmdOrCtrl+Shift+F',
         click: () => commands.toggleViewerFullscreen(),
       },
+      { type: 'separator' },
+      { label: 'Close Viewer', click: () => commands.closeViewer() },
     ],
   });
 

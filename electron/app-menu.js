@@ -20,7 +20,7 @@ import { Menu, dialog, app } from 'electron';
 import { buildMenuTemplate } from './menu.js';
 import { pushRecent, prunedRecents } from './recents.js';
 import { openViewer, moveViewer } from './viewer.js';
-import { toggleViewerFullscreen } from './windows.js';
+import { toggleViewerFullscreen, closeViewer } from './windows.js';
 import { parseHash, formatHash } from '../public/hashRoute.js';
 
 const RECENTS_KEY = 'recentCampaigns';
@@ -101,6 +101,7 @@ export function installAppMenu({ dmWindow, store, settings, viewerUrl, screen })
     openViewer: () => openViewer({ viewerUrl, screen, settings }),
     moveViewerDisplay: () => moveViewer({ screen, settings }),
     toggleViewerFullscreen: () => toggleViewerFullscreen(),
+    closeViewer: () => closeViewer(),
     openRecent: (campaignId) => {
       const hash = hashForCampaign(store, campaignId);
       if (hash) dmWindow.webContents.executeJavaScript(`location.hash = ${JSON.stringify(hash)};`, true);

@@ -198,3 +198,11 @@ export function toggleViewerFullscreen() {
   if (!viewerWindow) return;
   viewerWindow.setFullScreen(!viewerWindow.isFullScreen());
 }
+
+// Close the open Viewer from the menu. A fullscreen, chrome-free Viewer has no
+// close button of its own, so this is the DM's way out. No-op with no Viewer;
+// the `closed` handler above nulls the reference and stops the sleep guard.
+export function closeViewer() {
+  if (!viewerWindow) return;
+  viewerWindow.close();
+}

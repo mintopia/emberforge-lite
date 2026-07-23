@@ -19,6 +19,7 @@ function spyCommands() {
     'openViewer',
     'moveViewerDisplay',
     'toggleViewerFullscreen',
+    'closeViewer',
     'openRecent',
     'about',
   ];
@@ -56,6 +57,16 @@ test('template exposes File / Edit / Viewer / Window / Help top-level menus', ()
   assert.ok(labels.includes('&Help'));
   // windowMenu is role-only.
   assert.ok(template.some((m) => m.role === 'windowMenu'));
+});
+
+test('View menu exposes reload and DevTools roles (unreachable under a custom menu otherwise)', () => {
+  const { commands } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  const view = template.find((m) => m.label === '&View');
+  assert.ok(view, 'a View menu exists');
+  const roles = view.submenu.map((i) => i.role);
+  assert.ok(roles.includes('reload'));
+  assert.ok(roles.includes('toggleDevTools'));
 });
 
 test('on macOS the app-name menu is first and carries About + Quit', () => {
@@ -119,6 +130,13 @@ test('Viewer items carry accelerators and fire their commands', () => {
     calls.map((c) => c.name),
     ['openViewer', 'moveViewerDisplay', 'toggleViewerFullscreen'],
   );
+});
+
+test('Close Viewer fires its command', () => {
+  const { commands, calls } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  findItem(template, 'Close Viewer').click();
+  assert.deepEqual(calls, [{ name: 'closeViewer', args: [] }]);
 });
 
 test('About fires the about command (off-mac, under Help)', () => {
