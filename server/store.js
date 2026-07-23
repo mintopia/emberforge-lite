@@ -294,6 +294,32 @@ export class Store {
     this.#state = migrateLibrary(structuredClone(state));
   }
 
+  // Why a client-minted `campaign/create` id would be rejected, or null if the
+  // create would be honoured (ADR-0018 §3.9): no id → server mints (ok); a
+  // well-formed, non-colliding id → honoured (ok); a malformed or colliding id →
+  // a human reason. Shared by the reducer (which returns null to reject) and the
+  // public createRejectionReason below (which lets the socket layer echo the reason
+  // back — the reducer's bare null is indistinguishable from any other no-op).
+  #createIdError(message) {
+    if (message.id === undefined) return null;
+    if (typeof message.id !== 'string' || !UUID_PATTERN.test(message.id)) {
+      return 'That campaign id is not valid.';
+    }
+    if (this.#state.campaigns.some((c) => c.id === message.id)) {
+      return 'That campaign id is already in use.';
+    }
+    return null;
+  }
+
+  // The reason a `campaign/create` would be rejected, or null when it would be
+  // honoured. Exposed so the socket layer can send `campaign/create-rejected` to the
+  // sender: apply() signals a rejection only by returning null, which a stray/no-op
+  // message also does, so the create path checks this first (ADR-0018 §3.9).
+  createRejectionReason(message) {
+    if (message?.type !== 'campaign/create') return null;
+    return this.#createIdError(message);
+  }
+
   // Apply an inbound change message and return the new state. Unknown, malformed
   // or no-op messages are ignored (null is returned, state unchanged) so a stray
   // client can never crash the server or trigger an empty broadcast.
@@ -316,9 +342,15 @@ export class Store {
 
     switch (message.type) {
       case 'campaign/create': {
+        // The client may mint the Campaign id and send it (ADR-0018 §3.9), so
+        // create/import activation can key on a real id. Honour a well-formed,
+        // non-colliding provided id verbatim; REJECT (return null) an invalid or
+        // colliding one rather than silently minting a different id — a re-mint
+        // would strand the client's pending activation. No id → server mints (legacy).
+        if (this.#createIdError(message)) return null;
         const name = isNonEmptyString(message.name) ? message.name.trim() : 'Untitled campaign';
-        const campaign = { id: this.#newId(), name, scenes: [] };
-        return { ...state, campaigns: [...campaigns, campaign] };
+        const id = message.id !== undefined ? message.id : this.#newId();
+        return { ...state, campaigns: [...campaigns, { id, name, scenes: [] }] };
       }
 
       case 'campaign/rename': {

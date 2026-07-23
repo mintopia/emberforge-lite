@@ -170,6 +170,66 @@ test('subscribeCommit supports several subscribers and each fires per commit', a
   }
 });
 
+test('a well-formed client-minted create id is honoured and broadcast', async () => {
+  // New Campaign has the client mint the id and send it (ADR-0018 §3.9); the server
+  // honours it verbatim so the client's check-then-pend activation keys on a real id.
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const client = new Client(url);
+  const NEW_ID = '11111111-2222-4333-8444-555555555555';
+  try {
+    await client.next(); // initial snapshot
+    client.send({ type: 'campaign/create', id: NEW_ID, name: 'Client Minted' });
+    const frame = await client.next();
+    assert.equal(frame.type, 'state');
+    const created = frame.state.campaigns.find((c) => c.id === NEW_ID);
+    assert.ok(created, 'the campaign lands under the client-minted id, not a re-mint');
+    assert.equal(created.name, 'Client Minted');
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('a colliding client-minted create id is rejected with a create-rejected echo', async () => {
+  // The server must REJECT rather than silently mint a different id — a re-mint would
+  // strand the client's pending activation. The rejection comes back on the sender's
+  // socket as campaign/create-rejected (the non-state channel), carrying the offending
+  // id and a reason; no state frame is broadcast.
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const client = new Client(url);
+  try {
+    await client.next(); // initial snapshot
+    // 'c' is the seeded campaign's id — re-using it collides.
+    client.send({ type: 'campaign/create', id: 'c', name: 'Collides' });
+    const reply = await client.next();
+    assert.equal(reply.type, 'campaign/create-rejected');
+    assert.equal(reply.id, 'c');
+    assert.equal(typeof reply.reason, 'string');
+    assert.ok(reply.reason.length > 0);
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('a malformed client-minted create id is rejected with a create-rejected echo', async () => {
+  const { server, url } = await startTestServer({ store: seededStore() });
+  const client = new Client(url);
+  try {
+    await client.next(); // initial snapshot
+    client.send({ type: 'campaign/create', id: 'not-a-uuid', name: 'Bad' });
+    const reply = await client.next();
+    assert.equal(reply.type, 'campaign/create-rejected');
+    assert.equal(reply.id, 'not-a-uuid');
+    assert.equal(typeof reply.reason, 'string');
+    // The library is unchanged — no phantom campaign under a server id.
+    assert.equal(server.store.getState().campaigns.length, 1);
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
 test('presenting a scene broadcasts it to the Viewer', async () => {
   const { server, url } = await startTestServer({ store: seededStore() });
   const dm = new Client(url);

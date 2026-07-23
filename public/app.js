@@ -66,6 +66,7 @@ import {
   reconcileActive,
   presentStopForLeave,
   pendingStopApplies,
+  activationForTarget,
 } from './activeCampaignState.js';
 import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
@@ -118,6 +119,15 @@ let linkStatus = 'connecting';
 // the moment the Presented Scene is no longer the stale one (cleared, or another
 // window presented something else — pendingStopApplies), never only on null.
 let pendingPresentStop = null;
+
+// The Campaign a create/import is waiting to activate (ADR-0018 §3.9), or null.
+// Creating or importing a Campaign makes it the Active Campaign, but activating an id
+// the current library doesn't yet hold would be bounced to Landing by reconcileActive
+// — and the state broadcast can arrive before OR after the create/import response. So
+// we check-then-pend: activate now if the id is already present, else stash it here and
+// activate on the first snapshot that includes it (resolvePendingActivation). Cleared
+// on that activation, and on a `campaign/create-rejected` echo for the same id.
+let pendingActivationCampaignId = null;
 
 // The DM's local pan/zoom of the stage — a pure view transform on the map, wholly
 // independent of the Camera (which frames the Viewer). Reset on Scene change.
@@ -560,6 +570,9 @@ const sync = connectSync({
     // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
     // the fresh snapshot before rendering (ADR-0018 §3.8).
     reassertPendingPresentStop();
+    // A create/import waiting on its Campaign activates on the first snapshot that
+    // includes it — the check-then-pend race, resolved before we render (§3.9).
+    resolvePendingActivation();
     reapplyOptimistic(state);
     scheduleStateRender();
   },
@@ -583,6 +596,10 @@ const sync = connectSync({
     // reports progress (ADR-0017). Surface it in the same pill the import upload
     // already owns, if one is live — otherwise it's a harmless no-op.
     else if (msg.type === 'import/progress') onImportProgress(msg);
+    // A client-minted create id the server refused (ADR-0018 §3.9): it never
+    // broadcasts state, so the pending activation would strand forever. Clear it and
+    // surface the failure — routed here, the non-state channel, not through onState.
+    else if (msg.type === 'campaign/create-rejected') onCreateRejected(msg);
   },
 });
 
@@ -935,7 +952,7 @@ function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(n
       // restore the hash the aborted navigation may have moved ahead of active state.
       startProgress("Can't switch campaigns while reconnecting").note();
       canonicalizeHash();
-      return;
+      return false;
     }
     const leaving = activeCampaign(); // captured before the fields change below
     stopPresent(staleSceneId);
@@ -958,6 +975,47 @@ function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(n
   restoreViewState(); // remembered chrome for the newly-opened Scene (or defaults)
   canonicalizeHash();
   render(); // render's reconcileEditing constrains a foreign target to the Campaign
+  return true;
+}
+
+// Activate a freshly created/imported Campaign, race-free against the state
+// broadcast (ADR-0018 §3.9). The broadcast that carries the new Campaign can arrive
+// before OR after the create/import response, and activating an id the library
+// doesn't yet hold would be bounced to Landing by reconcileActive. So check-then-pend:
+// activate now if the id is already present; else stash it and let the snapshot that
+// first includes it activate it (resolvePendingActivation). Reuses activateCampaign,
+// so a fresh Campaign inherits the leave-stops-Present invariant for free — if a Scene
+// was On Air, the Viewer blanks.
+function activateOnceAvailable(targetCampaignId) {
+  const { activateNow, pendingActivationCampaignId: pending } = activationForTarget({
+    campaigns: state.campaigns,
+    targetCampaignId,
+  });
+  // A blocked activation (Viewer-blanking leave while disconnected) re-pends so a
+  // later snapshot / reconnect retries — the same rule resolvePendingActivation uses.
+  if (activateNow) {
+    if (activateCampaign(targetCampaignId) === false) pendingActivationCampaignId = targetCampaignId;
+  } else {
+    pendingActivationCampaignId = pending;
+  }
+}
+
+// Resolve a pending create/import activation against the current snapshot (§3.9). Run
+// on each state frame: once the pended Campaign appears in the library, activate it —
+// exactly once, since the pending id is cleared before we activate (and only kept if
+// the activation is blocked while disconnected, so a reconnect snapshot can retry).
+function resolvePendingActivation() {
+  if (!pendingActivationCampaignId) return;
+  const { activateNow } = activationForTarget({
+    campaigns: state.campaigns,
+    targetCampaignId: pendingActivationCampaignId,
+  });
+  if (!activateNow) return;
+  const target = pendingActivationCampaignId;
+  pendingActivationCampaignId = null;
+  // A blocked activation (Viewer-blanking leave while disconnected) re-pends so a
+  // later snapshot / reconnect retries; a within-window activation always succeeds.
+  if (activateCampaign(target) === false) pendingActivationCampaignId = target;
 }
 
 // Open a Scene for editing in the DM View (view-local; sends nothing). Presenting
@@ -5014,7 +5072,16 @@ document.querySelector('[data-action="new-campaign"]').addEventListener('click',
     placeholder: 'Untitled campaign',
     confirmLabel: 'Create',
   });
-  if (name) sync.send({ type: 'campaign/create', name });
+  if (!name) return;
+  // The client mints the Campaign id and sends it (ADR-0018 §3.9), so the activation
+  // can key on a real id the moment the create lands. The server honours a well-formed,
+  // non-colliding id and otherwise echoes campaign/create-rejected (onCreateRejected).
+  const id = crypto.randomUUID();
+  sync.send({ type: 'campaign/create', id, name });
+  // Creating a Campaign makes it the Active Campaign — check-then-pend against the
+  // broadcast that will carry it (which stops any current presentation via the
+  // invariant, blanking the Viewer if a Scene was On Air).
+  activateOnceAvailable(id);
 });
 
 // Decode the base64 archive the desktop picker (#74) hands back into an
@@ -5079,6 +5146,12 @@ async function runCampaignImport(bytes) {
     );
     if (commit.ok) {
       task.done();
+      // Importing a Campaign makes the resulting Campaign the Active Campaign (new and
+      // replace modes). Read the id from the response (index.js returns it after the
+      // commit's broadcast, so the broadcast may already have landed) and check-then-pend
+      // against it — race-free either ordering (ADR-0018 §3.9).
+      const { campaignId } = commit.json();
+      if (campaignId) activateOnceAvailable(campaignId);
     } else {
       task.dismiss();
       await importFailed(commit.json().error);
@@ -5131,6 +5204,26 @@ function importFailed(message) {
   return confirmDialog({
     title: 'Import failed',
     body: message || 'This campaign could not be imported.',
+    confirmLabel: 'OK',
+  });
+}
+
+// The server refused a client-minted create id (ADR-0018 §3.9) — a malformed or
+// colliding id, never a silent re-mint. The create never broadcasts, so clear the
+// pending activation it can no longer resolve (else it would strand), and surface the
+// failure through the same OK-only modal an import failure uses.
+function onCreateRejected({ id, reason }) {
+  if (pendingActivationCampaignId === id) pendingActivationCampaignId = null;
+  createFailed(reason);
+}
+
+// Surface a create failure in-band, reusing importFailed's OK-only-modal pattern (no
+// toast/notice system exists). The server sends one clear reason; show it, or a
+// fallback when we have none.
+function createFailed(message) {
+  return confirmDialog({
+    title: 'Couldn’t create campaign',
+    body: message || 'This campaign could not be created.',
     confirmLabel: 'OK',
   });
 }

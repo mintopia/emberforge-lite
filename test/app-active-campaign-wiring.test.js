@@ -117,6 +117,69 @@ test('stopPresent tracks the stale id and sends a present-stop (present with no 
   assert.match(stop, /sync\.send\(\{\s*type:\s*'present',\s*sceneId:\s*null\s*\}\)/);
 });
 
+// --- Create/import activation: client-minted id + check-then-pend (§3.9) -------
+
+test('New Campaign mints the id client-side and check-then-pends its activation', () => {
+  // The header New Campaign click handler (the DOM control the menu bridge drives):
+  // mint a UUID, send it with the create, then activate the fresh Campaign once the
+  // broadcast carries it.
+  const idx = src.indexOf("document.querySelector('[data-action=\"new-campaign\"]').addEventListener");
+  assert.notEqual(idx, -1, 'the New Campaign header handler must exist');
+  const body = src.slice(idx, idx + 1200);
+  assert.match(body, /crypto\.randomUUID\(\)/, 'the client mints the Campaign id');
+  assert.match(body, /sync\.send\(\{\s*type:\s*'campaign\/create',\s*id,\s*name\s*\}\)/, 'the id is sent with the create');
+  assert.match(body, /activateOnceAvailable\(id\)/, 'creating a Campaign activates it (check-then-pend)');
+});
+
+test('import reads the created campaignId and check-then-pends its activation', () => {
+  // The /api/import response carries { ok, campaignId } (new and replace); the client
+  // reads it and activates the resulting Campaign, race-free against the broadcast.
+  const idx = src.indexOf('async function runCampaignImport');
+  const body = src.slice(idx, idx + 3200);
+  assert.match(body, /campaignId\s*\}\s*=\s*commit\.json\(\)/, 'reads campaignId from the import response');
+  assert.match(body, /activateOnceAvailable\(campaignId\)/, 'importing a Campaign activates it');
+});
+
+test('activateOnceAvailable is the check-then-pend entry, reusing activateCampaign', () => {
+  const idx = src.indexOf('function activateOnceAvailable');
+  assert.notEqual(idx, -1, 'activateOnceAvailable must exist');
+  const body = src.slice(idx, idx + 700);
+  // Consults the pure decision, activates now when present, else stashes the pending id.
+  assert.match(body, /activationForTarget\(/);
+  assert.match(body, /activateCampaign\(targetCampaignId\)/);
+  assert.match(body, /pendingActivationCampaignId\s*=/);
+});
+
+test('a pending activation resolves on the snapshot that includes it, exactly once', () => {
+  // resolvePendingActivation runs on each state frame; it clears the pending id before
+  // activating so it can never fire twice, and is wired into onState.
+  const idx = src.indexOf('function resolvePendingActivation');
+  assert.notEqual(idx, -1, 'resolvePendingActivation must exist');
+  const body = src.slice(idx, idx + 700);
+  assert.match(body, /activationForTarget\(/);
+  assert.match(body, /pendingActivationCampaignId\s*=\s*null/, 'clears the pending id before activating');
+  assert.match(body, /activateCampaign\(/);
+  const onState = src.slice(src.indexOf('onState(next)'), src.indexOf('onState(next)') + 900);
+  assert.match(onState, /resolvePendingActivation\(\)/, 'onState resolves any pending activation');
+});
+
+test('campaign/create-rejected clears the pending activation and shows the OK-only modal', () => {
+  // A refused client-minted id never broadcasts, so it is routed through the non-state
+  // channel (onMessage), where it clears the stranded pending id and surfaces failure.
+  const onMessage = src.slice(src.indexOf('onMessage(msg)'), src.indexOf('onMessage(msg)') + 900);
+  assert.match(onMessage, /campaign\/create-rejected/, 'routed through the non-state message channel');
+  assert.match(onMessage, /onCreateRejected\(/);
+  const idx = src.indexOf('function onCreateRejected');
+  assert.notEqual(idx, -1, 'onCreateRejected must exist');
+  const body = src.slice(idx, idx + 500);
+  assert.match(body, /pendingActivationCampaignId\s*===\s*id/, 'clears the pending id only when it matches');
+  assert.match(body, /pendingActivationCampaignId\s*=\s*null/);
+  assert.match(body, /createFailed\(/, 'surfaces the failure via the OK-only modal');
+  // The modal reuses importFailed's confirm-dialog OK-only pattern.
+  const modal = src.slice(src.indexOf('function createFailed'), src.indexOf('function createFailed') + 300);
+  assert.match(modal, /confirmLabel:\s*'OK'/);
+});
+
 test('the library-level per-Campaign collapse Set is retired', () => {
   // ADR-0018: one Campaign, nothing to collapse between. The old module-level
   // `collapsed` Set and its toggle listener must be gone (collapsedGroups, the

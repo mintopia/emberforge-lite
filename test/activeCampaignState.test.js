@@ -222,3 +222,51 @@ test('pendingStopApplies: clears when another window presented something else (n
   // keep fighting it and blank their Scene.
   assert.equal(pendingStopApplies({ presentedSceneId: 's5', staleSceneId: 's2' }), false);
 });
+
+// --- activationForTarget: create/import check-then-pend (ADR-0018 §3.9) ---------
+// A freshly created/imported Campaign must become active, but activating an id the
+// current snapshot doesn't yet hold would be bounced to Landing by reconcileActive,
+// and the state broadcast can arrive BEFORE or AFTER the create/import response. The
+// decision: activate now iff the target is already present; else pend and activate on
+// the first snapshot that includes it. Exactly once, either ordering.
+
+import { activationForTarget } from '../public/activeCampaignState.js';
+
+test('activationForTarget: broadcast-before-response — target already present → activate now, nothing pends', () => {
+  // The state broadcast landed first, so state.campaigns already holds the new id by
+  // the time the response is read: activate immediately, pend nothing.
+  const withNew = [...campaigns, { id: 'c9', name: 'New', scenes: [] }];
+  const out = activationForTarget({ campaigns: withNew, targetCampaignId: 'c9' });
+  assert.deepEqual(out, { activateNow: true, pendingActivationCampaignId: null });
+});
+
+test('activationForTarget: response-before-broadcast — target absent → pend it, activate later', () => {
+  // The response was read before the broadcast: the id isn't in the library yet, so
+  // stash it as pending; the snapshot that first includes it will activate it.
+  const out = activationForTarget({ campaigns, targetCampaignId: 'c9' });
+  assert.deepEqual(out, { activateNow: false, pendingActivationCampaignId: 'c9' });
+});
+
+test('activationForTarget: the pended id activates exactly once, on the snapshot that includes it', () => {
+  // First pass (id absent) pends; a later pass with the id present flips to activateNow
+  // — the single activation edge. Re-evaluating an already-present target stays
+  // activateNow (idempotent), and the caller clears the pending id on that edge so it
+  // never fires twice.
+  const pended = activationForTarget({ campaigns, targetCampaignId: 'c9' });
+  assert.equal(pended.activateNow, false);
+  const withNew = [...campaigns, { id: 'c9', name: 'New', scenes: [] }];
+  const ready = activationForTarget({ campaigns: withNew, targetCampaignId: 'c9' });
+  assert.equal(ready.activateNow, true);
+  assert.equal(ready.pendingActivationCampaignId, null);
+});
+
+test('activationForTarget: a null/absent target never activates and never pends', () => {
+  assert.deepEqual(activationForTarget({ campaigns, targetCampaignId: null }), {
+    activateNow: false,
+    pendingActivationCampaignId: null,
+  });
+  assert.deepEqual(activationForTarget({ campaigns: [], targetCampaignId: undefined }), {
+    activateNow: false,
+    pendingActivationCampaignId: null,
+  });
+});

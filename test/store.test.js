@@ -54,6 +54,67 @@ test('a blank campaign name falls back to a default', () => {
   assert.equal(state.campaigns[0].name, 'Untitled campaign');
 });
 
+// --- Client-minted Campaign id: honour, or reject (ADR-0018 §3.9) -----------
+// create/import activation keys on a real Campaign id, so New Campaign has the
+// client mint the id and send it. The server HONOURS a well-formed, non-colliding
+// id verbatim, and otherwise REJECTS the create (returns null) — it must never
+// silently mint a different id, which would strand the client's pending activation.
+
+const UUID_A = '11111111-2222-4333-8444-555555555555';
+const UUID_B = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+test('a well-formed, non-colliding client-minted id is honoured verbatim', () => {
+  const store = seededStore();
+  const state = store.apply({ type: 'campaign/create', id: UUID_A, name: 'Ashfall' });
+  assert.equal(state.campaigns[0].id, UUID_A);
+  assert.equal(state.campaigns[0].name, 'Ashfall');
+});
+
+test('an omitted id still mints server-side (legacy create path)', () => {
+  const store = seededStore();
+  const state = store.apply({ type: 'campaign/create', name: 'Legacy' });
+  assert.equal(state.campaigns[0].id, 'id1');
+});
+
+test('a malformed client-minted id is rejected, not silently re-minted', () => {
+  const store = seededStore();
+  // No-op (null), and crucially the library stays empty — a re-mint would append a
+  // campaign under a server id and strand the client's pending activation.
+  assert.equal(store.apply({ type: 'campaign/create', id: 'not-a-uuid', name: 'Bad' }), null);
+  assert.equal(store.getState().campaigns.length, 0);
+});
+
+test('a non-string client-minted id is rejected', () => {
+  const store = seededStore();
+  assert.equal(store.apply({ type: 'campaign/create', id: 42, name: 'Bad' }), null);
+  assert.equal(store.getState().campaigns.length, 0);
+});
+
+test('a colliding client-minted id is rejected, leaving the existing campaign intact', () => {
+  const store = seededStore();
+  store.apply({ type: 'campaign/create', id: UUID_A, name: 'First' });
+  // Same id again → rejected; the first campaign is untouched, no duplicate lands.
+  assert.equal(store.apply({ type: 'campaign/create', id: UUID_A, name: 'Second' }), null);
+  const campaigns = store.getState().campaigns;
+  assert.equal(campaigns.length, 1);
+  assert.equal(campaigns[0].name, 'First');
+});
+
+test('createRejectionReason: null when honoured, a reason string when rejected', () => {
+  const store = seededStore();
+  // A well-formed id on an empty library is honoured → no reason.
+  assert.equal(store.createRejectionReason({ type: 'campaign/create', id: UUID_A, name: 'Ok' }), null);
+  // An omitted id is honoured (server mints) → no reason.
+  assert.equal(store.createRejectionReason({ type: 'campaign/create', name: 'Ok' }), null);
+  // Malformed → a reason.
+  assert.equal(typeof store.createRejectionReason({ type: 'campaign/create', id: 'nope' }), 'string');
+  // Colliding → a reason.
+  store.apply({ type: 'campaign/create', id: UUID_B, name: 'Taken' });
+  assert.equal(typeof store.createRejectionReason({ type: 'campaign/create', id: UUID_B }), 'string');
+  // A non-create message is never a create-rejection.
+  assert.equal(store.createRejectionReason({ type: 'campaign/rename', id: UUID_B, name: 'X' }), null);
+});
+
 test('renaming a campaign changes only its name', () => {
   const store = seededStore();
   drive(store, [{ type: 'campaign/create', name: 'Old' }]);

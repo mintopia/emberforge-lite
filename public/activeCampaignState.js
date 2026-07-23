@@ -132,6 +132,29 @@ export function presentStopForLeave({ campaigns, leavingCampaignId, presentedSce
   return leaving.scenes.some((s) => s.id === presentedSceneId) ? presentedSceneId : null;
 }
 
+// Create/import activation, the check-then-pend decision (ADR-0018 §3.9). Creating
+// or importing a Campaign makes it the Active Campaign, but activating an id the
+// current `campaigns` snapshot doesn't yet hold would be bounced straight back to
+// Landing by reconcileActive — and the state broadcast can arrive BEFORE the
+// create/import response (an import commits and broadcasts before its HTTP response
+// is read) or after it. So we never activate a not-yet-present id: given a target,
+// if `campaigns` already holds it → activate now (pend nothing); else stash it as the
+// pending activation and activate on the first snapshot that includes it. The caller
+// clears the pending id the moment `activateNow` flips true, so it activates exactly
+// once regardless of ordering.
+//
+// @param {object} args
+// @param {Array<{id:string}>} args.campaigns
+// @param {string|null|undefined} args.targetCampaignId  the freshly created/imported id
+// @returns {{activateNow:boolean, pendingActivationCampaignId:string|null}}
+export function activationForTarget({ campaigns, targetCampaignId }) {
+  if (!targetCampaignId) return { activateNow: false, pendingActivationCampaignId: null };
+  const present = (campaigns ?? []).some((c) => c.id === targetCampaignId);
+  return present
+    ? { activateNow: true, pendingActivationCampaignId: null }
+    : { activateNow: false, pendingActivationCampaignId: targetCampaignId };
+}
+
 // The pending present-stop clear condition (ADR-0018 §3.8). `sync.send` drops
 // silently while the DM socket is down, so an issued stop is best-effort: we keep a
 // pending stop keyed by the stale Scene id and re-assert it on each state snapshot /

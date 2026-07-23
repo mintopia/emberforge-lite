@@ -1120,6 +1120,20 @@ export function createServer({
         await ensureSceneTiles(message.sceneId);
       }
 
+      // A client-minted Campaign id (ADR-0018 §3.9): the create HONOURS a well-formed,
+      // non-colliding id and otherwise REJECTS — it must never silently mint a
+      // different id, which would strand the client's pending activation. The reducer
+      // signals a reject only by returning null (indistinguishable from a stray no-op),
+      // so check the reason first and echo it back on THIS socket, the non-state
+      // channel the client clears its pending activation and shows the failure from.
+      if (message.type === 'campaign/create') {
+        const reason = store.createRejectionReason(message);
+        if (reason) {
+          send(socket, { type: 'campaign/create-rejected', id: message.id, reason });
+          return;
+        }
+      }
+
       // Removing an image-backed Object retires its file — capture the filename
       // from the pre-change state, since the apply below drops the descriptor.
       const objectToPurge =
