@@ -16,16 +16,25 @@ import { installViewerInterception } from './viewer.js';
 import { installAppMenu } from './app-menu.js';
 import { installDialogHandlers } from './dialogs-wiring.js';
 import { createSettings } from './settings.js';
+import { SMOKE_ENV, runSmokeAndExit } from './smoke.js';
 
 // The booted server handle ({ server, store, port, flush, close }), captured for
 // the DM window's URL and for the quit flush. Null until the server is up.
 let serverHandle = null;
 
-// One instance per data directory (ADR-0016): a second launch would boot a
-// second server against the same library and race its autosave. If we can't get
-// the lock another instance already holds it — hand off and quit immediately,
-// BEFORE booting anything. The running instance's `second-instance` fires below.
-if (!app.requestSingleInstanceLock()) {
+// Packaged-app smoke test (#87, ADR-0017). When EMBERFORGE_SMOKE is set — only
+// the CI release-matrix smoke runner does — the packaged main process must NOT
+// boot the server or open windows: it loads the unpacked sharp/libvips prebuild,
+// runs one real op, and exits 0/1. Gated first so it also bypasses the
+// single-instance lock (nothing to contend with) and every wiring step below.
+if (process.env[SMOKE_ENV]) {
+  runSmokeAndExit({ app });
+} else if (!app.requestSingleInstanceLock()) {
+  // One instance per data directory (ADR-0016): a second launch would boot a
+  // second server against the same library and race its autosave. If we can't
+  // get the lock another instance already holds it — hand off and quit
+  // immediately, BEFORE booting anything. The running instance's
+  // `second-instance` fires below.
   app.quit();
 } else {
   app.on('second-instance', () => {

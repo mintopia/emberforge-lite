@@ -21,11 +21,17 @@ directories:
 # asar-pack the app (ADR-0016). The app's own JS is read fine from inside the
 # archive, but sharp's native libvips binary (ADR-0017) cannot be dlopen'd from
 # within an asar, so its module trees are unpacked to app.asar.unpacked. sharp
-# resolves its platform prebuild through @img/sharp-<platform>-<arch>.
+# resolves its platform prebuild through @img/sharp-<platform>-<arch>, which in
+# turn loads @img/sharp-libvips-<platform>-<arch> (on Windows libvips is bundled
+# into @img/sharp-win32-x64, so there is no separate libvips package there — the
+# glob simply matches nothing on that runner). The three patterns are spelled out
+# explicitly (rather than a broad @img/**) so the native trees that MUST leave
+# the asar are named and reviewable; #87 pins them to the release matrix.
 asar: true
 asarUnpack:
   - '**/node_modules/sharp/**'
-  - '**/node_modules/@img/**'
+  - '**/node_modules/@img/sharp-*/**'
+  - '**/node_modules/@img/sharp-libvips-*/**'
 
 # Maximum compression: smaller artifacts at the cost of build time (fine for a
 # release build).

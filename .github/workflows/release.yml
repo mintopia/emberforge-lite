@@ -26,23 +26,40 @@ jobs:
       # Don't cancel the other three artifacts if one platform fails to build.
       fail-fast: false
       matrix:
+        # sharp_pkgs: the native prebuild(s) this runner must install so the
+        # packaged app ships libvips for ITS platform/arch (ADR-0017, #87). On
+        # Windows libvips is bundled inside @img/sharp-win32-x64, so that leg
+        # installs only the one package; the others also need the separate
+        # @img/sharp-libvips-<platform>-<arch>. Versions are not pinned here —
+        # the install step reads the exact versions from sharp's own
+        # optionalDependencies so they can never drift from the sharp we ship.
+        # smoke_prefix: wraps the packaged-app smoke run; Linux Electron needs a
+        # display even though the smoke opens no window, so it runs under xvfb.
         include:
           - name: linux-appimage-x64
             os: ubuntu-latest
             args: --linux AppImage --x64
             pattern: dist/*.AppImage
+            sharp_pkgs: '@img/sharp-linux-x64 @img/sharp-libvips-linux-x64'
+            smoke_prefix: 'xvfb-run -a'
           - name: win-nsis-x64
             os: windows-latest
             args: --win nsis --x64
             pattern: dist/*.exe
+            sharp_pkgs: '@img/sharp-win32-x64'
+            smoke_prefix: ''
           - name: mac-dmg-arm64
             os: macos-14
             args: --mac dmg --arm64
             pattern: dist/*.dmg
+            sharp_pkgs: '@img/sharp-darwin-arm64 @img/sharp-libvips-darwin-arm64'
+            smoke_prefix: ''
           - name: mac-dmg-x64
             os: macos-13
             args: --mac dmg --x64
             pattern: dist/*.dmg
+            sharp_pkgs: '@img/sharp-darwin-x64 @img/sharp-libvips-darwin-x64'
+            smoke_prefix: ''
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,6 +72,24 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Explicitly install THIS runner's sharp native prebuild (ADR-0017, #87).
+      # npm ci already resolves the matching optional @img package from the
+      # lockfile, but the packaged app crashing on first tile generation is
+      # release blast radius, so we belt-and-braces it: install the exact
+      # platform/arch package(s) at the exact version sharp pins, so the native
+      # libvips prebuild is guaranteed present in the packaged output. Reading the
+      # version from sharp's own optionalDependencies keeps it from ever drifting
+      # from the sharp we ship; --no-save leaves package.json/lockfile untouched.
+      - name: Install platform sharp prebuild
+        shell: bash
+        env:
+          SHARP_PKGS: ${{ matrix.sharp_pkgs }}
+        run: |
+          set -euo pipefail
+          spec="$(node -e 'const o=require("sharp/package.json").optionalDependencies; const list=(process.env.SHARP_PKGS||"").split(" ").filter(Boolean); for (const p of list){ if(!o[p]){ console.error("sharp has no optional dependency "+p); process.exit(1);} } console.log(list.map(p=>p+"@"+o[p]).join(" "))')"
+          echo "installing platform prebuild(s): $spec"
+          npm install --no-save $spec
 
       # electron-builder derives the artifact filename from package.json version.
       # Stamp it from the tag (strip the leading v) so the produced files carry
@@ -74,6 +109,19 @@ jobs:
         # keeps electron-builder from touching GitHub Releases; we ship to R2
         # ourselves in the next step.
         run: npx electron-builder ${{ matrix.args }} --publish never
+
+      # Packaged-app smoke test (ADR-0017, #87). Run the REAL packaged main
+      # process electron-builder just produced (app.asar + app.asar.unpacked)
+      # with EMBERFORGE_SMOKE set: it must load the unpacked sharp/libvips
+      # prebuild for THIS platform/arch and run a metadata op, or the whole leg
+      # fails before anything reaches R2. This is what stops a bad asarUnpack or a
+      # missing per-runner @img install from shipping an app that crashes on first
+      # tile generation. Runs per target — linux x64, win x64, mac x64, mac arm64
+      # — with Linux wrapped in xvfb because Electron wants a display even though
+      # the smoke opens no window.
+      - name: Smoke test packaged sharp
+        shell: bash
+        run: ${{ matrix.smoke_prefix }} node scripts/smoke/run-packaged.mjs
 
       # Capture the real produced filename rather than predicting electron-builder's
       # naming (productName has spaces, arch suffixes vary). Upload only that file
