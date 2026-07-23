@@ -324,6 +324,167 @@ test('duplicating a scene carries its background descriptor to the copy', () => 
   assert.deepEqual(copy.background, { file: 'bg.png', w: 100, h: 50, mime: 'image/png' });
 });
 
+// --- Legacy tile migration: scene/set-tiles race guard (issue #84, ADR-0017) -
+//
+// A pre-tiling Scene gets its Tile Pyramid generated on edit-open. The endpoint
+// generates from the original, then applies the descriptor through this reducer
+// — but ONLY if the Scene's current background still matches what the client saw
+// when it asked, so a racing background replace (or a concurrent generation) is
+// never clobbered. This message attaches tiles to the existing background; it
+// must NOT re-derive the Camera or reset the Fog the way scene/set-background does.
+
+const TILES_84 = { size: 512, overlap: 1, format: 'webp', levels: 4, baseId: 'newbase12345' };
+
+// A store whose one scene carries a LEGACY background — a real file and Scene
+// Space but NO Tile Pyramid (the pre-tiling shape a saved library.json holds).
+function storeWithLegacyBackground() {
+  const store = storeWithOneScene();
+  store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-legacy.png', w: 1600, h: 1000, mime: 'image/png' },
+  });
+  return store;
+}
+
+test('set-tiles attaches a Pyramid to a legacy background when the file still matches', () => {
+  const store = storeWithLegacyBackground();
+  const before = store.getState().campaigns[0].scenes[0];
+  assert.equal(before.background.tiles, undefined, 'legacy background starts tileless');
+
+  const state = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  assert.ok(state, 'the change applied');
+  const after = state.campaigns[0].scenes[0];
+  assert.deepEqual(after.background.tiles, TILES_84, 'the Pyramid is now attached');
+  // Everything else about the background is untouched.
+  assert.equal(after.background.file, before.background.file);
+  assert.equal(after.background.w, before.background.w);
+  assert.equal(after.background.h, before.background.h);
+});
+
+test('set-tiles preserves the Camera and Fog (it is not a background replace)', () => {
+  const store = storeWithLegacyBackground();
+  // Give the Scene a moved Camera and a painted Fog mask, so a naive reset would
+  // be visible.
+  store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: 100, y: 80, w: 800, h: 500 } });
+  store.apply({ type: 'fog/touch', id: 'id2', file: 'fog.png' });
+  const before = store.getState().campaigns[0].scenes[0];
+
+  const state = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  const after = state.campaigns[0].scenes[0];
+  assert.deepEqual(after.camera, before.camera, 'the Camera framing is left exactly as it was');
+  assert.deepEqual(after.fog, before.fog, 'the Fog mask (file + rev) is left exactly as it was');
+});
+
+test('set-tiles is refused when the background was replaced underneath (file no longer matches)', () => {
+  const store = storeWithLegacyBackground();
+  // A racing Replace mints a brand-new filename (and its own Pyramid).
+  store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-new.jpg', w: 900, h: 600, mime: 'image/jpeg', tiles: { ...TILES_84, baseId: 'replacement99' } },
+  });
+  const before = store.getState().campaigns[0].scenes[0].background;
+
+  // The stale generation still points at the OLD file — it must not clobber.
+  const result = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  assert.equal(result, null, 'a stale set-tiles is a no-op');
+  assert.deepEqual(
+    store.getState().campaigns[0].scenes[0].background,
+    before,
+    'the replacement background is untouched — not clobbered',
+  );
+});
+
+test('set-tiles from a legacy caller is refused if a Pyramid appeared underneath (concurrent generation)', () => {
+  const store = storeWithLegacyBackground();
+  // A concurrent generation already attached a Pyramid to the SAME file.
+  store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 });
+  const winner = store.getState().campaigns[0].scenes[0].background.tiles;
+
+  // A second legacy caller (it saw no tiles, so sends no expectedBaseId) must not
+  // overwrite the winner and orphan its Tiles on disk.
+  const result = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: { ...TILES_84, baseId: 'loserbase999' },
+  });
+  assert.equal(result, null, 'the second legacy set-tiles is a no-op');
+  assert.deepEqual(
+    store.getState().campaigns[0].scenes[0].background.tiles,
+    winner,
+    'the first generation stays; the loser never lands',
+  );
+});
+
+test('set-tiles matches on baseId when tiles already existed', () => {
+  const store = storeWithLegacyBackground();
+  store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 });
+
+  // A caller that saw the existing Pyramid names its baseId; a matching one applies.
+  const regenerated = { ...TILES_84, baseId: 'regenerated22' };
+  const ok = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    expectedBaseId: TILES_84.baseId,
+    tiles: regenerated,
+  });
+  assert.ok(ok, 'a matching-baseId caller may regenerate');
+  assert.deepEqual(ok.campaigns[0].scenes[0].background.tiles, regenerated);
+
+  // A caller naming a stale baseId is refused.
+  const stale = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    expectedBaseId: TILES_84.baseId, // now out of date — current is 'regenerated22'
+    tiles: { ...TILES_84, baseId: 'another33' },
+  });
+  assert.equal(stale, null, 'a stale-baseId caller is refused');
+});
+
+test('set-tiles is a no-op on a scene with no background', () => {
+  const store = storeWithOneScene(); // scene id2 has no background
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 }),
+    null,
+  );
+});
+
+test('set-tiles is a no-op on a missing scene', () => {
+  const store = storeWithLegacyBackground();
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'ghost', expectedFile: 'bg-legacy.png', tiles: TILES_84 }),
+    null,
+  );
+});
+
+test('set-tiles refuses a malformed Pyramid descriptor', () => {
+  const store = storeWithLegacyBackground();
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: { size: 512 } }),
+    null,
+  );
+  assert.equal(store.getState().campaigns[0].scenes[0].background.tiles, undefined, 'nothing was stored');
+});
+
 // --- Camera (per-Scene 16:9 framing) ----------------------------------------
 
 // A store with one scene that already has a background, so it has Scene Space to

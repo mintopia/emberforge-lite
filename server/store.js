@@ -454,6 +454,36 @@ export class Store {
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
+      case 'scene/set-tiles': {
+        // Attach a freshly-generated Tile Pyramid to an EXISTING background
+        // (ADR-0017, legacy migration): the server tiled a pre-tiling Scene's
+        // original on edit-open and publishes the descriptor here. Unlike
+        // scene/set-background this is not a new background — it must leave the
+        // Camera and Fog exactly as they are; only `background.tiles` is added.
+        //
+        // The race guard is the whole point: apply ONLY if the Scene's current
+        // background still matches what the caller generated against, so a
+        // background that was replaced (or a Pyramid that appeared) underneath the
+        // async generation is never clobbered. The match is the current filename
+        // plus the current Pyramid identity — `expectedBaseId` when the caller saw
+        // one, and its absence meaning "I saw a legacy, tileless background". A
+        // legacy background has no baseId, so null-expected vs null-current lines
+        // up for free; a concurrent generation that already landed a baseId makes
+        // current ≠ null-expected and is refused (its Tiles are not orphaned).
+        if (!validTiles(message.tiles)) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.background) return null;
+        const bg = found.scene.background;
+        if (bg.file !== message.expectedFile) return null; // background replaced underneath
+        const currentBaseId = bg.tiles?.baseId ?? null;
+        const expectedBaseId = message.expectedBaseId ?? null;
+        if (currentBaseId !== expectedBaseId) return null; // Pyramid changed/appeared underneath
+        const background = { ...bg, tiles: message.tiles };
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], background };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
       case 'scene/set-camera': {
         // The DM pans/zooms/rotates the Camera. The client sends a rect it has
         // already clamped with the shared core; the store clamps again as the

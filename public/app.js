@@ -1714,6 +1714,10 @@ function renderStage() {
 
   const { scene, campaign } = editing;
   if (scene.background) {
+    // A legacy Scene opened for editing has a background but no Tile Pyramid yet;
+    // kick off its server-side generation (ADR-0017). Idempotent and guarded, so
+    // it fires once per open, not per render, and never while merely presenting.
+    ensureSceneTiles(scene.id);
     // The whole Scene shows on the DM View at the Scene's own aspect; over it the
     // DM frames a 16:9 Camera rectangle — drag its body to pan, its handles to
     // zoom. The frame is positioned as a percentage of Scene Space so it tracks
@@ -4903,6 +4907,44 @@ async function imageSize(file) {
   } finally {
     bitmap.close?.();
   }
+}
+
+// A pre-tiling ("legacy") Scene has a background but no Tile Pyramid. When the DM
+// opens one FOR EDITING — a prep action, never presenting — ask the server to
+// generate the Pyramid from the on-disk original (ADR-0017, legacy migration);
+// its broadcast then re-renders the stage from Tiles, so heavy legacy maps get
+// the same tiled treatment without a big-bang upgrade. Two guards keep this to a
+// single request: `preparingTiles` drops a re-render that fires mid-flight, and
+// `attemptedTiles` (keyed by the exact background) stops a retry storm once a
+// request has completed or failed — a reload (or a genuine background swap, which
+// mints a new filename → a new key) is what re-arms it. A pill reports the
+// "Preparing background…" wait and a clear "Couldn't prepare background" on error.
+const preparingTiles = new Set(); // sceneId with an ensure-tiles request in flight
+const attemptedTiles = new Set(); // `${sceneId}|${file}` already asked this session
+function ensureSceneTiles(sceneId) {
+  const found = findScene(sceneId);
+  const bg = found?.scene.background;
+  if (!bg || bg.tiles) return; // no background, or already tiled — nothing to prepare
+  const key = `${sceneId}|${bg.file}`;
+  if (preparingTiles.has(sceneId) || attemptedTiles.has(key)) return;
+  preparingTiles.add(sceneId);
+  attemptedTiles.add(key);
+  const task = startProgress('Preparing background…'); // starts as a sliding (indeterminate) bar
+  // Only ever `expectedFile`: this trigger fires solely for a legacy, tileless
+  // background (we returned above if it already had a Pyramid), so there is no
+  // baseId to send. The endpoint's race guard still refuses the apply if the
+  // background was replaced underneath while the server was generating.
+  fetch(`/api/scenes/${encodeURIComponent(sceneId)}/ensure-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedFile: bg.file }),
+  })
+    .then((res) => {
+      if (res.ok) task.done();
+      else task.fail("Couldn't prepare background");
+    })
+    .catch(() => task.fail("Couldn't prepare background"))
+    .finally(() => preparingTiles.delete(sceneId));
 }
 
 async function uploadBackground(sceneId, file) {

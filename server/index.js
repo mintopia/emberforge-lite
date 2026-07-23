@@ -249,6 +249,12 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     if (m && req.method === 'POST') {
       return uploadBackground(req, res, decodeURIComponent(m[1]));
     }
+    // POST /api/scenes/:sceneId/ensure-tiles — build a legacy Scene's Tile
+    // Pyramid from its on-disk original when the DM opens it for editing.
+    const mt = pathname.match(/^\/api\/scenes\/([^/]+)\/ensure-tiles$/);
+    if (mt && req.method === 'POST') {
+      return ensureTiles(req, res, decodeURIComponent(mt[1]));
+    }
     // POST /api/scenes/:sceneId/overlays — add a layered Overlay image.
     const mo = pathname.match(/^\/api\/scenes\/([^/]+)\/overlays$/);
     if (mo && req.method === 'POST') {
@@ -275,17 +281,66 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     sendJson(res, 404, { error: 'not found' });
   }
 
+  // The HTTP status a Tile-generation failure maps to: a bad input (an animated
+  // or undecodable original) is the caller's fault (422), anything else is ours
+  // (500). Shared by both generation triggers so they answer identically.
+  function tileErrorStatus(err) {
+    return err.code === 'ANIMATED' || err.code === 'UNREADABLE' ? 422 : 500;
+  }
+
+  // Build a whole Tile Pyramid from an on-disk original into a fresh
+  // `tiles/<baseId>` directory (ADR-0017), shared by the background-upload path
+  // and the legacy ensure-tiles path so the animated-input rejection, the
+  // generate call, the descriptor, and the log line can never drift between them.
+  // Reads Scene Space from the bytes when the caller doesn't already know it (an
+  // upload has no descriptor yet; a legacy migration does). This owns its
+  // `baseId`'s lifecycle: it returns a COMPLETE Pyramid `{ baseId, tiles, native }`
+  // or, on any failure, removes its own partial output and rethrows — so a caller
+  // only ever has to roll back the original it separately staged (if any).
+  async function buildPyramid(campaignId, sceneId, srcFilename, knownNative, label) {
+    const baseId = randomUUID().replace(/-/g, '').slice(0, 12);
+    const startedAt = Date.now();
+    try {
+      const meta = await readBackgroundMeta(assets.pathOf(campaignId, sceneId, srcFilename));
+      if (meta.animated) {
+        const e = new Error('animated images are not supported — flatten to a single frame');
+        e.code = 'ANIMATED';
+        throw e;
+      }
+      const native = knownNative ?? { w: meta.w, h: meta.h };
+      const gen = await generateTiles({
+        srcPath: assets.pathOf(campaignId, sceneId, srcFilename),
+        outDir: assets.tilesDir(campaignId, sceneId, baseId),
+        native,
+      });
+      const tiles = tilesDescriptor({ levels: gen.levels, baseId });
+      console.log(
+        `[tiles] scene ${sceneId}: ${label} ${native.w}×${native.h}px → ${tiles.levels} levels, ` +
+          `${gen.tileCount} tiles in ${Date.now() - startedAt}ms (baseId ${baseId})`,
+      );
+      return { baseId, tiles, native };
+    } catch (err) {
+      // Remove our own half-written Pyramid so a failure never orphans a partial
+      // `tiles/<baseId>` dir; the caller handles any original it staged.
+      await assets.removeTiles(campaignId, sceneId, baseId);
+      console.error(
+        `[tiles] scene ${sceneId}: ${label} background generation failed (${err.code ?? 'ERR'}): ${err.message}`,
+      );
+      throw err;
+    }
+  }
+
   // Upload a Scene's background and build its Tile Pyramid (ADR-0017), as a
   // staged transaction whose invariant is: the library is only ever updated once
   // every Tile is on disk, and a failure at any step leaves neither an orphan
   // original nor a partial tiles directory. The client POSTs the original bytes
-  // only — the server is the sole source of Scene Space (w/h), read here via
-  // `sharp`; the old client-side dimension probe is gone.
+  // only — the server is the sole source of Scene Space (w/h), read via `sharp`
+  // inside buildPyramid; the old client-side dimension probe is gone.
   //
-  // Order: stage the original → read its dimensions and reject animated inputs →
-  // generate the whole Pyramid file-to-file into a fresh `tiles/<baseId>` dir →
-  // publish `{ file, w, h, mime, tiles }` into the library → and only THEN retire
-  // the previous background's original, Pyramid, and now-stale fog mask.
+  // Order: stage the original → generate the whole Pyramid (measuring Scene Space
+  // and rejecting animated inputs) file-to-file into a fresh `tiles/<baseId>` dir
+  // → publish `{ file, w, h, mime, tiles }` into the library → and only THEN
+  // retire the previous background's original, Pyramid, and now-stale fog mask.
   async function uploadBackground(req, res, sceneId) {
     if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
 
@@ -316,44 +371,21 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     // baseId per attempt means the Pyramid is a new nested URL space too, so a
     // half-written generation can never be confused with a live one.
     const filename = `bg-${randomUUID().slice(0, 8)}.${ext}`;
-    const baseId = randomUUID().replace(/-/g, '').slice(0, 12);
 
     // Stage the original on disk so generation runs file-to-file (never on a
     // whole-image buffer we hold), then measure + tile from that path.
     await assets.save(campaignId, sceneId, filename, body);
-    const startedAt = Date.now();
+    let baseId;
     let native;
-    let gen;
+    let tiles;
     try {
-      const meta = await readBackgroundMeta(assets.pathOf(campaignId, sceneId, filename));
-      if (meta.animated) {
-        const e = new Error('animated images are not supported — flatten to a single frame');
-        e.code = 'ANIMATED';
-        throw e;
-      }
-      native = { w: meta.w, h: meta.h };
-      gen = await generateTiles({
-        srcPath: assets.pathOf(campaignId, sceneId, filename),
-        outDir: assets.tilesDir(campaignId, sceneId, baseId),
-        native,
-      });
+      ({ baseId, native, tiles } = await buildPyramid(campaignId, sceneId, filename, null, 'upload'));
     } catch (err) {
-      // Roll the staged transaction back: the just-written original and any
-      // partial Pyramid go, so a failed upload leaves the Scene exactly as it was.
+      // buildPyramid already removed any partial Pyramid; drop the staged original
+      // too, so a failed upload leaves the Scene exactly as it was.
       await assets.remove(campaignId, sceneId, filename);
-      await assets.removeTiles(campaignId, sceneId, baseId);
-      const status = err.code === 'ANIMATED' || err.code === 'UNREADABLE' ? 422 : 500;
-      console.error(
-        `[tiles] scene ${sceneId}: background generation failed (${err.code ?? 'ERR'}): ${err.message}`,
-      );
-      return sendJson(res, status, { error: err.message });
+      return sendJson(res, tileErrorStatus(err), { error: err.message });
     }
-
-    const tiles = tilesDescriptor({ levels: gen.levels, baseId });
-    console.log(
-      `[tiles] scene ${sceneId}: ${native.w}×${native.h}px → ${tiles.levels} levels, ` +
-        `${gen.tileCount} tiles in ${Date.now() - startedAt}ms (baseId ${baseId})`,
-    );
 
     const background = { file: filename, w: native.w, h: native.h, mime, tiles };
     const nextState = store.apply({ type: 'scene/set-background', id: sceneId, background });
@@ -375,6 +407,85 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     if (previousFog) await assets.remove(campaignId, sceneId, previousFog);
 
     sendJson(res, 200, { ok: true, background });
+  }
+
+  // Build a legacy Scene's Tile Pyramid from its on-disk original (ADR-0017,
+  // legacy migration). Existing pre-tiling Scenes have a background but no
+  // Pyramid; when the DM opens one FOR EDITING, the client asks here so the heavy
+  // map gets the same tiled treatment without a big-bang upgrade — never on
+  // presenting. The request carries `expectedFile` (the background the client is
+  // looking at) always, and `expectedBaseId` only when it already sees a Pyramid.
+  //
+  // Same staged-transaction shape as uploadBackground, minus the upload: generate
+  // the whole Pyramid file-to-file from the existing original into a fresh
+  // `tiles/<baseId>` dir, then publish the descriptor — but through scene/set-tiles,
+  // whose race guard applies it ONLY if the Scene's current background still
+  // matches what we generated against (same file, same Pyramid identity). A
+  // background replaced (or a Pyramid that appeared) underneath the async
+  // generation is refused, and the just-generated Tiles are removed rather than
+  // left to orphan. The original is never touched; the Camera and Fog are left
+  // exactly as they are (this attaches Tiles, it does not replace the background).
+  async function ensureTiles(req, res, sceneId) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    let payload;
+    try {
+      payload = JSON.parse((await readBody(req, MAX_UPLOAD_BYTES)).toString() || '{}');
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: 'invalid request body' });
+    }
+    const expectedFile = payload?.expectedFile;
+    const expectedBaseId = payload?.expectedBaseId ?? null;
+    if (typeof expectedFile !== 'string' || expectedFile === '') {
+      return sendJson(res, 400, { error: 'expectedFile is required' });
+    }
+
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return sendJson(res, 404, { error: 'unknown scene' });
+    const bg = located.scene.background;
+    if (!bg) return sendJson(res, 409, { error: 'scene has no background' });
+
+    // The background must still be the one the client saw (same file, same Pyramid
+    // identity), or a replace/concurrent-generation landed underneath the request.
+    const currentBaseId = bg.tiles?.baseId ?? null;
+    if (bg.file !== expectedFile || currentBaseId !== expectedBaseId) {
+      return sendJson(res, 409, { error: 'background changed — nothing to prepare' });
+    }
+    // Already prepared: the Pyramid exists and matches. Idempotent success — an
+    // edit-open that races another (or the descriptor already carries Tiles) just
+    // gets back the current descriptor, no regeneration.
+    if (bg.tiles) return sendJson(res, 200, { ok: true, background: bg });
+
+    const campaignId = located.campaign.id;
+    // Tile the existing original into a fresh Pyramid. The Scene Space is already
+    // known (this is not a new background), so buildPyramid tiles against it
+    // directly. It cleans up its own partial output on failure; the original is
+    // the Scene's own, pre-existing background and is never touched here.
+    let baseId;
+    let tiles;
+    try {
+      ({ baseId, tiles } = await buildPyramid(campaignId, sceneId, bg.file, { w: bg.w, h: bg.h }, 'legacy'));
+    } catch (err) {
+      return sendJson(res, tileErrorStatus(err), { error: err.message });
+    }
+
+    // Publish through the race-guarded reducer: it applies only if the background
+    // is STILL the one we tiled (same file, still no Pyramid). If it moved under
+    // us during generation, our fresh Tiles are discarded rather than orphaned.
+    const nextState = store.apply({
+      type: 'scene/set-tiles',
+      id: sceneId,
+      expectedFile,
+      expectedBaseId,
+      tiles,
+    });
+    if (!nextState) {
+      await assets.removeTiles(campaignId, sceneId, baseId);
+      return sendJson(res, 409, { error: 'background changed — preparation discarded' });
+    }
+
+    commit(nextState);
+    sendJson(res, 200, { ok: true, background: locateSceneInState(nextState, sceneId).scene.background });
   }
 
   // Add an Overlay image to a Scene as a new Object in its stack (ADR-0007).

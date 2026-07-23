@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, mkdir, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile, symlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -500,6 +500,197 @@ test('a failed Tile generation leaves no orphan original or tiles directory', as
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Legacy tile migration: ensure-tiles on edit-open (issue #84, ADR-0017) --
+//
+// A pre-tiling Scene (a real background original on disk, but no Tile Pyramid)
+// gets its Pyramid generated when the DM opens it for editing, via an
+// ensure-tiles endpoint. The endpoint generates from the original and publishes
+// the descriptor ONLY if the Scene's current background still matches what the
+// client saw — a racing background replace is never clobbered. It must NOT be
+// triggered by presenting a Scene, and it must leave the Camera and Fog intact.
+
+// Plant a LEGACY background on a Scene: a real, tileable original on disk plus a
+// tileless descriptor in the library (the pre-tiling shape). Bypasses the upload
+// endpoint (which always tiles) to reproduce a Scene saved before tiling shipped.
+async function seedLegacyBackground(ctx, sceneId, { w = 1600, h = 1000 } = {}) {
+  const bytes = await imageOf(w, h);
+  const file = `bg-legacy-${sceneId}.png`;
+  await ctx.assets.save('c', sceneId, file, bytes);
+  ctx.server.store.apply({
+    type: 'scene/set-background',
+    id: sceneId,
+    background: { file, w, h, mime: 'image/png' },
+  });
+  return file;
+}
+
+// A directory listing that treats a missing directory as empty (the Scene folder
+// never grew a `tiles/` subdir), so "nothing was generated" reads as [].
+async function readdirSafe(dir) {
+  try {
+    return (await readdir(dir)).sort();
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+async function ensureTiles(base, sceneId, body) {
+  return fetch(`${base}/api/scenes/${sceneId}/ensure-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+test('ensure-tiles generates a Pyramid for a legacy background and publishes its descriptor', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next(); // initial snapshot
+    const native = { w: 1600, h: 1000 };
+    const file = await seedLegacyBackground(ctx, 's1', native);
+    assert.equal(
+      ctx.server.store.getState().campaigns[0].scenes[0].background.tiles,
+      undefined,
+      'the seeded background is legacy (tileless)',
+    );
+
+    const res = await ensureTiles(ctx.base, 's1', { expectedFile: file });
+    assert.equal(res.status, 200);
+
+    const bg = ctx.server.store.getState().campaigns[0].scenes[0].background;
+    assert.ok(bg.tiles, 'a Pyramid descriptor was published');
+    assert.equal(bg.tiles.levels, levelCount(native));
+    assert.match(bg.tiles.baseId, /^[0-9a-f]+$/, 'a real baseId');
+    assert.equal(bg.file, file, 'the original filename is unchanged — not a replace');
+
+    // Every Tile the geometry predicts is actually served from its nested path.
+    for (let level = 0; level < bg.tiles.levels; level += 1) {
+      const { cols, rows } = tileGrid(native, level);
+      for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < cols; col += 1) {
+          assert.equal(
+            await tileServed(ctx.base, 'c', 's1', bg.tiles.baseId, level, col, row),
+            200,
+            `tile ${level}/${col}_${row} is on disk`,
+          );
+        }
+      }
+    }
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
+test('ensure-tiles leaves the Camera and Fog untouched (it is not a background replace)', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const file = await seedLegacyBackground(ctx, 's1', { w: 1600, h: 1000 });
+    // A moved Camera and a painted Fog mask — a background replace would reset both.
+    ctx.server.store.apply({ type: 'scene/set-camera', id: 's1', camera: { x: 120, y: 90, w: 800, h: 500 } });
+    ctx.server.store.apply({ type: 'fog/touch', id: 's1', file: 'fog.png' });
+    const before = ctx.server.store.getState().campaigns[0].scenes[0];
+
+    const res = await ensureTiles(ctx.base, 's1', { expectedFile: file });
+    assert.equal(res.status, 200);
+
+    const after = ctx.server.store.getState().campaigns[0].scenes[0];
+    assert.deepEqual(after.camera, before.camera, 'Camera framing preserved');
+    assert.deepEqual(after.fog, before.fog, 'Fog mask (file + rev) preserved');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('ensure-tiles is idempotent — a second call does not regenerate or change the baseId', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const file = await seedLegacyBackground(ctx, 's1', { w: 900, h: 600 });
+    await ensureTiles(ctx.base, 's1', { expectedFile: file });
+    const first = ctx.server.store.getState().campaigns[0].scenes[0].background.tiles;
+
+    // The scene now has tiles; a second edit-open sees them and asks again. The
+    // endpoint reports success without minting a new Pyramid.
+    const res = await ensureTiles(ctx.base, 's1', { expectedFile: file, expectedBaseId: first.baseId });
+    assert.equal(res.status, 200);
+    const second = ctx.server.store.getState().campaigns[0].scenes[0].background.tiles;
+    assert.deepEqual(second, first, 'the same Pyramid, no regeneration');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('ensure-tiles refuses a stale expectedFile and does not clobber the current background', async () => {
+  const ctx = await startWithAssets();
+  try {
+    // The Scene has a genuine, freshly-tiled background (the current truth).
+    await uploadBackground(ctx.base, 's1', { w: 800, h: 600 });
+    const current = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    // A stale edit-open (from before a replace) asks to tile a file that is no
+    // longer the background. It must be refused, and the live descriptor untouched.
+    const res = await ensureTiles(ctx.base, 's1', { expectedFile: 'bg-someoldfile.png' });
+    assert.equal(res.status, 409, 'a stale request is a conflict');
+    assert.deepEqual(
+      ctx.server.store.getState().campaigns[0].scenes[0].background,
+      current,
+      'the current background is untouched',
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('ensure-tiles on an unknown scene is a 404', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const res = await ensureTiles(ctx.base, 'ghost', { expectedFile: 'x.png' });
+    assert.equal(res.status, 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('ensure-tiles on a scene with no background is a 409', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const res = await ensureTiles(ctx.base, 's1', { expectedFile: 'x.png' });
+    assert.equal(res.status, 409);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('presenting a legacy Scene never triggers Tile generation', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next(); // initial snapshot
+    const file = await seedLegacyBackground(ctx, 's1', { w: 1600, h: 1000 });
+
+    // Put the legacy Scene on air — the one action that must NOT generate.
+    dm.send({ type: 'present', sceneId: 's1' });
+    // Drain broadcasts until the present lands, then give any (wrongly-triggered)
+    // async generation a chance to run.
+    for (let i = 0; i < 3; i += 1) {
+      const msg = await dm.next();
+      if (msg.state?.presentedSceneId === 's1') break;
+    }
+
+    const bg = ctx.server.store.getState().campaigns[0].scenes[0].background;
+    assert.equal(bg.tiles, undefined, 'presenting did not attach a Pyramid');
+    assert.equal(bg.file, file, 'the background is unchanged');
+    // And no Pyramid bytes were written anywhere under the Scene folder.
+    const tilesDirListing = await readdirSafe(join(ctx.assets.sceneDir('c', 's1'), 'tiles'));
+    assert.deepEqual(tilesDirListing, [], 'no tiles directory was created by presenting');
+  } finally {
+    dm.close();
+    await ctx.cleanup();
   }
 });
 
