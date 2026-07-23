@@ -60,7 +60,7 @@ import {
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
-import { parseHash, formatHash } from './hashRoute.js';
+import { parseHash, formatHash, routeTargetScene } from './hashRoute.js';
 import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
@@ -8596,12 +8596,14 @@ function paintWallObject(id, w) {
   }
 }
 
-// Back/forward navigation: the browser has already updated location, so we
-// read the hash and switch scenes without pushing another history entry.
-// Stale or unknown ids fall back to the existing reconcileEditing behaviour.
-window.addEventListener('popstate', (e) => {
-  const sceneId = e.state?.sceneId ?? parseHash(window.location.hash)?.sceneId ?? null;
-  if (!sceneId || !findScene(sceneId)) return; // stale id — reconcileEditing handles it on next render
+// The single hash-route application path (ADR-0018, issue #89). The browser has
+// already updated location.hash, so we read the target from it and switch Scenes
+// without pushing another history entry. A Scene-less Campaign route resolves to
+// that Campaign's first Scene; Landing / stale / unknown ids fall through to the
+// existing reconcileEditing behaviour on the next render.
+function applyRoute(route) {
+  const sceneId = routeTargetScene(route, state.campaigns);
+  if (!sceneId) return; // Landing, empty Campaign, or stale id — reconcileEditing owns the fallback
   if (editingSceneId === sceneId) return;
   commitTextEdit();
   drawPass = null;
@@ -8611,4 +8613,11 @@ window.addEventListener('popstate', (e) => {
   resetView();
   restoreViewState(); // remembered chrome for the Scene we navigated to (ticket 08)
   render();
-});
+}
+
+// Wire applyRoute to BOTH events the route can change under: back/forward fires
+// popstate, but the native menu navigates by assigning location.hash — which
+// fires hashchange, not popstate. Listening only for popstate (the pre-#89 bug)
+// left menu-driven navigation a silent no-op.
+window.addEventListener('hashchange', () => applyRoute(parseHash(window.location.hash)));
+window.addEventListener('popstate', () => applyRoute(parseHash(window.location.hash)));

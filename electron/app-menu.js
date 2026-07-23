@@ -46,16 +46,20 @@ function clickImportCampaign(webContents) {
 
 // Export the campaign the DM currently has open. Export is a per-row control
 // keyed by campaign id, so the menu resolves the current campaign from the DM's
-// hash route in the renderer and clicks that row's Export button. Returns whether
-// a button was found, so the caller can tell the DM when nothing is open to
-// export. The parse mirrors hashRoute.js's #/campaign/<id>/scene/<id> shape.
-function clickExportCampaign(webContents) {
+// hash route and clicks that row's Export button. It reads location.hash from the
+// renderer and parses it here with the shared hashRoute parser (not a
+// full-route-only regex), so a Scene-less Campaign route (#/campaign/<id>) still
+// resolves the campaign to export (issue #89). Returns whether a button was
+// found, so the caller can tell the DM when nothing is open to export.
+async function clickExportCampaign(webContents) {
+  const hash = await webContents.executeJavaScript(`String(location.hash || '')`, true);
+  const route = parseHash(hash);
+  if (!route) return false;
   return webContents.executeJavaScript(
     `(() => {
-      const m = String(location.hash || '').match(/^#\\/campaign\\/([^/]+)\\/scene\\/[^/]+$/);
-      if (!m) return false;
-      const id = decodeURIComponent(m[1]);
-      const btn = document.querySelector('[data-action="campaign-export"][data-id="' + id + '"]');
+      const btn = document.querySelector('[data-action="campaign-export"][data-id="' + ${JSON.stringify(
+        route.campaignId,
+      )} + '"]');
       if (!btn) return false;
       btn.click();
       return true;
@@ -64,14 +68,15 @@ function clickExportCampaign(webContents) {
   );
 }
 
-// The campaign + scene hash to open a recent campaign at — its first scene,
-// resolved live from the Store so the DM always lands on a real scene. A
-// campaign with no scenes has nowhere valid to route to, so it's skipped.
+// The hash to open a recent campaign at — the Scene-less Campaign route for any
+// live campaign, so an empty campaign (no scenes) is still reachable and
+// openRecent no longer no-ops on it (issue #89). The renderer's applyRoute
+// resolves the campaign to its first Scene when it has one. Null only when the
+// campaign is gone.
 function hashForCampaign(store, campaignId) {
-  const state = store.getState();
-  const campaign = state.campaigns.find((c) => c.id === campaignId);
-  if (!campaign || campaign.scenes.length === 0) return null;
-  return formatHash(campaignId, campaign.scenes[0].id);
+  const campaign = store.getState().campaigns.find((c) => c.id === campaignId);
+  if (!campaign) return null;
+  return formatHash(campaignId, null);
 }
 
 // Resolve a campaign's current name from the live Store, or null if it is gone.
