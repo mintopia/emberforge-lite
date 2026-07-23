@@ -177,3 +177,18 @@ export function selectLevel(native, xDensity, yDensity) {
   }
   return selected;
 }
+
+// The single Tile that previews a whole background as a thumbnail (ADR-0017,
+// issue #86): the coarsest Pyramid Level — the one whose whole background fits a
+// single Tile — at col 0, row 0. Rendering a Scene's library-row and header
+// thumbnails from THIS Tile is what lets them preview a background without ever
+// decoding the whole original (no browser-rendered whole-background consumer
+// remains). Takes the `background` descriptor and reads its published Pyramid
+// Level count; returns `{ level, col, row }`, or null for a background with no
+// Pyramid yet (a pre-tiling legacy Scene not yet opened to edit) so the caller
+// shows an empty placeholder rather than fall back to the original.
+export function backgroundThumbnailTile(background) {
+  const levels = background?.tiles?.levels;
+  if (!Number.isInteger(levels) || levels < 1) return null;
+  return { level: levels - 1, col: 0, row: 0 };
+}

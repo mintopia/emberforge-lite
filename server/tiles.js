@@ -112,6 +112,21 @@ export async function generateTiles({ srcPath, outDir, native }) {
   return { levels, tileCount };
 }
 
+// Rotate a background original 90° on disk, file-to-file (issue #86, ADR-0017).
+// The whole-original decode that this used to be in the browser is gone: the
+// server turns the retained original and the caller regenerates the Tile Pyramid
+// from the result, so no browser path ever decodes the whole background. `dir` is
+// `'cw'` (clockwise) or `'ccw'` (counter-clockwise); a quarter-turn transposes
+// Scene Space, which the caller reads back from the rotated file. Streams source
+// to destination through libvips — never a whole-image JS buffer — under the same
+// decompression-bomb guard as generation. Output format follows `outPath`'s
+// extension, so the caller names it with the original's own extension to keep the
+// background's type unchanged.
+export async function rotateBackgroundFile({ srcPath, outPath, dir }) {
+  const angle = dir === 'ccw' ? 270 : 90; // sharp .rotate() turns clockwise
+  await open(srcPath).rotate(angle).toFile(outPath);
+}
+
 // The descriptor block published into `background.tiles` once every Tile exists.
 // `size`/`overlap`/`format` are the fixed scheme (from the shared geometry);
 // `levels` and `baseId` identify this Pyramid so the renderer can address its

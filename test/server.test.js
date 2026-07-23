@@ -696,6 +696,120 @@ test('presenting a legacy Scene never triggers Tile generation', async () => {
   }
 });
 
+// --- Server-side background rotation (issue #86, ADR-0017) ------------------
+//
+// Rotating a background is a server round-trip now: the browser POSTs a direction,
+// the server rotates the retained original 90° and regenerates the Tile Pyramid —
+// no browser path decodes the whole original. It reuses the set-background path,
+// so Scene Space transposes, a fresh baseId is minted, and the old original and
+// Pyramid are retired exactly as a replace does.
+
+async function rotateBg(base, sceneId, body) {
+  return fetch(`${base}/api/scenes/${sceneId}/rotate-background`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+test('rotating a background transposes Scene Space, regenerates the Pyramid, and retires the old one', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next(); // initial snapshot
+    await uploadBackground(ctx.base, 's1', { w: 1600, h: 1000 });
+    await viewer.next(); // background broadcast
+    const before = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    const res = await rotateBg(ctx.base, 's1', { dir: 'cw', expectedFile: before.file });
+    assert.equal(res.status, 200);
+
+    const msg = await viewer.next(); // rotation broadcasts the new background
+    const after = msg.state.campaigns[0].scenes[0].background;
+
+    // Scene Space is transposed by the quarter-turn — the server read it back off
+    // the rotated original, so this proves the pixels actually turned.
+    assert.deepEqual([after.w, after.h], [before.h, before.w], 'dimensions swap on a 90° turn');
+    assert.notEqual(after.file, before.file, 'the rotated original is a fresh filename');
+    assert.notEqual(after.tiles.baseId, before.tiles.baseId, 'a fresh Pyramid is minted');
+    assert.equal(after.tiles.levels, levelCount({ w: after.w, h: after.h }));
+
+    // The old original and its whole Pyramid are gone; the new ones serve, and
+    // every Tile the geometry predicts for the transposed Scene Space is on disk.
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${before.file}`)).status, 404, 'old original retired');
+    assert.equal(await tileServed(ctx.base, 'c', 's1', before.tiles.baseId, 0, 0, 0), 404, 'old Pyramid retired');
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${after.file}`)).status, 200, 'new original serves');
+    const native = { w: after.w, h: after.h };
+    for (let level = 0; level < after.tiles.levels; level += 1) {
+      const { cols, rows } = tileGrid(native, level);
+      for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < cols; col += 1) {
+          assert.equal(
+            await tileServed(ctx.base, 'c', 's1', after.tiles.baseId, level, col, row),
+            200,
+            `tile ${level}/${col}_${row} of the rotated Pyramid is on disk`,
+          );
+        }
+      }
+    }
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('rotating keeps the original mime and extension', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 800, h: 500, type: 'image/jpeg' });
+    const before = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    const res = await rotateBg(ctx.base, 's1', { dir: 'ccw', expectedFile: before.file });
+    assert.equal(res.status, 200);
+
+    const after = ctx.server.store.getState().campaigns[0].scenes[0].background;
+    assert.equal(after.mime, 'image/jpeg', 'the background type is preserved');
+    assert.match(after.file, /\.jpg$/, 'the rotated original keeps the jpg extension');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('rotating refuses a stale expectedFile and leaves the background untouched', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 800, h: 600 });
+    const current = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    const res = await rotateBg(ctx.base, 's1', { dir: 'cw', expectedFile: 'bg-someoldfile.png' });
+    assert.equal(res.status, 409, 'a stale rotate is a conflict');
+    assert.deepEqual(
+      ctx.server.store.getState().campaigns[0].scenes[0].background,
+      current,
+      'the current background is untouched',
+    );
+    // No orphan Pyramid was left behind by the refused rotation.
+    const before = current.tiles.baseId;
+    assert.equal(await tileServed(ctx.base, 'c', 's1', before, 0, 0, 0), 200, 'the live Pyramid still serves');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('rotating rejects a bad direction, an unknown scene, and a scene with no background', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 400, h: 300 });
+    const bg = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    assert.equal((await rotateBg(ctx.base, 's1', { dir: 'sideways', expectedFile: bg.file })).status, 400);
+    assert.equal((await rotateBg(ctx.base, 'ghost', { dir: 'cw', expectedFile: 'x.png' })).status, 404);
+    assert.equal((await rotateBg(ctx.base, 's2', { dir: 'cw', expectedFile: 'x.png' })).status, 409);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 // --- Tiled backgrounds: hardened multi-segment /assets resolver (issue #81) --
 //
 // Tile URLs are nested — tiles/<baseId>/<level>/<col>_<row>.webp — so the route

@@ -61,7 +61,7 @@ import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash } from './hashRoute.js';
-import { selectLevel, levelCount, tilesInRect } from './tile-geometry.js';
+import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
 const libraryEl = document.getElementById('library');
@@ -801,6 +801,17 @@ function bgUrl(campaignId, sceneId, file) {
 // by the hardened multi-segment /assets resolver (issue #81).
 function tileUrl(campaignId, sceneId, baseId, level, col, row) {
   return `/assets/${campaignId}/${sceneId}/tiles/${encodeURIComponent(baseId)}/${level}/${col}_${row}.webp`;
+}
+
+// The URL of a background's thumbnail Tile (ADR-0017, issue #86): the coarsest
+// Pyramid Level's single Tile, so a Scene's library-row and header thumbnails
+// preview the background without ever decoding the whole original. Returns null
+// for a background with no Pyramid yet (a legacy Scene not yet opened to edit), so
+// the caller renders an empty placeholder rather than fall back to the original.
+function bgThumbUrl(campaignId, sceneId, background) {
+  const tile = backgroundThumbnailTile(background);
+  if (!tile) return null;
+  return tileUrl(campaignId, sceneId, background.tiles.baseId, tile.level, tile.col, tile.row);
 }
 
 // The empty Tile layer for the background: a Scene-Space SVG (identical framing
@@ -1828,10 +1839,12 @@ function renderCampaign(campaign) {
 function renderScene(scene, campaign) {
   const presented = scene.id === state.presentedSceneId;
   const editing = scene.id === editingSceneId; // the row open on the stage right now
-  // The thumbnail previews the Scene's background once it has one.
-  const thumbStyle = scene.background
-    ? ` style="background-image:url('${bgUrl(campaign.id, scene.id, scene.background.file)}')"`
-    : '';
+  // The thumbnail previews the Scene's background from a low Pyramid-Level Tile
+  // (ADR-0017, issue #86) — never the whole original. A legacy background with no
+  // Pyramid yet has no thumbnail Tile, so the row shows the empty thumb until it is
+  // opened for editing (which generates the Pyramid).
+  const thumbUrl = scene.background ? bgThumbUrl(campaign.id, scene.id, scene.background) : null;
+  const thumbStyle = thumbUrl ? ` style="background-image:url('${thumbUrl}')"` : '';
   // Clicking the row opens the Scene for editing (view-local); its actions (rename,
   // duplicate, delete, put-on-air) live in the inspector Scene header now, so the row
   // itself is just the selection target plus an On-air indicator. aria-selected
@@ -2705,8 +2718,11 @@ inspectorEl.addEventListener('click', (e) => {
 // The Config "Scene" tab: the background picker and the Camera lock together.
 function sceneTabBody(scene, campaign) {
   const bg = scene.background;
-  const thumb = bg
-    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
+  // Preview from the coarsest Pyramid Tile, not the whole original (ADR-0017,
+  // issue #86); a background still being tiled shows the empty placeholder.
+  const thumbUrl = bg ? bgThumbUrl(campaign.id, scene.id, bg) : null;
+  const thumb = thumbUrl
+    ? `<span class="scene-head-thumb" style="background-image:url('${thumbUrl}')"></span>`
     : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
   return `
     <div class="inspector-body">
@@ -4987,57 +5003,24 @@ async function uploadBackground(sceneId, file) {
   }
 }
 
-function loadImage(url) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
-    img.src = url;
-  });
-}
-
-// Rotate the Scene's background 90° (the pixels themselves, so Scene Space swaps to
-// match). The browser re-encodes the rotated image and re-POSTs it as the background,
-// reusing the upload path — so the server resizes the Fog mask and re-clamps the
-// Camera to the new dimensions for free (like any Replace). Overlays keep their
-// Scene-Space placement, as they do on any background swap.
+// Rotate the Scene's background 90°. The turn is entirely server-side now
+// (ADR-0017, issue #86): the browser POSTs a direction and the server rotates the
+// retained original and regenerates the Tile Pyramid — so no browser path decodes
+// the whole original. Reusing the set-background path server-side, the Scene Space
+// transposes and the Camera and Fog are re-clamped exactly as on any Replace;
+// Overlays keep their Scene-Space placement. `expectedFile` guards the rotate
+// against a background that was replaced underneath.
 async function rotateBackground(sceneId, dir) {
   const found = findScene(sceneId);
   const bg = found?.scene.background;
   if (!bg) return;
-  let img;
-  try {
-    img = await loadImage(bgUrl(found.campaign.id, sceneId, bg.file));
-  } catch {
-    return;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = bg.h; // dimensions swap on a 90° turn
-  canvas.height = bg.w;
-  const ctx = canvas.getContext('2d');
-  if (dir === 'cw') {
-    ctx.translate(canvas.width, 0);
-    ctx.rotate(Math.PI / 2);
-  } else {
-    ctx.translate(0, canvas.height);
-    ctx.rotate(-Math.PI / 2);
-  }
-  ctx.drawImage(img, 0, 0);
-  const type = bg.mime && bg.mime.startsWith('image/') ? bg.mime : 'image/png';
-  // The re-encode (toBlob) is the slow, unmeasurable part, so the pill spins
-  // through it, then switches to a real read-out while the bytes upload.
   const task = startProgress('Rotating background…');
-  const blob = await new Promise((res) => canvas.toBlob(res, type));
-  if (!blob) {
-    task.fail('Rotate failed');
-    return;
-  }
   try {
-    const res = await uploadWithProgress(
-      `/api/scenes/${encodeURIComponent(sceneId)}/background`,
-      { headers: { 'Content-Type': blob.type || type }, body: blob },
-      (f) => task.label('Uploading background…').fraction(f),
-    );
+    const res = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/rotate-background`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, expectedFile: bg.file }),
+    });
     if (res.ok) task.done();
     else task.fail('Rotate failed');
   } catch {

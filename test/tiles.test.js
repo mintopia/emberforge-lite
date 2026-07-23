@@ -13,7 +13,13 @@ import { join } from 'node:path';
 
 import sharp from 'sharp';
 
-import { generateTiles, readBackgroundMeta, tilesDescriptor, TILE_FORMAT } from '../server/tiles.js';
+import {
+  generateTiles,
+  readBackgroundMeta,
+  tilesDescriptor,
+  rotateBackgroundFile,
+  TILE_FORMAT,
+} from '../server/tiles.js';
 import { levelCount, tileGrid, TILE_SIZE, OVERLAP } from '../public/tile-geometry.js';
 
 // A solid still image of the given size — a real, decodable background original.
@@ -169,5 +175,57 @@ test('tilesDescriptor is the fixed scheme plus this Pyramid identity', () => {
     format: TILE_FORMAT,
     levels: 4,
     baseId: 'abc123',
+  });
+});
+
+// --- Server-side background rotation (issue #86, ADR-0017) ------------------
+//
+// Rotating a background is now a server operation: the original is rotated 90° on
+// disk and its Tile Pyramid regenerated, so the browser never decodes the whole
+// original. rotateBackgroundFile is the pixel step — it must swap the dimensions
+// and turn the pixels in the right direction for each quarter-turn.
+
+// A 2×1 image whose left pixel is red and right pixel is blue — enough to pin the
+// turn direction once the axes swap.
+function redBluePair() {
+  const raw = Buffer.from([255, 0, 0, 0, 0, 255]); // [red, blue], row-major RGB
+  return sharp(raw, { raw: { width: 2, height: 1, channels: 3 } }).png().toBuffer();
+}
+
+async function pixelAt(path, x, y) {
+  const { data, info } = await sharp(path).raw().toBuffer({ resolveWithObject: true });
+  const i = (y * info.width + x) * info.channels;
+  return [data[i], data[i + 1], data[i + 2]];
+}
+
+test('rotateBackgroundFile clockwise swaps the axes and turns the pixels right', async () => {
+  await withTemp(async (dir) => {
+    const src = join(dir, 'src.png');
+    const out = join(dir, 'out.png');
+    await sharp(await redBluePair()).toFile(src);
+
+    await rotateBackgroundFile({ srcPath: src, outPath: out, dir: 'cw' });
+
+    const meta = await sharp(out).metadata();
+    assert.deepEqual([meta.width, meta.height], [1, 2], 'a 90° turn transposes 2×1 to 1×2');
+    // Clockwise: the left (red) pixel swings to the top, the right (blue) to bottom.
+    assert.deepEqual(await pixelAt(out, 0, 0), [255, 0, 0], 'top is the old left pixel');
+    assert.deepEqual(await pixelAt(out, 0, 1), [0, 0, 255], 'bottom is the old right pixel');
+  });
+});
+
+test('rotateBackgroundFile counter-clockwise turns the pixels the other way', async () => {
+  await withTemp(async (dir) => {
+    const src = join(dir, 'src.png');
+    const out = join(dir, 'out.png');
+    await sharp(await redBluePair()).toFile(src);
+
+    await rotateBackgroundFile({ srcPath: src, outPath: out, dir: 'ccw' });
+
+    const meta = await sharp(out).metadata();
+    assert.deepEqual([meta.width, meta.height], [1, 2], 'a 90° turn transposes 2×1 to 1×2');
+    // Counter-clockwise: the right (blue) pixel swings to the top instead.
+    assert.deepEqual(await pixelAt(out, 0, 0), [0, 0, 255], 'top is the old right pixel');
+    assert.deepEqual(await pixelAt(out, 0, 1), [255, 0, 0], 'bottom is the old left pixel');
   });
 });

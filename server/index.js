@@ -15,7 +15,7 @@ import AdmZip from 'adm-zip';
 
 import { Store } from './store.js';
 import { createPersistence, createAssetStore } from './persistence.js';
-import { readBackgroundMeta, generateTiles, tilesDescriptor } from './tiles.js';
+import { readBackgroundMeta, generateTiles, tilesDescriptor, rotateBackgroundFile } from './tiles.js';
 import {
   buildEnvelope,
   collectAssetRefs,
@@ -282,6 +282,12 @@ export function createServer({
     if (mt && req.method === 'POST') {
       return ensureTiles(req, res, decodeURIComponent(mt[1]));
     }
+    // POST /api/scenes/:sceneId/rotate-background — turn the background 90° and
+    // regenerate its Tile Pyramid, all server-side (ADR-0017, issue #86).
+    const mr = pathname.match(/^\/api\/scenes\/([^/]+)\/rotate-background$/);
+    if (mr && req.method === 'POST') {
+      return rotateBackground(req, res, decodeURIComponent(mr[1]));
+    }
     // POST /api/scenes/:sceneId/overlays — add a layered Overlay image.
     const mo = pathname.match(/^\/api\/scenes\/([^/]+)\/overlays$/);
     if (mo && req.method === 'POST') {
@@ -428,6 +434,96 @@ export function createServer({
     // Only now retire the old original, its Pyramid, and the stale fog mask —
     // after the new state is the source of truth.
     if (previous && previous !== filename) await assets.remove(campaignId, sceneId, previous);
+    if (previousBaseId && previousBaseId !== baseId) {
+      await assets.removeTiles(campaignId, sceneId, previousBaseId);
+    }
+    if (previousFog) await assets.remove(campaignId, sceneId, previousFog);
+
+    sendJson(res, 200, { ok: true, background });
+  }
+
+  // Rotate a Scene's background 90° and regenerate its Tile Pyramid, entirely
+  // server-side (ADR-0017, issue #86). The browser used to decode the whole
+  // original into a canvas to turn it; now it just POSTs a direction and the
+  // server turns the retained original — so no browser path decodes the whole
+  // background. `dir` is 'cw' or 'ccw'; `expectedFile` is the background the
+  // client is looking at, a guard that refuses a rotate racing a replace.
+  //
+  // Same staged-transaction shape as uploadBackground: turn the original into a
+  // fresh file → generate the whole Pyramid file-to-file into a fresh
+  // `tiles/<baseId>` dir → publish `{ file, w, h, mime, tiles }` via
+  // scene/set-background (so a quarter-turn transposes Scene Space and re-clamps
+  // the Camera and re-fogs, exactly as a Replace does) → and only THEN retire the
+  // previous original, Pyramid, and now-stale fog mask. Any failure rolls back the
+  // staged file and its partial Pyramid, leaving the Scene exactly as it was.
+  async function rotateBackground(req, res, sceneId) {
+    if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
+
+    let payload;
+    try {
+      payload = JSON.parse((await readBody(req, MAX_UPLOAD_BYTES)).toString() || '{}');
+    } catch (err) {
+      return sendJson(res, err.code === 'TOO_LARGE' ? 413 : 400, { error: 'invalid request body' });
+    }
+    const dir = payload?.dir;
+    const expectedFile = payload?.expectedFile;
+    if (dir !== 'cw' && dir !== 'ccw') return sendJson(res, 400, { error: 'dir must be cw or ccw' });
+
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return sendJson(res, 404, { error: 'unknown scene' });
+    const bg = located.scene.background;
+    if (!bg) return sendJson(res, 409, { error: 'scene has no background' });
+    // The background must still be the one the client asked to rotate, or a replace
+    // landed underneath — refuse rather than turn the wrong original.
+    if (typeof expectedFile === 'string' && expectedFile !== '' && bg.file !== expectedFile) {
+      return sendJson(res, 409, { error: 'background changed — nothing to rotate' });
+    }
+
+    const campaignId = located.campaign.id;
+    const previous = bg.file;
+    const previousBaseId = bg.tiles?.baseId ?? null;
+    const previousFog = located.scene.fog?.file ?? null;
+    // Keep the original's own extension so its type is unchanged; fall back to the
+    // stored filename's extension when the mime isn't one we map.
+    const ext = IMAGE_EXT[bg.mime] ?? bg.file.split('.').pop();
+    const filename = `bg-${randomUUID().slice(0, 8)}.${ext}`;
+
+    // Turn the retained original into the fresh file, file-to-file on the server.
+    try {
+      await rotateBackgroundFile({
+        srcPath: assets.pathOf(campaignId, sceneId, previous),
+        outPath: assets.pathOf(campaignId, sceneId, filename),
+        dir,
+      });
+    } catch {
+      await assets.remove(campaignId, sceneId, filename);
+      return sendJson(res, 500, { error: 'could not rotate background' });
+    }
+
+    // Tile the rotated original. buildPyramid measures the transposed Scene Space
+    // off the bytes (knownNative null), cleans up its own partial output on failure.
+    let baseId;
+    let native;
+    let tiles;
+    try {
+      ({ baseId, native, tiles } = await buildPyramid(campaignId, sceneId, filename, null, 'rotate'));
+    } catch (err) {
+      await assets.remove(campaignId, sceneId, filename);
+      return sendJson(res, tileErrorStatus(err), { error: err.message });
+    }
+
+    const background = { file: filename, w: native.w, h: native.h, mime: bg.mime, tiles };
+    const nextState = store.apply({ type: 'scene/set-background', id: sceneId, background });
+    if (!nextState) {
+      await assets.remove(campaignId, sceneId, filename);
+      await assets.removeTiles(campaignId, sceneId, baseId);
+      return sendJson(res, 409, { error: 'could not rotate background' });
+    }
+
+    commit(nextState);
+    // Retire the old original, its Pyramid, and the stale fog mask only after the
+    // rotated state is the source of truth.
+    if (previous !== filename) await assets.remove(campaignId, sceneId, previous);
     if (previousBaseId && previousBaseId !== baseId) {
       await assets.removeTiles(campaignId, sceneId, previousBaseId);
     }

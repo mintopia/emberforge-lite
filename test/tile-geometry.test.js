@@ -21,6 +21,7 @@ import {
   tileRenderRect,
   tilesInRect,
   selectLevel,
+  backgroundThumbnailTile,
 } from '../public/tile-geometry.js';
 
 // A square power-of-two map (clean halving), a wide map (one axis fits a single
@@ -268,4 +269,32 @@ test("tilesInRect's rects are the Tiles' render rects (drift-free with tileRende
 test('tilesInRect returns nothing for a rect off the Scene', () => {
   const native = { w: 1600, h: 1000 };
   assert.deepEqual(tilesInRect(native, 0, { x: 5000, y: 5000, w: 100, h: 100 }), []);
+});
+
+// --- backgroundThumbnailTile (issue #86) -----------------------------------
+//
+// A Scene background thumbnail (library row, Scene header) must render from a low
+// Pyramid-Level Tile, never the whole original (ADR-0017: no browser-rendered
+// whole-background consumers remain). The thumbnail is the coarsest Level's single
+// Tile — the Level at which the whole background fits one Tile — at col 0, row 0.
+
+test('backgroundThumbnailTile picks the coarsest single Tile of the Pyramid', () => {
+  for (const native of [SQUARE, WIDE, { w: 1600, h: 1000 }, { w: 4099, h: 3001 }]) {
+    const levels = levelCount(native);
+    const tile = backgroundThumbnailTile({ tiles: { levels } });
+    assert.deepEqual(tile, { level: levels - 1, col: 0, row: 0 });
+    // That Level really is a single Tile — the whole background in one image, so a
+    // thumbnail from it never decodes more than one coarse Tile.
+    const { cols, rows } = tileGrid(native, tile.level);
+    assert.deepEqual([cols, rows], [1, 1], 'the coarsest Level fits a single Tile');
+  }
+});
+
+test('backgroundThumbnailTile returns null for a background with no Pyramid', () => {
+  // A pre-tiling legacy background (no `tiles`) has no Tile to render — the caller
+  // shows an empty placeholder rather than fall back to the whole original.
+  assert.equal(backgroundThumbnailTile({ file: 'bg.png', w: 100, h: 100 }), null);
+  assert.equal(backgroundThumbnailTile(null), null);
+  assert.equal(backgroundThumbnailTile(undefined), null);
+  assert.equal(backgroundThumbnailTile({ tiles: {} }), null);
 });
