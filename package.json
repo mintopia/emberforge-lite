@@ -5,15 +5,20 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "main": "electron/main.js",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "node server/index.js",
+    "electron": "electron .",
     "test": "node --test"
   },
   "dependencies": {
     "adm-zip": "^0.6.0",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^43.2.0"
   }
 }
