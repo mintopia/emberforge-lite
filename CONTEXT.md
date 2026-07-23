@@ -40,6 +40,18 @@ _Avoid_: item, element, shape, entity
 The coordinate system for a Scene, defined as the background image's native pixel dimensions. Overlays, the grid, the fog mask, and the Camera are all expressed in these pixels; the Camera is bounded within them.
 _Avoid_: world space, canvas coords, map coordinates
 
+**Tile**:
+A single square piece of a Scene's background image that the DM View and Viewer load and decode independently of the rest, so neither ever handles the whole background at once. Every Tile is positioned in Scene Space. Tiles are never authored or hand-edited — they are generated from the background original (see Tile Pyramid).
+_Avoid_: chunk, block, square (the Grid owns "cell")
+
+**Tile Pyramid**:
+The complete set of a Scene background's Tiles across a stack of Pyramid Levels, each Level half the resolution of the one below, all derived from the background original. A per-Scene derived cache: it is regenerated from the original whenever missing — on background upload, on Campaign import, or the first time a pre-tiling Scene is opened to edit — is never authored by hand, and is never carried in a Campaign Export (an Export ships the background original alone; the Pyramid is rebuilt on import). The DM View and Viewer always render a Scene's background from its Tile Pyramid, drawing Tiles from the Pyramid Level that matches the current Camera zoom.
+_Avoid_: mipmap, LOD, tileset
+
+**Pyramid Level**:
+One resolution tier of a Tile Pyramid — the whole background at a given scale, cut into Tiles. The top Level is the background's native resolution; each Level below halves it, down to the Level at which the whole background fits a single Tile. The renderer picks the Level whose resolution matches what is on screen, so it decodes roughly one screen's worth of pixels at any zoom.
+_Avoid_: zoom level (ambiguous with the Camera's zoom %), mip, LOD
+
 **Grid**:
 The cell overlay on a Scene. Square or hex (hex carries an orientation); configurable cell size and offset, all in Scene Space pixels. Also defines the Scene's measurement scale: one cell equals a configurable real-world distance (default 5 ft).
 _Avoid_: mesh, tiles, squares
