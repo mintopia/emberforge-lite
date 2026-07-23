@@ -117,5 +117,13 @@ An ephemeral attention marker the DM drops on a point to draw players' eyes — 
 _Avoid_: marker, beacon, pointer
 
 **Presented Scene**:
-The one Scene currently pushed to the Viewer. The DM can edit other scenes without changing what players see.
+The one Scene currently pushed to the Viewer. The DM can edit other Scenes without changing what players see. From the DM View, the Presented Scene always belongs to the Active Campaign: leaving that Campaign — Closing it or switching to another — ends the presentation and blanks the Viewer, and deleting the Campaign or Scene that holds it does the same. Editing other Scenes *within* the Active Campaign never changes what players see.
 _Avoid_: active scene, live scene
+
+**Active Campaign**:
+The one Campaign the DM View currently has open. The sidebar shows only its Scenes; every other Campaign is reachable only through the application menu (Open Campaign / Recent Campaigns), never a sidebar switcher. Exactly one Campaign is active at a time, or none (the Landing state). Which Campaign is active is DM-View-local — it is never shared and never changes what players see — but it is remembered across launches, and on launch a surviving Presented Scene forces its own Campaign active so players' view is never interrupted.
+_Avoid_: open campaign, current campaign, selected campaign
+
+**Landing**:
+The neutral state of the DM View when no Campaign is active: no sidebar Scenes and no stage, only the affordances to create, Open, Import, or reopen a Recent Campaign. Where Closing a Campaign leaves the DM, and where launch lands when there is no Presented Scene and no remembered Active Campaign to resume.
+_Avoid_: home, dashboard, empty state, start screen
