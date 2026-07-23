@@ -37,6 +37,12 @@
       import { blockingSegments } from "./wall.js";
       import { flattenResolved } from "./objects.js";
       import { lightEmitters } from "./token.js";
+      import {
+        viewerOutputBox,
+        viewerBackgroundTiles,
+        tileUrl,
+        createSupersedeGate,
+      } from "./viewer-tiles.js";
 
       const stageEl = document.getElementById("stage");
 
@@ -188,10 +194,94 @@
       // image without regressing to the base frame.
       let loopLightUrl = null;
 
+      // The background is drawn from the Presented Scene's Tile Pyramid, cropped
+      // to the Camera rect (ADR-0017): only the Tiles the Camera actually frames,
+      // at the display-matched Pyramid Level, ever enter the DOM. Its own
+      // supersede gate orders the swaps, so a Camera move whose Tiles decode
+      // slowly never regresses the players' screen to an older, coarser frame.
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      const tileGate = createSupersedeGate();
+
+      // Reconcile one Tile group's <image> children against the wanted set, keyed
+      // by baseId/level/col/row: drop the Tiles that left the Camera rect, append
+      // the ones that entered, leave the ones that stayed — so an already-decoded
+      // Tile is never reloaded and a pan doesn't flash. The baseId is in the key so
+      // a new Presented Scene (or a replaced background) fully swaps its Tiles even
+      // when the surrounding stage shape is byte-identical. Mirrors the DM View's
+      // reconcile.
+      function reconcileTileGroup(group, wanted, campaignId, sceneId, baseId) {
+        if (!group) return;
+        const keyOf = (t) => `${baseId}/${t.level}/${t.col}/${t.row}`;
+        const wantKeys = new Set(wanted.map(keyOf));
+        for (const node of Array.from(group.children)) {
+          if (!wantKeys.has(node.dataset.tileKey)) node.remove();
+        }
+        const present = new Set(Array.from(group.children).map((n) => n.dataset.tileKey));
+        for (const t of wanted) {
+          const key = keyOf(t);
+          if (present.has(key)) continue;
+          const img = document.createElementNS(SVG_NS, "image");
+          img.setAttribute("x", t.rect.x);
+          img.setAttribute("y", t.rect.y);
+          img.setAttribute("width", t.rect.w);
+          img.setAttribute("height", t.rect.h);
+          img.setAttribute("preserveAspectRatio", "none");
+          img.setAttribute("href", tileUrl(campaignId, sceneId, baseId, t.level, t.col, t.row));
+          img.dataset.tileKey = key;
+          group.appendChild(img);
+        }
+      }
+
+      // Cull the background Tile layer to what the Camera currently frames: pick the
+      // rotation-aware Pyramid Level, decode the wanted Tiles off-DOM, then — only
+      // if a newer cull hasn't superseded this one — reconcile them in (the coarser
+      // `L+1` fallback underneath as a gap-filler). A background without a Tile
+      // Pyramid yet (a Scene presented before its Pyramid landed) resolves to an
+      // empty set, so it empties the layer through the same ordered gate — an
+      // in-flight cull can never re-add Tiles after a clear.
+      function cullBackgroundTiles(bg, cam, campaignId, sceneId) {
+        const baseId = bg?.tiles?.baseId ?? "";
+        let detail = [];
+        let fallback = [];
+        if (bg?.tiles) {
+          const native = { w: bg.w, h: bg.h };
+          const box = viewerOutputBox(window.innerWidth, window.innerHeight);
+          const dpr = window.devicePixelRatio || 1;
+          ({ detail, fallback } = viewerBackgroundTiles(native, cam, box, dpr));
+        }
+        return tileGate.run(
+          () =>
+            decodeImages(
+              [...fallback, ...detail].map((t) =>
+                tileUrl(campaignId, sceneId, baseId, t.level, t.col, t.row),
+              ),
+            ),
+          () => {
+            // Re-query the groups inside the apply: a shape rebuild between cull
+            // start and here replaced them, and we must fill the live ones.
+            reconcileTileGroup(
+              stageEl.querySelector("[data-tiles-fallback]"),
+              fallback,
+              campaignId,
+              sceneId,
+              baseId,
+            );
+            reconcileTileGroup(
+              stageEl.querySelector("[data-tiles-detail]"),
+              detail,
+              campaignId,
+              sceneId,
+              baseId,
+            );
+          },
+        );
+      }
+
       async function render(state) {
         const p = presented(state);
         if (p && p.scene.background) {
-          const { file, w, h } = p.scene.background;
+          const bg = p.scene.background;
+          const { w, h } = bg;
           // A Scene always gains a Camera with its background, but fall back to
           // framing the whole Scene for any older state that predates it.
           const cam = p.scene.camera ?? defaultCamera(p.scene.background);
@@ -334,7 +424,7 @@
           // — the old frame stays up, never a blank one. A newer render that
           // finished first wins; this one quietly stands down.
           const seq = ++renderSeq;
-          await decodeImages([asset(file), idle ? null : lightUrl.url, dvRegions.length && !idle ? desatUrl.url : null, fogUrl]);
+          await decodeImages([idle ? null : lightUrl.url, dvRegions.length && !idle ? desatUrl.url : null, fogUrl]);
           if (seq !== renderSeq) return;
           // Rebuild the stage only when its SHAPE changed (an Object moved,
           // the Camera cut, a layer appeared). A pure light/fog update keeps
@@ -346,7 +436,8 @@
             <div class="viewer-out">
               <svg class="viewer-layer${rotClass}" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Presented scene">
                 <g style="isolation:isolate">
-                  <image href="${asset(file)}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />
+                  <g data-tiles-fallback></g>
+                  <g data-tiles-detail></g>
                   ${gridSvg}
                   ${lit.map(objSvg).join("")}
                   ${lightSvg}
@@ -367,6 +458,11 @@
           const layerEl = stageEl.querySelector(".viewer-layer");
           const vb = cameraViewBox(cam);
           if (layerEl && layerEl.getAttribute("viewBox") !== vb) layerEl.setAttribute("viewBox", vb);
+          // Re-cull the background Tile layer to the Camera rect at the new
+          // pan/zoom/rotation. Async and self-ordering (its own supersede gate),
+          // so it never blocks the fog/light hrefs below and a slow decode never
+          // regresses the frame out of order.
+          cullBackgroundTiles(bg, cam, p.campaign.id, p.scene.id);
           // Sync the loop's lifecycle before assigning hrefs: whether it owns
           // the light image depends on whether it is (still) running.
           ensureLightLoop();
