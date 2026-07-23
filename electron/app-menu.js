@@ -6,9 +6,14 @@
 // The menu → web-action bridge (New / Export / Import) drives the existing DOM
 // controls through the DM window's webContents rather than duplicating their
 // logic, so the web client is unchanged (ADR-0016's "packaged unchanged"). Those
-// three go through the named `commands` indirection buildMenuTemplate reads, so
-// #74 can repoint Export/Import at native dialogs by swapping the callbacks here
-// with no change to the template.
+// three go through the named `commands` indirection buildMenuTemplate reads.
+//
+// #74 (native Export/Import dialogs) needs no change here: the DOM controls those
+// clicks trigger already gate on window.emberforge.isDesktop and take the native
+// Save As / Open path in the desktop shell (public/app.js). Repointing the menu at
+// the same controls therefore drives the native flows for free, and menu + in-app
+// Export/Import stay identical by construction. The "nothing open to export"
+// fallback below still applies — it fires before any dialog, when no campaign is open.
 
 import { Menu, dialog, app } from 'electron';
 

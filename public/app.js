@@ -4440,6 +4440,19 @@ function downloadName(disposition, name) {
   return `${name ?? 'campaign'}.emberforge.zip`;
 }
 
+// The archive filename to suggest in the desktop Save As dialog (#74). Mirrors
+// the server's safeDownloadName (server/transfer.js) so a native export and a
+// browser download name the file identically: any char outside [A-Za-z0-9-_ .]
+// becomes a dash, dash runs collapse, edges are trimmed, and an empty/all-unsafe
+// name falls back to `campaign`. The `.emberforge.zip` extension is appended here.
+function suggestedExportName(name) {
+  const base = String(name ?? '')
+    .replace(/[^A-Za-z0-9\-_ .]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-\s]+|[-\s]+$/g, '');
+  return `${base || 'campaign'}.emberforge.zip`;
+}
+
 // One delegated click handler for the whole library. Buttons carry a
 // data-action; a click on a scene row (but not its buttons) presents it.
 libraryEl.addEventListener('click', async (e) => {
@@ -4463,11 +4476,34 @@ libraryEl.addEventListener('click', async (e) => {
       break;
     }
     case 'campaign-export': {
+      const c = state.campaigns.find((x) => x.id === id);
+
+      // Desktop shell (#74): a native Save As dialog instead of a browser
+      // download. The main process shows the dialog, fetches the same server zip,
+      // and writes it to the chosen path — so no blob/<a download> here. The
+      // suggested filename matches the server's naming; folder memory is main's.
+      if (window.emberforge?.isDesktop) {
+        const task = startProgress('Preparing export…', { icon: 'download' });
+        try {
+          task.indeterminate('Saving export…');
+          const result = await window.emberforge.saveCampaignExport({
+            campaignId: id,
+            suggestedName: suggestedExportName(c?.name),
+          });
+          // A cancelled Save As is not a failure — just dismiss the pill.
+          if (result?.canceled) task.dismiss();
+          else task.done();
+        } catch (err) {
+          console.error('Campaign export failed:', err);
+          task.fail('Export failed');
+        }
+        break;
+      }
+
       // A plain browser download: fetch the zip the server built, then hand it to
       // the browser via a throwaway <a download>. Read-only — nothing modal, no
       // options (ticket 01). The server names the file; we fall back to the
       // campaign name if the header is missing.
-      const c = state.campaigns.find((x) => x.id === id);
       // "Preparing…" spins while the server bundles the zip (the wait before the
       // response headers arrive); once bytes flow it switches to a real download
       // read-out against Content-Length.
@@ -4550,14 +4586,94 @@ document.querySelector('[data-action="new-campaign"]').addEventListener('click',
   if (name) sync.send({ type: 'campaign/create', name });
 });
 
+// Decode the base64 archive the desktop picker (#74) hands back into an
+// ArrayBuffer, the same shape the browser's file.arrayBuffer() yields — so the
+// import flow below is identical whichever way the bytes arrived.
+function base64ToArrayBuffer(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+// Run the all-or-nothing import for an archive's bytes (an ArrayBuffer): peek to
+// validate + detect a name collision, resolve Keep Both / Replace when one is
+// found, then commit. Shared verbatim by the browser file-input path and the
+// desktop native-Open path (#74) — the ONLY thing that differs between them is
+// how the bytes are acquired; this collision handling is never duplicated.
+async function runCampaignImport(bytes) {
+  // One pill spans the whole import: % while the archive uploads, then a spin
+  // through the server-side validate. Failures hand off to the modal below (it
+  // carries the server's specific reason), so the pill only shows progress and
+  // success — it dismisses without a failure flash when the modal takes over.
+  const task = startProgress('Uploading campaign…');
+  try {
+    // Peek first: the server validates the archive and reports whether the name
+    // collides with an existing campaign. Writes nothing.
+    const peek = await uploadWithProgress(
+      '/api/import/peek',
+      { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+      (f) => task.fraction(f),
+    );
+    task.indeterminate('Validating campaign…');
+    const peekData = peek.json();
+    if (!peek.ok) {
+      task.dismiss();
+      await importFailed(peekData.error);
+      return;
+    }
+    const { name, collisionId } = peekData;
+    let query = 'mode=new';
+    if (collisionId != null) {
+      const choice = await collisionDialog({ name });
+      if (choice === null) {
+        task.dismiss(); // Cancel — nothing written.
+        return;
+      }
+      if (choice === 'replace') {
+        query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
+      }
+    }
+    // Commit: send the same bytes. On success the WS broadcast re-renders the
+    // library (appended, or in the replaced campaign's slot) — nothing to do here.
+    task.label('Importing campaign…').fraction(0);
+    const commit = await uploadWithProgress(
+      `/api/import?${query}`,
+      { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+      (f) => task.fraction(f),
+    );
+    if (commit.ok) {
+      task.done();
+    } else {
+      task.dismiss();
+      await importFailed(commit.json().error);
+    }
+  } catch (err) {
+    console.error('Campaign import failed:', err);
+    task.dismiss();
+    await importFailed();
+  }
+}
+
 // Import a campaign from an .emberforge.zip (ticket 03). Library-level: an import
 // always produces a NEW campaign, so it lives in the header beside New Campaign,
 // not on a row. The server does the work; we pick the file, peek for a name
 // collision, then commit (new / replace) — the state broadcast re-renders us.
-document.querySelector('[data-action="import-campaign"]').addEventListener('click', (e) => {
+document.querySelector('[data-action="import-campaign"]').addEventListener('click', async (e) => {
   // Blur on a pointer click so this header button can't trap a later Space+drag pan
   // (project button-focus ruling). A key-triggered click (detail 0) keeps focus.
   if (e.detail > 0) e.currentTarget.blur();
+
+  // Desktop shell (#74): a native Open dialog instead of a file <input>. The main
+  // process shows the dialog (remembered folder, campaign-archive filter) and
+  // returns the chosen file's bytes; feed them into the SAME import flow below.
+  if (window.emberforge?.isDesktop) {
+    const picked = await window.emberforge.pickCampaignImportFile();
+    if (picked?.canceled) return; // DM backed out of the Open dialog
+    await runCampaignImport(base64ToArrayBuffer(picked.data));
+    return;
+  }
+
   // A throwaway file input: opening the OS picker straight from the click keeps the
   // user gesture, so the browser doesn't block it.
   const picker = document.createElement('input');
@@ -4566,58 +4682,7 @@ document.querySelector('[data-action="import-campaign"]').addEventListener('clic
   picker.addEventListener('change', async () => {
     const file = picker.files?.[0];
     if (!file) return;
-    // One pill spans the whole import: % while the archive uploads, then a spin
-    // through the server-side validate. Failures hand off to the modal below (it
-    // carries the server's specific reason), so the pill only shows progress and
-    // success — it dismisses without a failure flash when the modal takes over.
-    const task = startProgress('Uploading campaign…');
-    try {
-      const bytes = await file.arrayBuffer();
-      // Peek first: the server validates the archive and reports whether the name
-      // collides with an existing campaign. Writes nothing.
-      const peek = await uploadWithProgress(
-        '/api/import/peek',
-        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
-        (f) => task.fraction(f),
-      );
-      task.indeterminate('Validating campaign…');
-      const peekData = peek.json();
-      if (!peek.ok) {
-        task.dismiss();
-        await importFailed(peekData.error);
-        return;
-      }
-      const { name, collisionId } = peekData;
-      let query = 'mode=new';
-      if (collisionId != null) {
-        const choice = await collisionDialog({ name });
-        if (choice === null) {
-          task.dismiss(); // Cancel — nothing written.
-          return;
-        }
-        if (choice === 'replace') {
-          query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
-        }
-      }
-      // Commit: send the same bytes. On success the WS broadcast re-renders the
-      // library (appended, or in the replaced campaign's slot) — nothing to do here.
-      task.label('Importing campaign…').fraction(0);
-      const commit = await uploadWithProgress(
-        `/api/import?${query}`,
-        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
-        (f) => task.fraction(f),
-      );
-      if (commit.ok) {
-        task.done();
-      } else {
-        task.dismiss();
-        await importFailed(commit.json().error);
-      }
-    } catch (err) {
-      console.error('Campaign import failed:', err);
-      task.dismiss();
-      await importFailed();
-    }
+    await runCampaignImport(await file.arrayBuffer());
   });
   picker.click();
 });

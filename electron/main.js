@@ -14,6 +14,7 @@ import { bootServer, serverUrl, createShutdown } from './lifecycle.js';
 import { createDmWindow, focusDmWindow } from './windows.js';
 import { installViewerInterception } from './viewer.js';
 import { installAppMenu } from './app-menu.js';
+import { installDialogHandlers } from './dialogs-wiring.js';
 import { createSettings } from './settings.js';
 
 // The booted server handle ({ server, store, port, flush, close }), captured for
@@ -48,6 +49,11 @@ if (!app.requestSingleInstanceLock()) {
     // deny that popup and open the native Viewer window instead (#72), so the web
     // client is unchanged.
     installViewerInterception(dmWindow, { viewerUrl, screen, settings });
+
+    // Native Export/Import file dialogs (#74): register the ipcMain handlers the
+    // preload's window.emberforge.saveCampaignExport / pickCampaignImportFile
+    // invoke, driving Save As / Open against the loopback server + fs.
+    installDialogHandlers({ baseUrl: serverUrl(serverHandle), settings, dmWindow });
 
     // The native app menu (#73): shortcuts, Viewer commands, About, and the
     // Recent Campaigns list, kept current as the DM navigates.
