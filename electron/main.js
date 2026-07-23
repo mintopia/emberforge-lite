@@ -8,10 +8,12 @@
 // (#72/#74/#75), and the server lifecycle in lifecycle.js. This file is just the
 // app-event wiring that stitches them together.
 
-import { app } from 'electron';
+import { app, screen } from 'electron';
 
 import { bootServer, serverUrl, createShutdown } from './lifecycle.js';
 import { createDmWindow, focusDmWindow } from './windows.js';
+import { installViewerInterception } from './viewer.js';
+import { createSettings } from './settings.js';
 
 // The booted server handle ({ server, store, port, flush, close }), captured for
 // the DM window's URL and for the quit flush. Null until the server is up.
@@ -31,7 +33,18 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     serverHandle = await bootServer({ electronApp: app });
-    createDmWindow(serverUrl(serverHandle));
+    const dmWindow = createDmWindow(serverUrl(serverHandle));
+
+    // The in-app "Open Viewer" control calls window.open('viewer.html', …); we
+    // deny that popup and open the native Viewer window instead (#72), so the web
+    // client is unchanged. The picker's last-used-monitor memory persists in the
+    // shared desktop settings store (also reused by #73).
+    const settings = createSettings(app.getPath('userData'));
+    installViewerInterception(dmWindow, {
+      viewerUrl: `${serverUrl(serverHandle)}viewer.html`,
+      screen,
+      settings,
+    });
   }).catch((err) => {
     // The server couldn't start (a port bind or disk failure): there is nothing
     // for the app to show, so surface it and quit rather than hang windowless.
