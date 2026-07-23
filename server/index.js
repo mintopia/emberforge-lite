@@ -15,6 +15,7 @@ import AdmZip from 'adm-zip';
 
 import { Store } from './store.js';
 import { createPersistence, createAssetStore } from './persistence.js';
+import { readBackgroundMeta, generateTiles, tilesDescriptor } from './tiles.js';
 import {
   buildEnvelope,
   collectAssetRefs,
@@ -246,7 +247,7 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     // POST /api/scenes/:sceneId/background — replace a Scene's background image.
     const m = pathname.match(/^\/api\/scenes\/([^/]+)\/background$/);
     if (m && req.method === 'POST') {
-      return uploadBackground(req, res, decodeURIComponent(m[1]), searchParams);
+      return uploadBackground(req, res, decodeURIComponent(m[1]));
     }
     // POST /api/scenes/:sceneId/overlays — add a layered Overlay image.
     const mo = pathname.match(/^\/api\/scenes\/([^/]+)\/overlays$/);
@@ -274,7 +275,18 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     sendJson(res, 404, { error: 'not found' });
   }
 
-  async function uploadBackground(req, res, sceneId, params) {
+  // Upload a Scene's background and build its Tile Pyramid (ADR-0017), as a
+  // staged transaction whose invariant is: the library is only ever updated once
+  // every Tile is on disk, and a failure at any step leaves neither an orphan
+  // original nor a partial tiles directory. The client POSTs the original bytes
+  // only — the server is the sole source of Scene Space (w/h), read here via
+  // `sharp`; the old client-side dimension probe is gone.
+  //
+  // Order: stage the original → read its dimensions and reject animated inputs →
+  // generate the whole Pyramid file-to-file into a fresh `tiles/<baseId>` dir →
+  // publish `{ file, w, h, mime, tiles }` into the library → and only THEN retire
+  // the previous background's original, Pyramid, and now-stale fog mask.
+  async function uploadBackground(req, res, sceneId) {
     if (!assets) return sendJson(res, 500, { error: 'no asset storage configured' });
 
     const located = locateSceneInState(store.getState(), sceneId);
@@ -283,12 +295,6 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
     const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
     const ext = IMAGE_EXT[mime];
     if (!ext) return sendJson(res, 415, { error: 'unsupported image type' });
-
-    const w = Number(params.get('w'));
-    const h = Number(params.get('h'));
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-      return sendJson(res, 400, { error: 'missing or invalid image dimensions' });
-    }
 
     let body;
     try {
@@ -300,28 +306,72 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
 
     const campaignId = located.campaign.id;
     const previous = located.scene.background?.file ?? null;
+    const previousBaseId = located.scene.background?.tiles?.baseId ?? null;
     // A new background is new Scene Space, so the store re-fogs the Scene (fog.file
     // → null). The old mask PNG is now stale; capture it to retire alongside the
     // old background once the new state is the source of truth.
     const previousFog = located.scene.fog?.file ?? null;
     // A fresh filename per upload means replacing a background can never be masked
-    // by a cached URL — the client fetches a genuinely new path.
+    // by a cached URL — the client fetches a genuinely new path. A fresh random
+    // baseId per attempt means the Pyramid is a new nested URL space too, so a
+    // half-written generation can never be confused with a live one.
     const filename = `bg-${randomUUID().slice(0, 8)}.${ext}`;
-    await assets.save(campaignId, sceneId, filename, body);
+    const baseId = randomUUID().replace(/-/g, '').slice(0, 12);
 
-    const background = { file: filename, w: Math.round(w), h: Math.round(h), mime };
+    // Stage the original on disk so generation runs file-to-file (never on a
+    // whole-image buffer we hold), then measure + tile from that path.
+    await assets.save(campaignId, sceneId, filename, body);
+    const startedAt = Date.now();
+    let native;
+    let gen;
+    try {
+      const meta = await readBackgroundMeta(assets.pathOf(campaignId, sceneId, filename));
+      if (meta.animated) {
+        const e = new Error('animated images are not supported — flatten to a single frame');
+        e.code = 'ANIMATED';
+        throw e;
+      }
+      native = { w: meta.w, h: meta.h };
+      gen = await generateTiles({
+        srcPath: assets.pathOf(campaignId, sceneId, filename),
+        outDir: assets.tilesDir(campaignId, sceneId, baseId),
+        native,
+      });
+    } catch (err) {
+      // Roll the staged transaction back: the just-written original and any
+      // partial Pyramid go, so a failed upload leaves the Scene exactly as it was.
+      await assets.remove(campaignId, sceneId, filename);
+      await assets.removeTiles(campaignId, sceneId, baseId);
+      const status = err.code === 'ANIMATED' || err.code === 'UNREADABLE' ? 422 : 500;
+      console.error(
+        `[tiles] scene ${sceneId}: background generation failed (${err.code ?? 'ERR'}): ${err.message}`,
+      );
+      return sendJson(res, status, { error: err.message });
+    }
+
+    const tiles = tilesDescriptor({ levels: gen.levels, baseId });
+    console.log(
+      `[tiles] scene ${sceneId}: ${native.w}×${native.h}px → ${tiles.levels} levels, ` +
+        `${gen.tileCount} tiles in ${Date.now() - startedAt}ms (baseId ${baseId})`,
+    );
+
+    const background = { file: filename, w: native.w, h: native.h, mime, tiles };
     const nextState = store.apply({ type: 'scene/set-background', id: sceneId, background });
     if (!nextState) {
-      // The scene vanished between our lookup and the apply (or bad metadata):
-      // don't leave the just-written orphan behind.
+      // The scene vanished between our lookup and the apply: don't leave the
+      // just-written original or its Pyramid behind.
       await assets.remove(campaignId, sceneId, filename);
+      await assets.removeTiles(campaignId, sceneId, baseId);
       return sendJson(res, 409, { error: 'could not set background' });
     }
 
     commit(nextState);
-    // Only now retire the old image and stale fog mask — after the new state is
-    // the source of truth.
+    // Only now retire the old original, its Pyramid, and the stale fog mask —
+    // after the new state is the source of truth.
     if (previous && previous !== filename) await assets.remove(campaignId, sceneId, previous);
+    if (previousBaseId && previousBaseId !== baseId) {
+      await assets.removeTiles(campaignId, sceneId, previousBaseId);
+    }
     if (previousFog) await assets.remove(campaignId, sceneId, previousFog);
 
     sendJson(res, 200, { ok: true, background });

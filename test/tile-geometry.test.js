@@ -19,6 +19,7 @@ import {
   tileContentBox,
   tileCropBox,
   tileRenderRect,
+  tilesInRect,
   selectLevel,
 } from '../public/tile-geometry.js';
 
@@ -223,4 +224,48 @@ test('selectLevel clamps to the coarsest available Level when zoomed far out', (
   // it clamps to the last Level.
   const last = levelCount(WIDE) - 1;
   assert.equal(selectLevel(WIDE, 1e-6, 1e-6), last);
+});
+
+// --- Culling: the Tiles intersecting a visible Scene-Space rect ---------------
+
+test('tilesInRect returns every Tile of a Level for a full-Scene rect', () => {
+  // At Level 0 of a 1600×1000 map the grid is 4×2 = 8 Tiles; a rect covering the
+  // whole Scene must select all of them.
+  const native = { w: 1600, h: 1000 };
+  const { cols, rows } = tileGrid(native, 0);
+  const all = tilesInRect(native, 0, { x: 0, y: 0, w: 1600, h: 1000 });
+  assert.equal(all.length, cols * rows);
+});
+
+test('tilesInRect selects only the Tiles overlapping a small viewport', () => {
+  // A 100×100 window at the top-left of a 1600×1000 map at Level 0 sits wholly
+  // inside Tile (0,0) — only that Tile is decoded.
+  const native = { w: 1600, h: 1000 };
+  const sel = tilesInRect(native, 0, { x: 10, y: 10, w: 100, h: 100 });
+  assert.deepEqual(
+    sel.map((t) => [t.col, t.row]),
+    [[0, 0]],
+  );
+});
+
+test('tilesInRect includes the neighbour when the viewport straddles a Tile seam', () => {
+  // A window straddling the 512 px column boundary must select both columns so
+  // the seam is covered (the overlap bleed hides it).
+  const native = { w: 1600, h: 1000 };
+  const sel = tilesInRect(native, 0, { x: 500, y: 10, w: 40, h: 40 });
+  const cols = new Set(sel.map((t) => t.col));
+  assert.ok(cols.has(0) && cols.has(1), 'both sides of the seam are present');
+});
+
+test("tilesInRect's rects are the Tiles' render rects (drift-free with tileRenderRect)", () => {
+  const native = { w: 1200, h: 700 };
+  const sel = tilesInRect(native, 0, { x: 0, y: 0, w: 1200, h: 700 });
+  for (const t of sel) {
+    assert.deepEqual(t.rect, tileRenderRect(native, 0, t.col, t.row));
+  }
+});
+
+test('tilesInRect returns nothing for a rect off the Scene', () => {
+  const native = { w: 1600, h: 1000 };
+  assert.deepEqual(tilesInRect(native, 0, { x: 5000, y: 5000, w: 100, h: 100 }), []);
 });

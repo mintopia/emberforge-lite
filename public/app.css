@@ -868,13 +868,26 @@ body {
   isolation: isolate;
 }
 
-.stage-bg {
+/* The background Tile layer (ADR-0017): a Scene-Space SVG filling the canvas,
+   holding only the culled <image> Tiles for the current pan/zoom. It replaces the
+   whole-image <img> — the heavy legacy Scenes are exactly the ones that must never
+   decode whole. Painted first (bottom of the stack), like the old background. */
+.tiles-layer {
   display: block;
-  width: 100%;
-  height: 100%;
+  /* In-flow replaced element carrying the Scene's intrinsic aspect (width/height
+     attrs), fit within the stage — this is what sizes the content-sized canvas,
+     exactly as the old whole-image <img> did. The absolute Object/grid/fog layers
+     overlay it. */
+  max-width: 100%;
+  max-height: 100%;
   background: var(--bg);
-  border-radius: var(--r-md); /* the map keeps rounded corners now the canvas is overflow:visible */
+  border-radius: var(--r-md);
   user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+.tiles-layer image {
   -webkit-user-drag: none;
 }
 

@@ -80,10 +80,32 @@ export function createAssetStore(dir) {
     return join(base, seg(campaignId), 'scenes', seg(sceneId));
   }
 
+  // The absolute path an asset filename maps to inside its Scene folder — the one
+  // place the server reads a background back off disk (the `sharp` Tile pipeline
+  // runs file-to-file, ADR-0017, so it needs the original's path, not its bytes).
+  function pathOf(campaignId, sceneId, filename) {
+    return join(sceneDir(campaignId, sceneId), seg(filename));
+  }
+
+  // The per-attempt Tile Pyramid directory for a background (ADR-0017):
+  // <scene>/tiles/<baseId>. `baseId` is a server-minted token, but seg() guards
+  // it anyway so a stray value can never climb out of the Scene folder.
+  function tilesDir(campaignId, sceneId, baseId) {
+    return join(sceneDir(campaignId, sceneId), 'tiles', seg(baseId));
+  }
+
   async function save(campaignId, sceneId, filename, bytes) {
     const folder = sceneDir(campaignId, sceneId);
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, seg(filename)), bytes);
+  }
+
+  // Retire a whole Tile Pyramid — its <baseId> directory and every Level under
+  // it. Used to roll back a failed generation's partial output and to remove the
+  // previous background's Pyramid after a replacement fully lands. `force` makes a
+  // never-generated (missing) dir a no-op, like the file removers here.
+  async function removeTiles(campaignId, sceneId, baseId) {
+    await rm(tilesDir(campaignId, sceneId, baseId), { recursive: true, force: true });
   }
 
   // Read an asset's bytes back for export — the one place the server reads a
@@ -157,7 +179,7 @@ export function createAssetStore(dir) {
     }
   }
 
-  return { base, sceneDir, save, read, remove, copyScene, removeCampaign, resolve };
+  return { base, sceneDir, pathOf, tilesDir, save, read, remove, removeTiles, copyScene, removeCampaign, resolve };
 }
 
 // Collapse a path segment to something that can't traverse the tree: no

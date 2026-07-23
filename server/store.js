@@ -111,6 +111,28 @@ function validBackground(bg) {
   );
 }
 
+// Validate a Tile Pyramid descriptor (ADR-0017) before it enters the background.
+// The server writes every Tile to disk and only then publishes this block, so the
+// reducer just checks the shape is sane — the fixed scheme fields plus a positive
+// Level count and a real baseId — and, crucially, PRESERVES it rather than
+// dropping it (a dropped descriptor would strand a Scene's Pyramid, forcing a
+// re-upload). A missing or malformed block simply isn't stored (a pre-tiling
+// background has none), never a reason to reject the whole background.
+function validTiles(tiles) {
+  return (
+    tiles &&
+    typeof tiles === 'object' &&
+    Number.isFinite(tiles.size) &&
+    tiles.size > 0 &&
+    Number.isFinite(tiles.overlap) &&
+    tiles.overlap >= 0 &&
+    isNonEmptyString(tiles.format) &&
+    Number.isInteger(tiles.levels) &&
+    tiles.levels >= 1 &&
+    isNonEmptyString(tiles.baseId)
+  );
+}
+
 // Locate a scene and the campaign that owns it. Scene ids are globally unique,
 // so a scene-scoped message need only carry the scene id.
 function locateScene(campaigns, sceneId) {
@@ -410,8 +432,13 @@ export class Store {
         if (!validBackground(message.background)) return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const { file, w, h, mime } = message.background;
+        const { file, w, h, mime, tiles } = message.background;
         const background = { file, w: w | 0, h: h | 0, mime: mime ?? '' };
+        // A new background's Tile Pyramid descriptor rides along (ADR-0017): the
+        // server has already written every Tile and hands it here so it lands
+        // atomically with the Scene Space it belongs to. Kept only when
+        // well-formed; a pre-tiling upload carries none and simply has no `tiles`.
+        if (validTiles(tiles)) background.tiles = tiles;
         // The Camera is bounded by Scene Space, so a new background sets it. With
         // no Camera yet, frame the whole Scene; when replacing, keep the existing
         // framing but re-clamp it to the new dimensions so it can never point off

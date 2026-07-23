@@ -61,6 +61,7 @@ import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
 import { parseHash, formatHash } from './hashRoute.js';
+import { selectLevel, levelCount, tilesInRect } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 
 const libraryEl = document.getElementById('library');
@@ -781,6 +782,126 @@ function openForEditing(sceneId) {
 // composes the URL from ids it already holds (it never touches disk).
 function bgUrl(campaignId, sceneId, file) {
   return `/assets/${campaignId}/${sceneId}/${encodeURIComponent(file)}`;
+}
+
+// The URL of one background Tile (ADR-0017), served from its nested Pyramid path
+// by the hardened multi-segment /assets resolver (issue #81).
+function tileUrl(campaignId, sceneId, baseId, level, col, row) {
+  return `/assets/${campaignId}/${sceneId}/tiles/${encodeURIComponent(baseId)}/${level}/${col}_${row}.webp`;
+}
+
+// The empty Tile layer for the background: a Scene-Space SVG (identical framing
+// to the grid and Overlay layers, so Scene-Space coordinates stay exact for
+// free) with two groups — a coarse `L+1` fallback painted underneath and the
+// display-matched detail Level on top. Both are filled and re-culled by
+// cullBackgroundTiles(); the whole-image <img> path is gone (ADR-0017). A
+// pre-tiling background (no descriptor yet) renders an empty layer rather than
+// decoding the whole map.
+function backgroundTileLayer(scene) {
+  const bg = scene.background;
+  // `width`/`height` are the native pixel size: as an in-flow replaced element the
+  // SVG carries the Scene's intrinsic aspect, so the content-sized `.scene-canvas`
+  // fits to it exactly the way the old whole-image <img> did (the absolute Object/
+  // grid/fog layers then overlay it). The viewBox is Scene Space, so the culled
+  // <image> Tiles land at their Scene-Space render rects.
+  return `
+    <svg class="tiles-layer" data-tiles width="${bg.w}" height="${bg.h}" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none" aria-hidden="true">
+      <g data-tiles-fallback></g>
+      <g data-tiles-detail></g>
+    </svg>`;
+}
+
+// The visible region of the Scene, in Scene Space, right now: intersect the stage
+// viewport with the (pan/zoom-transformed) canvas and invert that back through the
+// canvas's on-screen mapping. Returns null when the map is fully off-screen (or
+// the canvas has no size yet) — nothing to decode. This is what bounds decode to
+// roughly one viewport at any zoom.
+function visibleSceneRect(bg) {
+  const cr = canvasRect();
+  if (!cr || cr.width === 0 || cr.height === 0) return null;
+  const s = stageEl.getBoundingClientRect();
+  const left = Math.max(s.left, cr.left);
+  const right = Math.min(s.right, cr.right);
+  const top = Math.max(s.top, cr.top);
+  const bottom = Math.min(s.bottom, cr.bottom);
+  if (right <= left || bottom <= top) return null;
+  const x0 = ((left - cr.left) / cr.width) * bg.w;
+  const x1 = ((right - cr.left) / cr.width) * bg.w;
+  const y0 = ((top - cr.top) / cr.height) * bg.h;
+  const y1 = ((bottom - cr.top) / cr.height) * bg.h;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+// Reconcile one Tile group's DOM against the wanted set, keyed by level/col/row:
+// drop the Tiles that scrolled out and append the ones that scrolled in, leaving
+// the Tiles that stayed untouched — so an already-decoded Tile is never reloaded
+// and a pan doesn't flicker.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function reconcileTiles(group, wanted, campaignId, sceneId, baseId) {
+  if (!group) return;
+  const wantKeys = new Set(wanted.map((t) => `${t.level}/${t.col}/${t.row}`));
+  for (const node of Array.from(group.children)) {
+    if (!wantKeys.has(node.dataset.tileKey)) node.remove();
+  }
+  const present = new Set(Array.from(group.children).map((n) => n.dataset.tileKey));
+  for (const t of wanted) {
+    const key = `${t.level}/${t.col}/${t.row}`;
+    if (present.has(key)) continue;
+    const img = document.createElementNS(SVG_NS, 'image');
+    img.setAttribute('x', t.rect.x);
+    img.setAttribute('y', t.rect.y);
+    img.setAttribute('width', t.rect.w);
+    img.setAttribute('height', t.rect.h);
+    img.setAttribute('preserveAspectRatio', 'none');
+    img.setAttribute('href', tileUrl(campaignId, sceneId, baseId, t.level, t.col, t.row));
+    img.dataset.tileKey = key;
+    group.appendChild(img);
+  }
+}
+
+// Cull the background Tile layer to what the current pan/zoom actually shows:
+// pick the display-matched Pyramid Level, insert only the Tiles intersecting the
+// viewport at that Level, and paint the coarser `L+1` Level underneath (also
+// culled) as a gap-filler. Runs on every view change (applyView / zoomAt), which
+// the pan/wheel path funnels through one rAF flush — so re-culling is throttled to
+// animation frames. Cheap and idempotent: a no-op when nothing scrolled in or out.
+function cullBackgroundTiles() {
+  const editing = editingScene();
+  const scene = editing?.scene;
+  const bg = scene?.background;
+  const svg = stageEl.querySelector('[data-tiles]');
+  if (!svg) return;
+  const fallbackGroup = svg.querySelector('[data-tiles-fallback]');
+  const detailGroup = svg.querySelector('[data-tiles-detail]');
+  if (!bg?.tiles) {
+    reconcileTiles(fallbackGroup, [], '', '', '');
+    reconcileTiles(detailGroup, [], '', '', '');
+    return;
+  }
+  const campaignId = editing.campaign.id;
+  const native = { w: bg.w, h: bg.h };
+  const rect = visibleSceneRect(bg);
+  if (!rect) {
+    reconcileTiles(fallbackGroup, [], campaignId, scene.id, bg.tiles.baseId);
+    reconcileTiles(detailGroup, [], campaignId, scene.id, bg.tiles.baseId);
+    return;
+  }
+  const maxLevel = levelCount(native) - 1;
+  const cr = canvasRect();
+  const dpr = window.devicePixelRatio || 1;
+  // Device pixels per Scene-Space pixel, per axis — what selectLevel matches so it
+  // decodes roughly one screen of pixels without looking soft.
+  const xDensity = cr ? (cr.width / bg.w) * dpr : 1;
+  const yDensity = cr ? (cr.height / bg.h) * dpr : 1;
+  const level = selectLevel(native, xDensity, yDensity);
+  const fallbackLevel = Math.min(level + 1, maxLevel);
+  const detail = tilesInRect(native, level, rect).map((t) => ({ ...t, level }));
+  const fallback =
+    fallbackLevel !== level
+      ? tilesInRect(native, fallbackLevel, rect).map((t) => ({ ...t, level: fallbackLevel }))
+      : [];
+  reconcileTiles(fallbackGroup, fallback, campaignId, scene.id, bg.tiles.baseId);
+  reconcileTiles(detailGroup, detail, campaignId, scene.id, bg.tiles.baseId);
 }
 
 // Camera zoom as a percentage: 100% is the widest 16:9 the Scene allows (fully
@@ -1598,7 +1719,7 @@ function renderStage() {
     // zoom. The frame is positioned as a percentage of Scene Space so it tracks
     // the map at any display size (spec, stories 24-27). Drop a new image (or use
     // Replace, in the inspector) to swap the background.
-    const { file, w, h } = scene.background;
+    const { w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
     const editingOverlays = isSelectTool();
     const paintingFog = isFogTool();
@@ -1619,7 +1740,7 @@ function renderStage() {
     stageEl.innerHTML = `
       <div class="stage-scene">
         <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
-          <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
+          ${backgroundTileLayer(scene)}
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
@@ -4786,18 +4907,15 @@ async function imageSize(file) {
 
 async function uploadBackground(sceneId, file) {
   if (!sceneId || !file || !file.type.startsWith('image/')) return;
-  let size;
-  try {
-    size = await imageSize(file);
-  } catch {
-    return; // an undecodable file just does nothing
-  }
-  // Map images run to many MB, so show a real upload read-out. No local state
-  // change: the server's broadcast re-renders the stage/thumb.
+  // The server is the sole source of Scene Space now (ADR-0017): it reads the
+  // native dimensions itself and builds the Tile Pyramid, so the client no longer
+  // probes the image — it just POSTs the original bytes. Map images run to many
+  // MB, so show a real upload read-out; the server's broadcast re-renders the
+  // stage/thumb once the Pyramid is published.
   const task = startProgress('Uploading background…');
   try {
     const res = await uploadWithProgress(
-      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${size.w}&h=${size.h}`,
+      `/api/scenes/${encodeURIComponent(sceneId)}/background`,
       { headers: { 'Content-Type': file.type }, body: file },
       (f) => task.fraction(f),
     );
@@ -4855,7 +4973,7 @@ async function rotateBackground(sceneId, dir) {
   }
   try {
     const res = await uploadWithProgress(
-      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${canvas.width}&h=${canvas.height}`,
+      `/api/scenes/${encodeURIComponent(sceneId)}/background`,
       { headers: { 'Content-Type': blob.type || type }, body: blob },
       (f) => task.label('Uploading background…').fraction(f),
     );
@@ -5114,6 +5232,7 @@ function writeViewTransform() {
 // is fine. The continuous pan/wheel path goes through scheduleView() instead.
 function applyView() {
   writeViewTransform();
+  cullBackgroundTiles();
   clampCamLabel();
 }
 
@@ -5165,7 +5284,13 @@ function invalidateCanvasRect() {
 // size change (window, library collapse, inspector) without enumerating them. A
 // scroll anywhere can shift the canvas's viewport position without resizing it,
 // so drop the cache on scroll too. Pan/zoom invalidate directly (writeViewTransform).
-new ResizeObserver(invalidateCanvasRect).observe(stageEl);
+// A resize changes which background Tiles are on screen (the viewport grew or
+// shrank), so re-cull too — through scheduleView so it's coalesced to one rAF and
+// never re-enters layout inside the observer callback.
+new ResizeObserver(() => {
+  invalidateCanvasRect();
+  scheduleView();
+}).observe(stageEl);
 window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true });
 
 // Keep the Camera label readable when the frame's top-left corner is panned or
@@ -5207,6 +5332,7 @@ function zoomAt(clientX, clientY, nextZoom) {
   view.panX += clientX - (after.left + fx * after.width);
   view.panY += clientY - (after.top + fy * after.height);
   writeViewTransform();
+  cullBackgroundTiles(); // re-cull the Tile layer to the new zoom/pan (rAF-throttled path)
   clampCamLabel(); // one label reflow for the whole zoom step, not one per write
 }
 

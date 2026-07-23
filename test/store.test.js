@@ -243,6 +243,60 @@ test('replacing a background overwrites the previous descriptor', () => {
   });
 });
 
+test('setting a background preserves its Tile Pyramid descriptor', () => {
+  const store = storeWithOneScene();
+  const tiles = { size: 512, overlap: 1, format: 'webp', levels: 4, baseId: 'abc12345' };
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-abc.png', w: 4096, h: 4096, mime: 'image/png', tiles },
+  });
+  assert.deepEqual(state.campaigns[0].scenes[0].background.tiles, tiles, 'the reducer keeps the descriptor');
+});
+
+test('a malformed Tile Pyramid descriptor is dropped, not stored', () => {
+  const store = storeWithOneScene();
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg.png', w: 100, h: 100, mime: 'image/png', tiles: { size: 512 } },
+  });
+  assert.ok(state.campaigns[0].scenes[0].background, 'the background still lands');
+  assert.equal(state.campaigns[0].scenes[0].background.tiles, undefined, 'the junk descriptor is not stored');
+});
+
+test('a saved library keeps its Tile Pyramid descriptor through migration on load', () => {
+  const tiles = { size: 512, overlap: 1, format: 'webp', levels: 7, baseId: 'deadbeef' };
+  const saved = {
+    campaigns: [
+      {
+        id: 'c1',
+        name: 'Ashfall',
+        scenes: [
+          {
+            id: 's1',
+            name: 'Map',
+            background: { file: 'bg-1.png', w: 8000, h: 6000, mime: 'image/png', tiles },
+            camera: { x: 0, y: 0, w: 8000, h: 4500, rotation: 0 },
+            grid: { type: 'square', cell: 64 },
+            objects: [],
+            fog: null,
+          },
+        ],
+      },
+    ],
+    presentedSceneId: null,
+    customColors: [],
+    rev: 3,
+  };
+  // A pre-tiling save has no `tiles`; a post-tiling save carries one. Neither may
+  // be dropped by the load-time migration (migrateSceneObjects preserves the
+  // background verbatim), so a Scene reloaded after a restart still renders from
+  // its Pyramid without re-uploading (ADR-0017).
+  const store = new Store(saved, { newId: () => 'idX' });
+  assert.deepEqual(store.getState().campaigns[0].scenes[0].background.tiles, tiles);
+});
+
 test('setting a background on a missing scene is ignored', () => {
   const store = storeWithOneScene();
   assert.equal(

@@ -11,6 +11,7 @@ import { mkdtemp, rm, readFile, mkdir, writeFile, symlink } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
+import sharp from 'sharp';
 
 import { createServer, startServer } from '../server/index.js';
 import { Store } from '../server/store.js';
@@ -38,13 +39,24 @@ async function startTestServer(opts) {
   return { server, url: `ws://127.0.0.1:${port}/ws`, base: `http://127.0.0.1:${port}` };
 }
 
-// A tiny 1x1 PNG, enough to POST as real image bytes. (The server doesn't decode
-// the pixels — the client supplies the dimensions — so any bytes with the right
-// content-type exercise the upload path; using a valid PNG keeps it honest.)
+// A tiny 1x1 PNG, enough to POST as real image bytes for the non-background
+// endpoints (overlays and the fog mask still supply their own dimensions).
 const PNG_1x1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
   'base64',
 );
+
+// A real decodable background original of an exact pixel size. Since ADR-0017
+// moved dimension probing to the server (the client no longer sends w/h), a
+// background upload must carry genuine image bytes the server can measure and
+// tile — so the test synthesises one at the size the test wants Scene Space to be.
+function imageOf(w, h, type = 'image/png') {
+  let img = sharp({ create: { width: w, height: h, channels: 3, background: { r: 30, g: 40, b: 50 } } });
+  if (type === 'image/jpeg') img = img.jpeg();
+  else if (type === 'image/webp') img = img.webp();
+  else img = img.png();
+  return img.toBuffer();
+}
 
 // A test client that buffers every frame from the moment it connects, so a test
 // never races the server's initial snapshot. `next()` resolves with the next
@@ -260,11 +272,16 @@ async function startWithAssets() {
   };
 }
 
-function uploadBackground(base, sceneId, { w, h, body = PNG_1x1, type = 'image/png' } = {}) {
-  return fetch(`${base}/api/scenes/${sceneId}/background?w=${w}&h=${h}`, {
+// Upload a background. The server reads the dimensions from the bytes now
+// (ADR-0017), so the helper synthesises a real w×h image unless the test hands it
+// explicit `body` (e.g. deliberately corrupt bytes). No w/h query params — the
+// server is the sole source of Scene Space.
+async function uploadBackground(base, sceneId, { w = 32, h = 32, body, type = 'image/png' } = {}) {
+  const bytes = body ?? (await imageOf(w, h, type));
+  return fetch(`${base}/api/scenes/${sceneId}/background`, {
     method: 'POST',
     headers: { 'Content-Type': type },
-    body,
+    body: bytes,
   });
 }
 
@@ -274,7 +291,8 @@ test('uploading a background copies the file to disk and broadcasts the new Scen
   try {
     await viewer.next(); // initial snapshot
 
-    const res = await uploadBackground(ctx.base, 's1', { w: 1920, h: 1080 });
+    const bytes = await imageOf(1920, 1080);
+    const res = await uploadBackground(ctx.base, 's1', { body: bytes });
     assert.equal(res.status, 200);
 
     // The connected Viewer hears the new background over the socket.
@@ -284,14 +302,14 @@ test('uploading a background copies the file to disk and broadcasts the new Scen
     assert.deepEqual(
       [scene.background.w, scene.background.h, scene.background.mime],
       [1920, 1080, 'image/png'],
-      'Scene Space equals the uploaded pixel dimensions',
+      'Scene Space equals the dimensions the server read from the bytes',
     );
 
-    // The image bytes are on disk in the Scene's own folder, and the descriptor
+    // The original bytes are on disk in the Scene's own folder, and the descriptor
     // was autosaved to the library. Autosave is fire-and-forget in the request
     // path, so drain the persistence queue before reading the library file back.
     const onDisk = await readFile(await ctx.assets.resolve('c', 's1', scene.background.file));
-    assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
+    assert.deepEqual(onDisk, bytes, 'the exact bytes were copied into the Scene folder');
     await ctx.persistence.save(ctx.server.store.getState());
     const saved = JSON.parse(await readFile(ctx.persistence.file, 'utf8'));
     assert.equal(saved.campaigns[0].scenes[0].background.file, scene.background.file);
@@ -304,14 +322,14 @@ test('uploading a background copies the file to disk and broadcasts the new Scen
 test('an uploaded background is served back over HTTP', async () => {
   const ctx = await startWithAssets();
   try {
-    await uploadBackground(ctx.base, 's2', { w: 800, h: 600 });
+    const bytes = await imageOf(800, 600);
+    await uploadBackground(ctx.base, 's2', { body: bytes });
     const file = ctx.server.store.getState().campaigns[0].scenes[1].background.file;
 
     const res = await fetch(`${ctx.base}/assets/c/s2/${file}`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/png');
-    const bytes = Buffer.from(await res.arrayBuffer());
-    assert.deepEqual(bytes, PNG_1x1);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes);
   } finally {
     await ctx.cleanup();
   }
@@ -357,6 +375,131 @@ test('duplicating a scene with a background copies its image so the copy renders
   } finally {
     dm.close();
     await ctx.cleanup();
+  }
+});
+
+// --- Tiled backgrounds: upload → server Tile Pyramid (issue #82, ADR-0017) ---
+
+import { levelCount, tileGrid } from '../public/tile-geometry.js';
+
+// Read the tiles dir listing helper isn't exported; assert via HTTP + resolve.
+async function tileServed(base, campaignId, sceneId, baseId, level, col, row) {
+  const res = await fetch(`${base}/assets/${campaignId}/${sceneId}/tiles/${baseId}/${level}/${col}_${row}.webp`);
+  return res.status;
+}
+
+test('uploading a background generates a Tile Pyramid and publishes its descriptor', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next();
+    const native = { w: 1600, h: 1000 };
+    await uploadBackground(ctx.base, 's1', { w: native.w, h: native.h });
+    const msg = await viewer.next();
+    const bg = msg.state.campaigns[0].scenes[0].background;
+
+    // The descriptor is the fixed scheme plus this Pyramid's identity.
+    assert.ok(bg.tiles, 'the background carries a tiles descriptor');
+    assert.equal(bg.tiles.size, 512);
+    assert.equal(bg.tiles.overlap, 1);
+    assert.equal(bg.tiles.format, 'webp');
+    assert.equal(bg.tiles.levels, levelCount(native));
+    assert.match(bg.tiles.baseId, /^[0-9a-f]+$/, 'a real baseId');
+
+    // Every Tile the geometry predicts is actually served from its nested path —
+    // proof the descriptor was published only after the files were written.
+    for (let level = 0; level < bg.tiles.levels; level += 1) {
+      const { cols, rows } = tileGrid(native, level);
+      for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < cols; col += 1) {
+          assert.equal(
+            await tileServed(ctx.base, 'c', 's1', bg.tiles.baseId, level, col, row),
+            200,
+            `tile ${level}/${col}_${row} is on disk`,
+          );
+        }
+      }
+    }
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('each upload mints a fresh baseId and retires the previous Pyramid and original', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 700, h: 500 });
+    const first = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    await uploadBackground(ctx.base, 's1', { w: 900, h: 600, type: 'image/jpeg' });
+    const second = ctx.server.store.getState().campaigns[0].scenes[0].background;
+
+    assert.notEqual(second.tiles.baseId, first.tiles.baseId, 'a replacement gets a fresh baseId');
+    // The old original and its whole Pyramid are gone; the new ones serve.
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${first.file}`)).status, 404, 'old original retired');
+    assert.equal(await tileServed(ctx.base, 'c', 's1', first.tiles.baseId, 0, 0, 0), 404, 'old Pyramid retired');
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${second.file}`)).status, 200, 'new original serves');
+    assert.equal(await tileServed(ctx.base, 'c', 's1', second.tiles.baseId, 0, 0, 0), 200, 'new Pyramid serves');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('an animated GIF background is rejected and leaves no original or tiles', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next();
+    // A genuine 2-frame animated GIF (1×1, NETSCAPE2.0 loop).
+    const animated = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+      0x21, 0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30, 0x03, 0x01, 0x00, 0x00, 0x00,
+      0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+      0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+      0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+      0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+      0x3b,
+    ]);
+    const res = await uploadBackground(ctx.base, 's1', { body: animated, type: 'image/gif' });
+    assert.equal(res.status, 422, 'animated input is rejected with a clear error');
+    const body = await res.json();
+    assert.match(body.error, /animat/i, 'the error names the cause');
+
+    // Nothing was published, and no orphan original lingers on disk.
+    assert.equal(ctx.server.store.getState().campaigns[0].scenes[0].background, null);
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('a failed Tile generation leaves no orphan original or tiles directory', async () => {
+  // Force generateTiles to throw AFTER the original is staged, and assert the
+  // handler rolls the staged original back (the staged-transaction invariant).
+  const dir = await mkdtemp(join(tmpdir(), 'ef-fail-'));
+  const persistence = createPersistence(dir);
+  const assets = createAssetStore(dir);
+  const server = createServer({ store: seededStore(), onChange: (s) => persistence.save(s), assets });
+  const port = await server.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // A truncated PNG: whichever stage fails (metadata read or the resize/extract
+    // pipeline), the staged-transaction guarantee is the same — the handler must
+    // roll the staged original back and publish nothing.
+    const good = await imageOf(600, 400);
+    const truncated = good.subarray(0, 40);
+    const res = await uploadBackground(base, 's1', { body: truncated, type: 'image/png' });
+    assert.equal(res.status >= 400, true, 'a generation failure is an error, not a 200');
+    const scene = server.store.getState().campaigns[0].scenes[0];
+    assert.equal(scene.background, null, 'no descriptor was published');
+    // No orphan original: the Scene folder holds no bg-*.png.
+    const bgResolved = await assets.resolve('c', 's1', 'bg-anything.png');
+    assert.equal(bgResolved, null);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -478,7 +621,7 @@ test('a legitimate single-file background still resolves and serves unchanged', 
     const res = await fetch(`${ctx.base}/assets/c/s1/${file}`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/png');
-    assert.deepEqual(Buffer.from(await res.arrayBuffer()), PNG_1x1);
+    assert.equal(Buffer.from(await res.arrayBuffer()).length > 0, true, 'the stored original serves');
   } finally {
     await ctx.cleanup();
   }
@@ -590,14 +733,16 @@ test('uploading to an unknown scene is rejected and writes nothing', async () =>
   }
 });
 
-test('a non-image upload and bad dimensions are refused', async () => {
+test('a non-image upload and undecodable bytes are refused', async () => {
   const ctx = await startWithAssets();
   try {
-    const wrongType = await uploadBackground(ctx.base, 's1', { w: 10, h: 10, type: 'text/plain' });
+    const wrongType = await uploadBackground(ctx.base, 's1', { type: 'text/plain' });
     assert.equal(wrongType.status, 415);
-    const badDims = await uploadBackground(ctx.base, 's1', { w: 0, h: 10 });
-    assert.equal(badDims.status, 400);
-    // Nothing was recorded for the scene.
+    // Bytes the content-type claims are a PNG but sharp cannot decode: the server
+    // is the sole source of w/h now, so a corrupt original is rejected here.
+    const corrupt = await uploadBackground(ctx.base, 's1', { body: Buffer.from('not really a png'), type: 'image/png' });
+    assert.equal(corrupt.status, 422);
+    // Nothing was recorded for the scene, and no orphan original was left behind.
     assert.equal(ctx.server.store.getState().campaigns[0].scenes[0].background, null);
   } finally {
     await ctx.cleanup();

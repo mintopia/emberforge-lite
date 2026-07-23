@@ -126,6 +126,41 @@ export function tileRenderRect(native, level, col, row) {
   };
 }
 
+// The Tiles of a Level whose render rects intersect a Scene-Space rectangle —
+// the culling primitive both renderers use to put ONLY the on-screen Tiles in the
+// DOM (ADR-0017: `overflow: clip` bounds rasterisation but not decode, so the
+// visible set must be chosen explicitly). `rect` is the visible region in Scene
+// Space `{ x, y, w, h }`. Returns `[{ col, row, rect }]` where `rect` is the
+// Tile's render rect (crop box mapped into Scene Space, bleed included), ready to
+// drop straight onto an SVG `<image>`. The candidate col/row band is derived from
+// the Level scale so a huge Level isn't scanned in full; each candidate is then
+// intersection-tested precisely (bleed and all), so the returned set is exact.
+export function tilesInRect(native, level, rect) {
+  const { cols, rows } = tileGrid(native, level);
+  const scale = levelScale(native, level);
+  const strideX = TILE_SIZE / scale.x; // Scene-Space width of one content Tile
+  const strideY = TILE_SIZE / scale.y;
+  const x0 = rect.x;
+  const x1 = rect.x + rect.w;
+  const y0 = rect.y;
+  const y1 = rect.y + rect.h;
+  // A ±1 margin around the derived band absorbs the overlap bleed and rounding.
+  const colMin = Math.max(0, Math.floor(x0 / strideX) - 1);
+  const colMax = Math.min(cols - 1, Math.floor(x1 / strideX) + 1);
+  const rowMin = Math.max(0, Math.floor(y0 / strideY) - 1);
+  const rowMax = Math.min(rows - 1, Math.floor(y1 / strideY) + 1);
+  const out = [];
+  for (let row = rowMin; row <= rowMax; row += 1) {
+    for (let col = colMin; col <= colMax; col += 1) {
+      const r = tileRenderRect(native, level, col, row);
+      if (r.x < x1 && r.x + r.w > x0 && r.y < y1 && r.y + r.h > y0) {
+        out.push({ col, row, rect: r });
+      }
+    }
+  }
+  return out;
+}
+
 // Pick the Pyramid Level to render at, given the on-screen pixel density per axis
 // (device pixels per Scene-Space pixel = cssPxPerScenePx * devicePixelRatio). The
 // answer is the coarsest (lowest-resolution, highest-index) Level whose scale still
