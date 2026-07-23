@@ -927,12 +927,26 @@ body {
   box-shadow: 0 8px 30px oklch(0 0 0 / 0.5);
   outline: 1px solid var(--border);
   /* The DM's pan/zoom is a transform written here from JS. Centre origin so the
-     un-zoomed Scene sits fit-to-view; will-change keeps the scale smooth. */
+     un-zoomed Scene sits fit-to-view. Deliberately NO `will-change: transform`
+     here: on a promoted layer a `scale()` zoom texture-upscales the layer's
+     cached raster, so the counter-scaled Camera chrome/label (scale(1/zoom)) get
+     rastered tiny then blown back up — blurry at the closest zoom — and the
+     non-scaling-stroke grid / counter-scaled markers lag the scale for a frame,
+     which reads as jitter. Raster is already bounded by `overflow: clip` + Tile
+     culling (the real perf fix, above), so an un-promoted zoom re-rasters crisply
+     at the true scale every frame. Promotion is re-enabled ONLY while panning
+     (a pure translate never upscales the raster) — see the is-panning rule. */
   transform-origin: 50% 50%;
-  will-change: transform;
   /* The lighting canvas multiplies over the layers painted beneath it; isolate
      so the blend stops at the Scene's edge and never darkens the app chrome. */
   isolation: isolate;
+}
+
+/* Promote the canvas to its own layer only for the duration of a pan drag: a
+   translate composites smoothly off the cached raster and, unlike a scale, never
+   upscales it — so there is no blur or jitter. Zoom stays un-promoted (above). */
+.stage-inner.is-panning .scene-canvas {
+  will-change: transform;
 }
 
 /* The background Tile layer (ADR-0017): a Scene-Space SVG filling the canvas,
@@ -2248,6 +2262,15 @@ body.viewer {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+/* SVG text is grid-fitted (hinted) by default, so a glyph snaps to a fresh pixel
+   position at each zoom scale — a single large Text glyph (e.g. an "x") visibly
+   jitters as the DM zooms the map, even though the layer itself isn't re-rendered.
+   geometricPrecision scales the glyph outline geometrically instead of grid-
+   fitting it, so the Text tracks the map smoothly at any zoom. */
+.text-object {
+  text-rendering: geometricPrecision;
 }
 
 /* Two-axis rendering: a hidden Text is a faded ghost while a tool that could
