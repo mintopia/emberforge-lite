@@ -27,6 +27,7 @@ import {
   displayForRenderer,
 } from './displays.js';
 import { createViewerWindow, getViewerWindow, moveViewerToDisplay } from './windows.js';
+import { SECURE_WEB_PREFERENCES } from './web-preferences.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PICKER_HTML = join(__dirname, 'viewer-picker.html');
@@ -56,11 +57,7 @@ function flashIdentify(displays) {
       resizable: false,
       movable: false,
       show: false,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
+      webPreferences: { ...SECURE_WEB_PREFERENCES },
     });
     win.setIgnoreMouseEvents(true); // click-through: never steals a click
     win.once('ready-to-show', () => win.showInactive());
@@ -97,10 +94,8 @@ function pickDisplay(displays, remembered) {
       title: 'Choose Viewer display',
       show: false,
       webPreferences: {
+        ...SECURE_WEB_PREFERENCES,
         preload: PICKER_PRELOAD,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
         additionalArguments: [`--ef-picker=${encodeURIComponent(JSON.stringify(payload))}`],
       },
     });

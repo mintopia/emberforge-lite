@@ -15,6 +15,14 @@
 export const DEFAULT_WIDTH = 1280;
 export const DEFAULT_HEIGHT = 800;
 
+// The Viewer's default window size (#72's createViewerWindow, single-display
+// path) — named to match the DM window's pair above rather than bare literals,
+// so both windows' defaults live in one place. The Viewer has no bounds-memory
+// of its own (it goes fullscreen on the multi-display path instead), so this is
+// just the fixed size a fresh windowed Viewer opens at.
+export const VIEWER_DEFAULT_WIDTH = 1280;
+export const VIEWER_DEFAULT_HEIGHT = 720;
+
 // The saved-bounds shape we accept: finite x/y/width/height with positive size.
 // Anything else (a hand-edited settings.json, a partial write) is treated as
 // "nothing saved" so the app opens at the default rather than crashing.

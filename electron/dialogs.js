@@ -22,11 +22,12 @@ import { join, dirname, basename } from 'node:path';
 const LAST_FOLDER_KEY = 'dialogs.lastFolder';
 
 // The archive file-type filter, shared by both dialogs so Save As and Open agree
-// on what a campaign archive is. The double-extension entry matches the
-// `<name>.emberforge.zip` we actually write; the bare `zip` is a courtesy so a
-// DM who renamed one still sees it.
+// on what a campaign archive is. Just `zip`: Electron's dialog filters match only
+// the final path extension, so a `emberforge.zip` entry would never match
+// anything a bare `zip` doesn't already cover (`<name>.emberforge.zip` still ends
+// in `.zip`) — listing it too was dead weight, not a wider net.
 export const CAMPAIGN_FILTERS = [
-  { name: 'EmberForge Campaign', extensions: ['emberforge.zip', 'zip'] },
+  { name: 'EmberForge Campaign', extensions: ['zip'] },
   { name: 'All Files', extensions: ['*'] },
 ];
 

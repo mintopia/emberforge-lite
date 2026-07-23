@@ -11,6 +11,8 @@ import {
   restoreBounds,
   DEFAULT_WIDTH,
   DEFAULT_HEIGHT,
+  VIEWER_DEFAULT_WIDTH,
+  VIEWER_DEFAULT_HEIGHT,
 } from '../electron/window-bounds.js';
 
 // Minimal stand-ins for Electron Display records — the resolver reads workArea
@@ -104,4 +106,11 @@ test('restoreBounds uses bounds when a display has no workArea', () => {
 test('restoreBounds centres on the origin when there are no displays at all', () => {
   const r = restoreBounds(null, []);
   assert.deepEqual(r, { x: 0, y: 0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, isMaximized: false });
+});
+
+// Issue #79: the Viewer's default window size, named to match the DM window's
+// DEFAULT_WIDTH/DEFAULT_HEIGHT pattern instead of bare literals in windows.js.
+test('VIEWER_DEFAULT_WIDTH/HEIGHT are named constants matching the Viewer default 1280x720', () => {
+  assert.equal(VIEWER_DEFAULT_WIDTH, 1280);
+  assert.equal(VIEWER_DEFAULT_HEIGHT, 720);
 });

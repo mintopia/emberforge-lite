@@ -10,7 +10,14 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import { createDisplaySleepGuard } from './sleep-guard.js';
-import { restoreBounds, DEFAULT_WIDTH, DEFAULT_HEIGHT } from './window-bounds.js';
+import {
+  restoreBounds,
+  DEFAULT_WIDTH,
+  DEFAULT_HEIGHT,
+  VIEWER_DEFAULT_WIDTH,
+  VIEWER_DEFAULT_HEIGHT,
+} from './window-bounds.js';
+import { SECURE_WEB_PREFERENCES } from './web-preferences.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PRELOAD = join(__dirname, 'preload.js');
@@ -79,10 +86,8 @@ export function createDmWindow(url, { settings = null, screen = null } = {}) {
     height: restored.height,
     show: false, // reveal once painted, so there's no white flash on load
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: PRELOAD,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
     },
   });
 
@@ -148,15 +153,13 @@ export function createViewerWindow({ url, display = null } = {}) {
 
   const fullscreen = display != null;
   const options = {
-    width: 1280,
-    height: 720,
+    width: VIEWER_DEFAULT_WIDTH,
+    height: VIEWER_DEFAULT_HEIGHT,
     show: false,
     frame: !fullscreen, // chrome-free on the chosen monitor; framed when windowed
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: PRELOAD,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
     },
   };
   if (display) {
