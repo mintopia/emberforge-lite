@@ -611,6 +611,69 @@ export function createServer({
     sendJson(res, 200, { ok: true, background: locateSceneInState(nextState, sceneId).scene.background });
   }
 
+  // The present/startup gate (ADR-0017, issue #88): ensure a Scene has a Tile
+  // Pyramid, generating one from its on-disk original when it is missing. This is
+  // the fourth prep-time generation trigger — a Scene must never reach the Viewer
+  // without a Pyramid, not even a legacy Presented Scene restored from saved state
+  // that was never opened for editing. It reuses the shared buildPyramid generator
+  // and the scene/set-tiles race guard, exactly like the ensure-tiles endpoint,
+  // but is server-driven: it is called from the socket handler BEFORE a `present`
+  // reducer applies, and at startup/after-import for the current Presented Scene —
+  // never lazily during a live render. Returns when there is nothing to do (no
+  // asset store, unknown Scene, no background, or already tiled) so callers can
+  // await it unconditionally. On a generation failure it logs and returns rather
+  // than throwing: the Viewer has no whole-image fallback (ADR-0017), so the DM
+  // sees a "couldn't prepare background" surface, never a whole-original decode.
+  async function ensureSceneTiles(sceneId) {
+    if (!assets || !sceneId) return;
+    const located = locateSceneInState(store.getState(), sceneId);
+    if (!located) return;
+    const bg = located.scene.background;
+    if (!bg || bg.tiles) return; // nothing to tile, or already tiled — idempotent no-op
+
+    const campaignId = located.campaign.id;
+    const expectedFile = bg.file;
+    let baseId;
+    let tiles;
+    try {
+      // The Scene Space is already known (this attaches Tiles to an existing
+      // background, it never replaces one), so buildPyramid tiles against it
+      // directly; it cleans up its own partial output on failure.
+      ({ baseId, tiles } = await buildPyramid(campaignId, sceneId, bg.file, { w: bg.w, h: bg.h }, 'gate'));
+    } catch {
+      // buildPyramid already logged and removed any partial output. Don't throw:
+      // presenting still proceeds, and the client surfaces the failure.
+      return;
+    }
+
+    // Publish through the SAME race-guarded reducer the ensure-tiles endpoint
+    // uses: apply only if the background is still the one we tiled (same file,
+    // still no Pyramid). The gate fires solely for a legacy, tileless background,
+    // so there is no baseId to expect (expectedBaseId null). A background replaced
+    // (or a Pyramid that appeared) underneath the async generation is refused, and
+    // our fresh Tiles are removed rather than orphaned.
+    const nextState = store.apply({
+      type: 'scene/set-tiles',
+      id: sceneId,
+      expectedFile,
+      expectedBaseId: null,
+      tiles,
+    });
+    if (!nextState) {
+      await assets.removeTiles(campaignId, sceneId, baseId);
+      return;
+    }
+    commit(nextState);
+  }
+
+  // Ensure the currently Presented Scene has a Tile Pyramid (ADR-0017, issue #88).
+  // The startup and after-import triggers: a legacy Presented Scene arrives from
+  // saved state or survives an import with no edit-open, so this guarantees the
+  // Viewer never renders it without a Pyramid. A no-op when nothing is presented.
+  function ensurePresentedTiles() {
+    return ensureSceneTiles(store.getState().presentedSceneId);
+  }
+
   // Add an Overlay image to a Scene as a new Object in its stack (ADR-0007).
   // Mirrors uploadBackground: the bytes are too big for the socket, so they
   // arrive as a plain POST; the file is copied into the Scene's own folder and
@@ -936,6 +999,13 @@ export function createServer({
     // can go. Its library entry is already gone (its slot holds the import).
     if (mode === 'replace') await assets.removeCampaign(target);
 
+    // After-import gate (ADR-0017, issue #88): the Presented Scene survives an
+    // import (an Export never carries it, and a Replace of its campaign blanks the
+    // Viewer), so it is normally already tiled — but ensure it defensively so no
+    // import can ever leave a tileless Scene on the Viewer. Idempotent: a no-op
+    // when nothing is presented or the Presented Scene already has a Pyramid.
+    await ensurePresentedTiles();
+
     sendJson(res, 200, { ok: true, campaignId: fresh.id });
   }
 
@@ -1011,6 +1081,19 @@ export function createServer({
         return;
       }
 
+      // The present/startup gate (ADR-0017, issue #88): a Scene must never reach
+      // the Viewer without a Tile Pyramid. Presenting a legacy, tileless Scene
+      // ensures its Pyramid HERE — in the handler, BEFORE the `present` reducer
+      // applies and the state change broadcasts — because generation is async and
+      // the reducer stays synchronous and pure. Ensuring is idempotent: a Scene
+      // that already has Tiles, or has no background, or was cleared (sceneId
+      // null) is a no-op. The await means the Tiles are on disk AND in the state
+      // the present reducer reads, so the frame that first names the Scene as
+      // Presented already carries the Pyramid the Viewer renders from.
+      if (message.type === 'present' && message.sceneId) {
+        await ensureSceneTiles(message.sceneId);
+      }
+
       // Removing an image-backed Object retires its file — capture the filename
       // from the pre-change state, since the apply below drops the descriptor.
       const objectToPurge =
@@ -1045,6 +1128,9 @@ export function createServer({
     http,
     wss,
     store,
+    // The startup/after-import gate, exposed so the boot sequence can ensure the
+    // restored Presented Scene is tiled before the port opens (ADR-0017, #88).
+    ensurePresentedTiles,
     listen(port = 0, host) {
       return new Promise((resolve, reject) => {
         http.once('error', reject);
@@ -1113,6 +1199,12 @@ export async function startServer({ host = '127.0.0.1', dataDir = DATA_DIR, port
     flush,
     assets,
   });
+
+  // Startup gate (ADR-0017, issue #88): a legacy Presented Scene restored from
+  // saved state may carry a background but no Tile Pyramid. Ensure it BEFORE the
+  // port opens, so the Viewer can never connect to a tileless Presented Scene —
+  // there is no whole-image fallback for it to fall back to.
+  await server.ensurePresentedTiles();
 
   const boundPort = await server.listen(port, host);
 

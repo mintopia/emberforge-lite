@@ -1788,6 +1788,34 @@ test('presenting null clears the Viewer', () => {
   assert.equal(state.presentedSceneId, null);
 });
 
+test('the present reducer is synchronous and pure — it never generates tiles', () => {
+  // The present/startup gate (ADR-0017, issue #88) lives in the request/socket
+  // HANDLER, never here: Tile generation is async, so the reducer must stay
+  // synchronous and side-effect-free. Presenting a legacy (tileless) background
+  // only flips presentedSceneId — it must not turn async and must not attach a
+  // Pyramid. The handler ensures the Pyramid BEFORE this reducer applies.
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    {
+      type: 'scene/set-background',
+      id: 'id2',
+      background: { file: 'bg-legacy.png', w: 1600, h: 1000, mime: 'image/png' },
+    },
+  ]);
+  const legacyBefore = store.getState().campaigns[0].scenes[0].background;
+  assert.equal(legacyBefore.tiles, undefined, 'seeded background is legacy (tileless)');
+
+  const result = store.apply({ type: 'present', sceneId: 'id2' });
+  // Synchronous: apply returns the next state object directly, not a thenable.
+  assert.equal(typeof result?.then, 'undefined', 'apply returns a plain state, not a Promise');
+  assert.equal(result.presentedSceneId, 'id2', 'the reducer flipped the Presented Scene');
+  const legacyAfter = store.getState().campaigns[0].scenes[0].background;
+  assert.equal(legacyAfter.tiles, undefined, 'the reducer attached no Pyramid — generation is the handler\'s job');
+  assert.equal(legacyAfter.file, 'bg-legacy.png', 'the background is otherwise untouched');
+});
+
 test('every applied change bumps rev; ignored ones do not', () => {
   const store = seededStore();
   const created = store.apply({ type: 'campaign/create', name: 'A' });

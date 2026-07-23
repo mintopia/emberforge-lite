@@ -668,31 +668,177 @@ test('ensure-tiles on a scene with no background is a 409', async () => {
   }
 });
 
-test('presenting a legacy Scene never triggers Tile generation', async () => {
+// --- Present/startup gate: the Presented Scene is always tiled (issue #88) ---
+//
+// A Scene must never reach the Viewer without a Tile Pyramid — not even a legacy
+// Presented Scene restored from saved state that was never opened for editing.
+// The gate lives in the request/socket handler BEFORE the reducer applies (the
+// present reducer stays synchronous and pure): presenting a tileless Scene
+// ensures its Pyramid before the `present` state change broadcasts, and startup
+// ensures the restored Presented Scene before the Viewer can connect.
+
+test('presenting a legacy Scene generates its Pyramid before the present broadcasts', async () => {
+  const ctx = await startWithAssets();
+  const viewer = new Client(ctx.url);
+  try {
+    await viewer.next(); // initial snapshot
+    const native = { w: 1600, h: 1000 };
+    const file = await seedLegacyBackground(ctx, 's1', native);
+    assert.equal(
+      ctx.server.store.getState().campaigns[0].scenes[0].background.tiles,
+      undefined,
+      'the seeded background is legacy (tileless)',
+    );
+
+    // Put the legacy Scene on air. The gate must tile it BEFORE the Viewer is told
+    // it is presented, so the very frame that first names s1 as the Presented
+    // Scene already carries the Pyramid the Viewer renders from.
+    const dm = new Client(ctx.url);
+    await dm.next();
+    dm.send({ type: 'present', sceneId: 's1' });
+
+    // Drain the Viewer's frames until the Presented Scene first becomes s1.
+    let presentFrame = null;
+    for (let i = 0; i < 6; i += 1) {
+      const msg = await viewer.next();
+      if (msg.state?.presentedSceneId === 's1') {
+        presentFrame = msg;
+        break;
+      }
+    }
+    dm.close();
+    assert.ok(presentFrame, 'the Viewer was told s1 is presented');
+
+    // The frame that first presents s1 must already carry the Pyramid — no path
+    // lets the Viewer see a presented, tileless Scene (it has no whole-image
+    // fallback), so the Tiles must exist by the time it renders.
+    const presentedBg = presentFrame.state.campaigns[0].scenes[0].background;
+    assert.ok(presentedBg.tiles, 'the present broadcast carries a Tile Pyramid');
+    assert.equal(presentedBg.file, file, 'the original filename is unchanged — this is not a replace');
+    assert.equal(presentedBg.tiles.levels, levelCount(native));
+
+    // Every Tile the geometry predicts is actually on disk under the Scene folder.
+    for (let level = 0; level < presentedBg.tiles.levels; level += 1) {
+      const { cols, rows } = tileGrid(native, level);
+      for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < cols; col += 1) {
+          assert.equal(
+            await tileServed(ctx.base, 'c', 's1', presentedBg.tiles.baseId, level, col, row),
+            200,
+            `tile ${level}/${col}_${row} is on disk`,
+          );
+        }
+      }
+    }
+  } finally {
+    viewer.close();
+    await ctx.cleanup();
+  }
+});
+
+test('presenting a Scene that already has a Pyramid does not regenerate it', async () => {
   const ctx = await startWithAssets();
   const dm = new Client(ctx.url);
   try {
-    await dm.next(); // initial snapshot
-    const file = await seedLegacyBackground(ctx, 's1', { w: 1600, h: 1000 });
+    await dm.next();
+    // A genuinely-uploaded background is already tiled.
+    await uploadBackground(ctx.base, 's1', { w: 800, h: 600 });
+    const before = ctx.server.store.getState().campaigns[0].scenes[0].background;
+    assert.ok(before.tiles, 'upload tiled the background');
 
-    // Put the legacy Scene on air — the one action that must NOT generate.
     dm.send({ type: 'present', sceneId: 's1' });
-    // Drain broadcasts until the present lands, then give any (wrongly-triggered)
-    // async generation a chance to run.
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       const msg = await dm.next();
       if (msg.state?.presentedSceneId === 's1') break;
     }
 
-    const bg = ctx.server.store.getState().campaigns[0].scenes[0].background;
-    assert.equal(bg.tiles, undefined, 'presenting did not attach a Pyramid');
-    assert.equal(bg.file, file, 'the background is unchanged');
-    // And no Pyramid bytes were written anywhere under the Scene folder.
-    const tilesDirListing = await readdirSafe(join(ctx.assets.sceneDir('c', 's1'), 'tiles'));
-    assert.deepEqual(tilesDirListing, [], 'no tiles directory was created by presenting');
+    const after = ctx.server.store.getState().campaigns[0].scenes[0].background;
+    assert.deepEqual(after.tiles, before.tiles, 'the same Pyramid, no regeneration (same baseId)');
   } finally {
     dm.close();
     await ctx.cleanup();
+  }
+});
+
+test('presenting a Scene with no background is a plain present (nothing to tile)', async () => {
+  const ctx = await startWithAssets();
+  const dm = new Client(ctx.url);
+  try {
+    await dm.next();
+    // s1 has no background at all — the gate must no-op, not fail the present.
+    dm.send({ type: 'present', sceneId: 's1' });
+    let presented = false;
+    for (let i = 0; i < 4; i += 1) {
+      const msg = await dm.next();
+      if (msg.state?.presentedSceneId === 's1') {
+        presented = true;
+        break;
+      }
+    }
+    assert.ok(presented, 'the Scene is presented despite having no background');
+    const tilesDirListing = await readdirSafe(join(ctx.assets.sceneDir('c', 's1'), 'tiles'));
+    assert.deepEqual(tilesDirListing, [], 'no tiles directory was created');
+  } finally {
+    dm.close();
+    await ctx.cleanup();
+  }
+});
+
+test('startup ensures a restored legacy Presented Scene is tiled before the Viewer connects', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'ef-startup-gate-'));
+  let handle;
+  try {
+    // Seed a data dir the way saved state from before tiling would look: a
+    // library.json naming s1 as the Presented Scene with a tileless background,
+    // and the real original on disk in the Scene's asset folder.
+    const native = { w: 1600, h: 1000 };
+    const sceneDir = join(dataDir, 'campaigns', 'c', 'scenes', 's1');
+    await mkdir(sceneDir, { recursive: true });
+    await writeFile(join(sceneDir, 'bg-legacy.png'), await imageOf(native.w, native.h));
+    const library = {
+      campaigns: [
+        {
+          id: 'c',
+          name: 'Ashfall Reach',
+          scenes: [
+            {
+              id: 's1',
+              name: 'Emberforge',
+              background: { file: 'bg-legacy.png', w: native.w, h: native.h, mime: 'image/png' },
+              camera: { x: 0, y: 0, w: native.w, h: native.h },
+              objects: [{ id: 'fog', type: 'fog' }],
+              fog: null,
+            },
+          ],
+        },
+      ],
+      presentedSceneId: 's1',
+      customColors: [],
+      rev: 0,
+    };
+    await writeFile(join(dataDir, 'library.json'), JSON.stringify(library, null, 2));
+
+    handle = await startServer({ host: '127.0.0.1', dataDir, port: 0 });
+
+    // A Viewer connecting after boot must receive a Presented Scene that already
+    // carries its Pyramid — the startup gate ran before the port opened.
+    const viewer = new Client(`ws://127.0.0.1:${handle.port}/ws`);
+    const first = await viewer.next();
+    viewer.close();
+    assert.equal(first.type, 'state');
+    assert.equal(first.state.presentedSceneId, 's1', 'the restored Presented Scene survives');
+    const bg = first.state.campaigns[0].scenes[0].background;
+    assert.ok(bg.tiles, 'the restored Presented Scene is tiled by the time the Viewer sees it');
+    assert.equal(bg.file, 'bg-legacy.png', 'the original is unchanged — the gate only attaches Tiles');
+
+    // The Tiles are genuinely on disk, served over the same /assets route.
+    const res = await fetch(
+      `http://127.0.0.1:${handle.port}/assets/c/s1/tiles/${bg.tiles.baseId}/0/0_0.webp`,
+    );
+    assert.equal(res.status, 200, 'a Tile is served from the freshly-built Pyramid');
+  } finally {
+    if (handle) await handle.close();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });
 
