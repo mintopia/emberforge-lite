@@ -21,7 +21,7 @@ const campaigns = [
   { id: 'c3', name: 'Empty', scenes: [] },
 ];
 
-// --- resolveActive: boot resolution order (presented → hash → first) ---------
+// --- resolveActive: boot resolution order (presented → hash → remembered → Landing) ---
 
 test('resolveActive: a surviving Presented Scene forces its Campaign active', () => {
   // Even with a hash pointing elsewhere, the Presented Scene wins (crash-recovery
@@ -80,24 +80,32 @@ test('resolveActive: a hash route with a foreign Scene id falls to the Campaign 
   assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's1' });
 });
 
-test('resolveActive: a hash route to an unknown Campaign falls to the first-Campaign tier', () => {
+test('resolveActive: a hash route to an unknown Campaign falls through to the remembered tier', () => {
+  // The hash names a Campaign that no longer exists; with a valid remembered
+  // record it resumes that instead (and, failing that, Landing — see below).
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: { campaignId: 'nope', sceneId: null },
+    remembered: { activeCampaignId: 'c2', editingSceneId: 's3' },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c2', editingSceneId: 's3' });
+});
+
+test('resolveActive: a hash route to an unknown Campaign with nothing remembered → Landing', () => {
   const out = resolveActive({
     campaigns,
     presentedSceneId: null,
     route: { campaignId: 'nope', sceneId: null },
   });
-  assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's1' });
+  assert.deepEqual(out, { activeCampaignId: null, editingSceneId: null });
 });
 
-test('resolveActive: with no Presented Scene and no hash, the first Campaign is active', () => {
+test('resolveActive: with no Presented Scene and no hash, nothing remembered → Landing', () => {
+  // There is no first-Campaign fallback (that was #90's placeholder tier); the
+  // final resort is Landing (ADR-0018 §4, PLAN §5(c)/(d)).
   const out = resolveActive({ campaigns, presentedSceneId: null, route: null });
-  assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's1' });
-});
-
-test('resolveActive: the first-Campaign fallback stays active even when it is empty', () => {
-  const emptyFirst = [{ id: 'c3', name: 'Empty', scenes: [] }, ...campaigns.slice(0, 1)];
-  const out = resolveActive({ campaigns: emptyFirst, presentedSceneId: null, route: null });
-  assert.deepEqual(out, { activeCampaignId: 'c3', editingSceneId: null });
+  assert.deepEqual(out, { activeCampaignId: null, editingSceneId: null });
 });
 
 test('resolveActive: an empty library resolves to Landing', () => {
@@ -108,6 +116,82 @@ test('resolveActive: an empty library resolves to Landing', () => {
 test('resolveActive: a Presented Scene into an empty library is ignored → Landing', () => {
   const out = resolveActive({ campaigns: [], presentedSceneId: 's1', route: { campaignId: 'c1', sceneId: 's1' } });
   assert.deepEqual(out, { activeCampaignId: null, editingSceneId: null });
+});
+
+// --- resolveActive: the remembered Active Campaign tier (ADR-0018 §4) ----------
+// After presented and hash miss, the remembered record resumes the last Campaign
+// the DM was working in (and its last-open Scene), if it still exists; else Landing.
+
+test('resolveActive: the remembered Active Campaign resumes with its remembered Scene', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: null,
+    remembered: { activeCampaignId: 'c1', editingSceneId: 's2' },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's2' });
+});
+
+test('resolveActive: a remembered Campaign with no remembered Scene opens its first Scene', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: null,
+    remembered: { activeCampaignId: 'c2', editingSceneId: null },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c2', editingSceneId: 's3' });
+});
+
+test('resolveActive: a remembered Scene that no longer belongs to its Campaign falls to the first Scene', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: null,
+    remembered: { activeCampaignId: 'c1', editingSceneId: 'deleted' },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's1' });
+});
+
+test('resolveActive: a remembered empty Campaign resumes active with no Scene open', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: null,
+    remembered: { activeCampaignId: 'c3', editingSceneId: null },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c3', editingSceneId: null });
+});
+
+test('resolveActive: a remembered Campaign deleted between launches falls through to Landing', () => {
+  // The prune-against-live-ids case at the resolution level: a remembered id no
+  // longer in the library is never activated — it degrades to Landing, not an error.
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: null,
+    remembered: { activeCampaignId: 'gone', editingSceneId: 's9' },
+  });
+  assert.deepEqual(out, { activeCampaignId: null, editingSceneId: null });
+});
+
+test('resolveActive: a surviving Presented Scene beats the remembered Campaign', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: 's3',
+    route: null,
+    remembered: { activeCampaignId: 'c1', editingSceneId: 's1' },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c2', editingSceneId: 's3' });
+});
+
+test('resolveActive: an explicit hash route beats the remembered Campaign', () => {
+  const out = resolveActive({
+    campaigns,
+    presentedSceneId: null,
+    route: { campaignId: 'c1', sceneId: 's1' },
+    remembered: { activeCampaignId: 'c2', editingSceneId: 's3' },
+  });
+  assert.deepEqual(out, { activeCampaignId: 'c1', editingSceneId: 's1' });
 });
 
 // --- reconcileActive: keep editing valid within the Active Campaign ----------

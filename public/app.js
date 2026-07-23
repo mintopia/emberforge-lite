@@ -70,6 +70,7 @@ import {
 } from './activeCampaignState.js';
 import { selectLevel, levelCount, tilesInRect, backgroundThumbnailTile } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
+import { loadRememberedActive, saveRememberedActive, pruneRememberedActive } from './activeCampaignStore.js';
 
 const libraryEl = document.getElementById('library');
 const stageEl = document.getElementById('stage');
@@ -551,6 +552,17 @@ function restoreViewState() {
   activeTypeFilters = s.activeTypeFilters;
 }
 
+// Persist the Active Campaign (and its last-open Scene) through the same guarded
+// handle, so relaunching resumes it (ADR-0018 §4). Written whenever the live
+// active/editing fields settle on a deliberate transition — activate, Close, and
+// an in-Campaign Scene switch. A null activeCampaignId (Close / Landing) clears
+// the record. Cheap and idempotent, like saveViewState; the store guards a null
+// handle so private mode simply doesn't remember. Boot reads this record back
+// (loadRememberedActive) and prunes it against live ids on load.
+function rememberActive() {
+  saveRememberedActive(viewStore, { activeCampaignId, editingSceneId });
+}
+
 let fogDrag = null; // in-flight brush stroke, or null when idle
 // Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
 // before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
@@ -564,9 +576,9 @@ const sync = connectSync({
     // Boot resolution (the Active Campaign, honouring a hash route) and
     // steady-state reconciliation both live in reconcileEditing now, the first
     // render phase — a single source, gated by bootResolved (ADR-0018).
-    // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
-    // that no longer match a live scene id every time the library arrives.
+    // Prune orphaned localStorage against live ids (ADR-0012/§4).
     pruneViewState(viewStore, allSceneIds());
+    pruneRememberedActive(viewStore, liveCampaignIds());
     // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
     // the fresh snapshot before rendering (ADR-0018 §3.8).
     reassertPendingPresentStop();
@@ -798,6 +810,13 @@ function allSceneIds() {
   return state.campaigns.flatMap((c) => c.scenes.map((s) => s.id));
 }
 
+// Every live Campaign id — the set the remembered Active Campaign is pruned
+// against (ADR-0018 §4: a Campaign deleted between launches must not linger in
+// storage or resume on the next boot).
+function liveCampaignIds() {
+  return state.campaigns.map((c) => c.id);
+}
+
 // The Scene the DM View is currently showing (edit target), or null. Everything on
 // the stage and in the inspector works against this — only "Put on air" touches
 // what players see.
@@ -832,15 +851,16 @@ function canonicalizeHash() {
 }
 
 // The first render phase. On the very first render it resolves the Active Campaign
-// exactly once (resolveActive: Presented Scene's Campaign → hash route → first
-// Campaign → Landing), gated by bootResolved so a later state echo can't re-run
-// boot and undo a Close. Every render after that reconciles the live fields
+// exactly once (resolveActive: Presented Scene's Campaign → hash route → remembered
+// Active Campaign → Landing), gated by bootResolved so a later state echo can't
+// re-run boot and undo a Close. Every render after that reconciles the live fields
 // (reconcileActive: keep editingSceneId valid *within* the Active Campaign; drop
 // to Landing when the Campaign is gone — never scanning another Campaign). A change
 // of Scene resets the pan/zoom to a fresh fit; the hash is re-canonicalized each
 // pass so it always mirrors active state.
 function reconcileEditing() {
   const beforeScene = editingSceneId;
+  const beforeCampaign = activeCampaignId;
   let next;
   if (!bootResolved) {
     bootResolved = true;
@@ -848,6 +868,7 @@ function reconcileEditing() {
       campaigns: state.campaigns,
       presentedSceneId: state.presentedSceneId,
       route: parseHash(window.location.hash),
+      remembered: loadRememberedActive(viewStore),
     });
   } else {
     next = reconcileActive({ campaigns: state.campaigns, activeCampaignId, editingSceneId });
@@ -859,6 +880,13 @@ function reconcileEditing() {
     restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
   }
   canonicalizeHash();
+  // Keep the remembered record a faithful mirror of active state, like the hash:
+  // this catches boot resolution (presented/hash) and reconcile-driven changes (a
+  // deleted Scene, a Campaign gone → Landing) that don't route through activate/
+  // openForEditing. No-op — and no churn — when nothing changed (ADR-0018 §4).
+  if (activeCampaignId !== beforeCampaign || editingSceneId !== beforeScene) {
+    rememberActive();
+  }
 }
 
 // Drop any in-flight pointer gesture without applying it — the teardown a Campaign
@@ -974,6 +1002,7 @@ function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(n
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (or defaults)
   canonicalizeHash();
+  rememberActive(); // persist the switch/Close so relaunch resumes it (ADR-0018 §4)
   render(); // render's reconcileEditing constrains a foreign target to the Campaign
   return true;
 }
@@ -1037,6 +1066,7 @@ function openForEditing(sceneId) {
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  rememberActive(); // remember the last-open Scene so relaunch resumes it (ADR-0018 §4)
   // Push a history entry so back/forward walk the DM's scene-switch history.
   if (found) {
     history.pushState({ sceneId }, '', formatHash(found.campaign.id, sceneId));

@@ -8,8 +8,9 @@
 // Both return the same shape, `{ activeCampaignId, editingSceneId }`:
 //   - resolveActive  → boot resolution, run exactly ONCE (behind app.js's
 //     `bootResolved` flag). Order: surviving Presented Scene's Campaign → valid
-//     hash route → first-Campaign fallback → Landing. (The "remembered" tier lands
-//     in a later slice; for now the fallback is simply the first Campaign.)
+//     hash route → remembered Active Campaign (persisted client-side, ADR-0018 §4)
+//     → Landing. There is no first-Campaign fallback: nothing to resume lands on
+//     Landing.
 //   - reconcileActive → the steady-state keep-valid pass, run on every snapshot.
 //     It NEVER scans into another Campaign: the Active Campaign is the whole world.
 //
@@ -31,16 +32,22 @@ function firstSceneOf(campaign) {
   return campaign?.scenes[0]?.id ?? null;
 }
 
-// Boot-time resolution of the Active Campaign, run exactly once. Presented wins so
-// crash-recovery never flickers the Viewer; an explicit hash (deep link / menu
-// start URL) beats the implicit first-Campaign fallback; else Landing.
+// Boot-time resolution of the Active Campaign, run exactly once. The order is
+// presented → hash → remembered → Landing (ADR-0018 §4, PLAN §5). Presented wins
+// so crash-recovery never flickers the Viewer; an explicit hash (deep link / menu
+// start URL) beats the *remembered* implicit state; the remembered Active Campaign
+// resumes the last one the DM was working in (persisted client-side, pruned against
+// live ids — activeCampaignStore.js); else Landing. There is no first-Campaign
+// fallback: launching with nothing to resume lands on Landing, not an arbitrary
+// Campaign.
 //
 // @param {object} args
 // @param {Array<{id:string, scenes:Array<{id:string}>}>} args.campaigns
 // @param {string|null} args.presentedSceneId  the surviving server-side On-Air Scene
 // @param {{campaignId:string, sceneId:string|null}|null} args.route  parsed hash
+// @param {{activeCampaignId:string, editingSceneId:string|null}|null} args.remembered  the persisted record
 // @returns {{activeCampaignId:string|null, editingSceneId:string|null}}
-export function resolveActive({ campaigns, presentedSceneId, route }) {
+export function resolveActive({ campaigns, presentedSceneId, route, remembered }) {
   const list = campaigns ?? [];
 
   // 1. A surviving Presented Scene forces its own Campaign active — free
@@ -62,14 +69,22 @@ export function resolveActive({ campaigns, presentedSceneId, route }) {
     }
   }
 
-  // 3. First-Campaign fallback (the "remembered" tier arrives in a later slice).
-  //    An empty first Campaign is still active, with no Scene open.
-  const first = list[0];
-  if (first) {
-    return { activeCampaignId: first.id, editingSceneId: firstSceneOf(first) };
+  // 3. The remembered Active Campaign, if it still exists (a Campaign deleted
+  //    between launches falls through to Landing, not an error). Its remembered
+  //    Scene is honoured only while it still belongs to that Campaign; otherwise
+  //    the Campaign's first Scene, or null for an empty Campaign (still active).
+  if (remembered) {
+    const rememberedCampaign = list.find((c) => c.id === remembered.activeCampaignId);
+    if (rememberedCampaign) {
+      const editingSceneId =
+        remembered.editingSceneId && rememberedCampaign.scenes.some((s) => s.id === remembered.editingSceneId)
+          ? remembered.editingSceneId
+          : firstSceneOf(rememberedCampaign);
+      return { activeCampaignId: rememberedCampaign.id, editingSceneId };
+    }
   }
 
-  // 4. Nothing to open — Landing.
+  // 4. Nothing to resume — Landing.
   return { activeCampaignId: null, editingSceneId: null };
 }
 
