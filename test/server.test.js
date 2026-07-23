@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -290,7 +290,7 @@ test('uploading a background copies the file to disk and broadcasts the new Scen
     // The image bytes are on disk in the Scene's own folder, and the descriptor
     // was autosaved to the library. Autosave is fire-and-forget in the request
     // path, so drain the persistence queue before reading the library file back.
-    const onDisk = await readFile(ctx.assets.resolve('c', 's1', scene.background.file));
+    const onDisk = await readFile(await ctx.assets.resolve('c', 's1', scene.background.file));
     assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
     await ctx.persistence.save(ctx.server.store.getState());
     const saved = JSON.parse(await readFile(ctx.persistence.file, 'utf8'));
@@ -356,6 +356,130 @@ test('duplicating a scene with a background copies its image so the copy renders
     assert.equal(res.status, 200, 'the copy\'s background is served from its own folder');
   } finally {
     dm.close();
+    await ctx.cleanup();
+  }
+});
+
+// --- Tiled backgrounds: hardened multi-segment /assets resolver (issue #81) --
+//
+// Tile URLs are nested — tiles/<baseId>/<level>/<col>_<row>.webp — so the route
+// must serve a relative sub-path under the Scene folder while guaranteeing it
+// can never escape it. These tests pin the security boundary: a nested tile
+// serves, but absolute paths, `..` traversal, empty segments, and symlinked
+// escapes are all rejected, and no file outside the Scene dir is ever served.
+
+// Distinctive bytes for a "secret" file planted outside the Scene dir, so any
+// test that accidentally serves it can be caught by comparing the response.
+const SECRET_BYTES = Buffer.from('TOP-SECRET-OUTSIDE-SCENE-DIR');
+
+test('a nested tile path under the Scene folder resolves and serves', async () => {
+  const ctx = await startWithAssets();
+  try {
+    const folder = ctx.assets.sceneDir('c', 's1');
+    await mkdir(join(folder, 'tiles', 'base1', '0'), { recursive: true });
+    await writeFile(join(folder, 'tiles', 'base1', '0', '0_0.webp'), PNG_1x1);
+
+    const res = await fetch(`${ctx.base}/assets/c/s1/tiles/base1/0/0_0.webp`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/webp');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.deepEqual(bytes, PNG_1x1, 'the exact tile bytes are served');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('resolve rejects an absolute path', async () => {
+  const ctx = await startWithAssets();
+  try {
+    assert.equal(await ctx.assets.resolve('c', 's1', '/etc/passwd'), null);
+    // A URL-encoded absolute path is rejected over HTTP too.
+    const res = await fetch(`${ctx.base}/assets/c/s1/%2Fetc%2Fpasswd`);
+    assert.equal(res.status, 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('resolve rejects `..` traversal and never serves a file outside the Scene dir', async () => {
+  const ctx = await startWithAssets();
+  try {
+    // Plant a secret file at the data-dir root, four levels above the Scene dir.
+    await writeFile(join(ctx.dir, 'secret.txt'), SECRET_BYTES);
+
+    assert.equal(await ctx.assets.resolve('c', 's1', '../../../../secret.txt'), null);
+    assert.equal(await ctx.assets.resolve('c', 's1', 'tiles/../../../../secret.txt'), null);
+
+    // Encoded traversal over HTTP must 404 and must not leak the secret bytes.
+    const res = await fetch(`${ctx.base}/assets/c/s1/tiles%2F..%2F..%2F..%2F..%2Fsecret.txt`);
+    assert.equal(res.status, 404);
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.notDeepEqual(body, SECRET_BYTES, 'the escaped file is never served');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('resolve rejects empty path segments', async () => {
+  const ctx = await startWithAssets();
+  try {
+    assert.equal(await ctx.assets.resolve('c', 's1', 'tiles//0_0.webp'), null);
+    assert.equal(await ctx.assets.resolve('c', 's1', ''), null);
+    // An encoded double-slash collapses to an empty segment and is rejected.
+    const res = await fetch(`${ctx.base}/assets/c/s1/tiles%2F%2F0_0.webp`);
+    assert.equal(res.status, 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('resolve rejects a symlink that escapes the Scene dir and never serves its target', async () => {
+  const ctx = await startWithAssets();
+  try {
+    // A secret file outside every Scene folder, and a symlink inside the Scene
+    // folder pointing at it — the classic symlink-escape.
+    await writeFile(join(ctx.dir, 'secret.png'), SECRET_BYTES);
+    const folder = ctx.assets.sceneDir('c', 's1');
+    await mkdir(folder, { recursive: true });
+    await symlink(join(ctx.dir, 'secret.png'), join(folder, 'evil.png'));
+
+    assert.equal(await ctx.assets.resolve('c', 's1', 'evil.png'), null);
+
+    const res = await fetch(`${ctx.base}/assets/c/s1/evil.png`);
+    assert.equal(res.status, 404, 'a symlinked escape is not served');
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.notDeepEqual(body, SECRET_BYTES, 'the symlink target is never served');
+
+    // A symlinked directory in the middle of a nested tile path is rejected too.
+    await mkdir(join(ctx.dir, 'outside'), { recursive: true });
+    await writeFile(join(ctx.dir, 'outside', '0_0.webp'), SECRET_BYTES);
+    await mkdir(join(folder, 'tiles', 'base1'), { recursive: true });
+    await symlink(join(ctx.dir, 'outside'), join(folder, 'tiles', 'base1', '0'));
+
+    assert.equal(await ctx.assets.resolve('c', 's1', 'tiles/base1/0/0_0.webp'), null);
+    const nested = await fetch(`${ctx.base}/assets/c/s1/tiles/base1/0/0_0.webp`);
+    assert.equal(nested.status, 404, 'a symlinked directory escape is not served');
+    const nestedBody = Buffer.from(await nested.arrayBuffer());
+    assert.notDeepEqual(nestedBody, SECRET_BYTES, 'the symlinked dir target is never served');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('a legitimate single-file background still resolves and serves unchanged', async () => {
+  const ctx = await startWithAssets();
+  try {
+    await uploadBackground(ctx.base, 's1', { w: 100, h: 100 });
+    const file = ctx.server.store.getState().campaigns[0].scenes[0].background.file;
+
+    // The resolver returns a real path for the single-segment file, and the
+    // route serves the exact bytes with the right content type.
+    assert.ok(await ctx.assets.resolve('c', 's1', file), 'single-file path resolves');
+    const res = await fetch(`${ctx.base}/assets/c/s1/${file}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), PNG_1x1);
+  } finally {
     await ctx.cleanup();
   }
 });
@@ -519,7 +643,7 @@ test('uploading an overlay copies the file to disk and broadcasts the new Object
     assert.equal(objects[0].shared, true);
 
     // The image bytes are on disk in the Scene's own folder.
-    const onDisk = await readFile(ctx.assets.resolve('c', 's1', object.file));
+    const onDisk = await readFile(await ctx.assets.resolve('c', 's1', object.file));
     assert.deepEqual(onDisk, PNG_1x1, 'the exact bytes were copied into the Scene folder');
   } finally {
     viewer.close();
@@ -692,7 +816,7 @@ test('putting a fog mask stores the PNG, records the file, and bumps the revisio
     assert.equal(fog.rev, 1, 'the first save bumps the revision so clients re-fetch');
 
     // The mask bytes are on disk in the Scene's own folder and serve back over HTTP.
-    const onDisk = await readFile(ctx.assets.resolve('c', 's1', fog.file));
+    const onDisk = await readFile(await ctx.assets.resolve('c', 's1', fog.file));
     assert.deepEqual(onDisk, PNG_1x1, 'the exact mask bytes were stored');
     const served = await fetch(`${ctx.base}/assets/c/s1/${fog.file}`);
     assert.equal(served.status, 200);

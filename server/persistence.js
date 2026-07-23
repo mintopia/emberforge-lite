@@ -11,8 +11,8 @@
 // truncated, unparseable library, and they are serialised through a single
 // promise chain so overlapping autosaves land in order without clobbering.
 
-import { cp, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, sep } from 'node:path';
+import { cp, mkdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
 
 import { emptyLibrary } from './store.js';
 
@@ -130,13 +130,31 @@ export function createAssetStore(dir) {
     await rm(join(base, seg(campaignId)), { recursive: true, force: true });
   }
 
-  // Absolute path to an asset for serving, or null if `filename` tries to escape
-  // the Scene's folder. Callers still handle a missing file (a 404) themselves.
-  function resolve(campaignId, sceneId, filename) {
+  // Absolute path to an asset for serving, or null if `relPath` tries to escape
+  // the Scene's folder. `relPath` is a client-supplied relative sub-path from an
+  // asset URL — a single filename for the background/overlay/fog, or a nested
+  // Tile path (`tiles/<baseId>/<level>/<col>_<row>.webp`; ADR-0017) — so the
+  // guard must survive multiple segments while never letting one out of the
+  // Scene dir. Two layers (ADR-0017): a lexical check that rejects absolute
+  // paths, `..`, and empty segments before touching disk, then a realpath check
+  // that rejects symlinks whose target lands outside the Scene dir. Returns null
+  // for a missing/broken/escaping path; callers turn that into a 404.
+  async function resolve(campaignId, sceneId, relPath) {
     const folder = sceneDir(campaignId, sceneId);
-    const full = join(folder, filename);
-    if (full !== join(folder, seg(filename)) || !full.startsWith(folder + sep)) return null;
-    return full;
+    const lexical = safeJoin(folder, relPath);
+    if (!lexical) return null;
+    // The lexical path is contained, but a symlink could still point out of the
+    // tree — so resolve real paths and re-check containment. The Scene dir is
+    // realpathed too: the data dir itself may sit under a symlink (e.g. macOS
+    // /tmp -> /private/tmp), which would otherwise fail a legitimate file.
+    try {
+      const realFolder = await realpath(folder);
+      const realFull = await realpath(lexical);
+      if (realFull !== realFolder && !realFull.startsWith(realFolder + sep)) return null;
+      return realFull;
+    } catch {
+      return null; // missing file, broken/dangling symlink, unreadable
+    }
   }
 
   return { base, sceneDir, save, read, remove, copyScene, removeCampaign, resolve };
@@ -147,4 +165,22 @@ export function createAssetStore(dir) {
 // (an asset filename) that originates from a client-controlled URL.
 function seg(value) {
   return String(value).replace(/[/\\]/g, '').replace(/\.\.+/g, '.');
+}
+
+// Lexically join a client-supplied relative sub-path onto `folder`, or null if
+// it could escape. Rejects absolute paths and any empty (`//`, leading/trailing
+// slash), `.`, or `..` segment — split on both separators so a Windows-style
+// `..\` is caught too. A final containment check is belt-and-braces after the
+// per-segment rejection. This is the lexical half of the resolver guard; the
+// symlink half lives in `resolve`.
+function safeJoin(folder, relPath) {
+  const rel = String(relPath);
+  if (rel === '' || isAbsolute(rel)) return null;
+  const segments = rel.split(/[/\\]/);
+  for (const s of segments) {
+    if (s === '' || s === '.' || s === '..') return null;
+  }
+  const full = normalize(join(folder, ...segments));
+  if (full !== folder && !full.startsWith(folder + sep)) return null;
+  return full;
 }

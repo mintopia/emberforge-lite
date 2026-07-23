@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1630,7 +1630,7 @@ test('an asset saved for a scene lands in that scene\'s folder and reads back', 
   try {
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'bg-abc.png', Buffer.from('PNGDATA'));
-    const path = assets.resolve('c1', 's1', 'bg-abc.png');
+    const path = await assets.resolve('c1', 's1', 'bg-abc.png');
     assert.equal(await readFile(path, 'utf8'), 'PNGDATA');
     assert.ok(path.includes(join('campaigns', 'c1', 'scenes', 's1')), 'nested under campaign/scene');
   } finally {
@@ -1638,12 +1638,22 @@ test('an asset saved for a scene lands in that scene\'s folder and reads back', 
   }
 });
 
-test('resolve refuses a filename that escapes the scene folder', async () => {
+test('resolve refuses paths that escape the scene folder but allows a nested one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
   try {
     const assets = createAssetStore(dir);
-    assert.equal(assets.resolve('c1', 's1', '../../secret.json'), null);
-    assert.equal(assets.resolve('c1', 's1', 'sub/evil.png'), null);
+    // Escapes are refused: absolute, `..` traversal, and empty segments.
+    assert.equal(await assets.resolve('c1', 's1', '/etc/passwd'), null, 'absolute');
+    assert.equal(await assets.resolve('c1', 's1', '../../secret.json'), null, 'traversal');
+    assert.equal(await assets.resolve('c1', 's1', 'tiles//0_0.webp'), null, 'empty segment');
+    assert.equal(await assets.resolve('c1', 's1', ''), null, 'empty path');
+    // A nested Tile path (ADR-0017) that exists on disk resolves, since the
+    // resolver now serves multi-segment sub-paths — not just single filenames.
+    const folder = assets.sceneDir('c1', 's1');
+    await mkdir(join(folder, 'tiles', 'b', '0'), { recursive: true });
+    await writeFile(join(folder, 'tiles', 'b', '0', '0_0.webp'), Buffer.from('T'));
+    const nested = await assets.resolve('c1', 's1', 'tiles/b/0/0_0.webp');
+    assert.ok(nested?.endsWith(join('tiles', 'b', '0', '0_0.webp')), 'nested path resolves');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1655,7 +1665,7 @@ test('copyScene duplicates a scene\'s asset folder for the new scene id', async 
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'bg.png', Buffer.from('MAP'));
     await assets.copyScene('c1', 's1', 's2');
-    assert.equal(await readFile(assets.resolve('c1', 's2', 'bg.png'), 'utf8'), 'MAP');
+    assert.equal(await readFile(await assets.resolve('c1', 's2', 'bg.png'), 'utf8'), 'MAP');
     // Copying a scene with no assets is a no-op, not an error.
     await assets.copyScene('c1', 'has-nothing', 's3');
   } finally {
@@ -1669,7 +1679,9 @@ test('remove deletes one asset and is idempotent', async () => {
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'old.png', Buffer.from('OLD'));
     await assets.remove('c1', 's1', 'old.png');
-    assert.equal(await readFile(assets.resolve('c1', 's1', 'old.png'), 'utf8').catch((e) => e.code), 'ENOENT');
+    // After removal the path no longer resolves (realpath of a missing file
+    // returns null), which is the resolver's own not-found signal.
+    assert.equal(await assets.resolve('c1', 's1', 'old.png'), null);
     await assets.remove('c1', 's1', 'old.png'); // removing again is fine
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -550,11 +550,15 @@ export function createServer({ store = new Store(), onChange, assets, coalesceMs
   async function serveAsset(req, res) {
     if (!assets) return sendJson(res, 404, { error: 'not found' });
     const { pathname } = new URL(req.url, 'http://localhost');
-    // /assets/:campaignId/:sceneId/:filename
+    // /assets/:campaignId/:sceneId/:relPath — where relPath is a single
+    // filename (background/overlay/fog) or a nested Tile path with its own
+    // segments (tiles/<baseId>/<level>/<col>_<row>.webp; ADR-0017). Everything
+    // past the sceneId is rejoined and handed to the resolver, which enforces
+    // containment (lexical + symlink) so a nested path can't escape the Scene.
     const parts = pathname.split('/').filter(Boolean).map(decodeURIComponent);
-    if (parts.length !== 4) return sendJson(res, 404, { error: 'not found' });
-    const [, campaignId, sceneId, filename] = parts;
-    const path = assets.resolve(campaignId, sceneId, filename);
+    if (parts.length < 4) return sendJson(res, 404, { error: 'not found' });
+    const [, campaignId, sceneId, ...rest] = parts;
+    const path = await assets.resolve(campaignId, sceneId, rest.join('/'));
     if (!path) return sendJson(res, 404, { error: 'not found' });
     try {
       const body = await readFile(path);
