@@ -12,7 +12,7 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { normalizeEffect } from './effect.js';
+import { normalizeEffect, effectAnimates, effectShows } from './effect.js';
 import { paintEffect } from './effect-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
@@ -1603,15 +1603,16 @@ function effectPreviewLayer(scene) {
   return `<canvas class="effect-layer effect-preview" data-effect-preview aria-hidden="true"></canvas>`;
 }
 
-// Paint every Effect Region's canvas after the stage settles — one static,
-// feathered glow per region (ADR-0019). Synchronous, like the lighting buffer:
-// the glow is pure gradient, no files to load. The animated kinds (#99) drive
-// these from a self-terminating clock instead.
-function paintDmEffects(scene) {
+// Paint every Effect Region's canvas after the stage settles — the arcane
+// shimmer per region (ADR-0019), at the shared local clock `t` (null paints the
+// still field: the first frame, and the reduced-motion fallback). Synchronous,
+// like the lighting buffer: pure canvas, no files to load. The animation loop
+// (dmEffectTick) re-drives these every frame while any region animates.
+function paintDmEffects(scene, t = null) {
   const effects = sceneEffects(scene);
   for (const canvas of stageEl.querySelectorAll('[data-effect]')) {
     const o = effects.find((e) => e.id === canvas.dataset.effect);
-    if (o) paintEffect(canvas, { effect: o, background: scene.background, onViewer: false });
+    if (o) paintEffect(canvas, { effect: o, background: scene.background, onViewer: false, t });
   }
 }
 
@@ -2256,6 +2257,7 @@ function renderStage() {
     paintDmLight(scene);
     ensureDmLightLoop();
     paintDmEffects(scene);
+    ensureDmEffectLoop();
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
@@ -4576,15 +4578,23 @@ function lightSelectionBody(scene) {
 
 // --- Effect inspector (ADR-0019) -------------------------------------------
 
-// The Effect Region settings this slice exposes: colour and edge feather (the
-// arcane kind's density/speed land with its animation, #99). Shared by the
-// tool panel (the next Effect placed) and the selection panel (the picked
+// The Effect Region settings: colour, edge feather, and — for an animated kind
+// (arcane) — the Density and Speed of its shimmer (ADR-0019 / #99). Shared by
+// the tool panel (the next Effect placed) and the selection panel (the picked
 // Effect, patched live) so the two never diverge — the lightEmissionFields idiom.
+// Density and Speed stream through the same generic [data-effect-range] handlers
+// as feather (each patches its own 0..1 field), so a knob move both re-paints
+// the region live and persists on release.
 function effectFormatFields(e) {
+  const shimmer = effectAnimates(e)
+    ? `${pxRange('effect-density', 'Density', 'density', Math.round(e.density * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
+       ${pxRange('effect-speed', 'Speed', 'speed', Math.round(e.speed * 100), 0, 100, { attr: 'effect-range', unit: '%' })}`
+    : '';
   return `
     <div class="field-group">
       ${swatchPicker('Colour', 'effect', e.color)}
       ${pxRange('effect-feather', 'Edge feather', 'feather', Math.round(e.feather * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
+      ${shimmer}
     </div>`;
 }
 
@@ -7626,6 +7636,31 @@ function dmLightTick() {
   if (!sceneEmitters(scene).some((o) => lightEmits(o) && lightAnimates(o))) return;
   paintDmLight(scene, performance.now() / 1000);
   lightClock = requestAnimationFrame(dmLightTick);
+}
+
+// The Effect shimmer's own clock: a second self-terminating rAF loop, alive only
+// while the edited Scene has a shown, animated Effect Region — a Scene without
+// one costs zero per-frame work (ADR-0019). Independent of the light loop
+// because an Effect paints its own canvas at its z-slot, not the illumination
+// buffer, and shows regardless of whether lighting is applied. Reduced motion
+// never starts it, so a region holds its still field — the required fallback;
+// and it yields during any drag (the light-loop rule), where the drag painter
+// repaints the region from its own patched state.
+let effectClock = null;
+function ensureDmEffectLoop() {
+  if (effectClock == null) effectClock = requestAnimationFrame(dmEffectTick);
+}
+function dmEffectTick() {
+  effectClock = null;
+  const scene = editingScene()?.scene;
+  if (!scene?.background || reducedMotion?.matches) return;
+  if (pointerGestureInFlight()) return;
+  // No canvas in the DOM means no shown region to animate (the layer() guard
+  // already dropped Hidden regions that aren't being placed).
+  if (!stageEl.querySelector('[data-effect]')) return;
+  if (!sceneEffects(scene).some((o) => effectShows(o) && effectAnimates(o))) return;
+  paintDmEffects(scene, performance.now() / 1000);
+  effectClock = requestAnimationFrame(dmEffectTick);
 }
 
 function ensureDmFog(scene, campaign) {
