@@ -12,7 +12,7 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { normalizeEffect, effectAnimates, effectShows } from './effect.js';
+import { normalizeEffect, effectAnimates, effectShows, effectBounds, translateEffectShape, POLYGON_MIN_POINTS } from './effect.js';
 import { paintEffect } from './effect-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
@@ -469,8 +469,15 @@ let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null
 // defaults, the lightTool idiom. The shape comes from the placing press-drag;
 // the common axes are birth defaults (born Shared, ADR-0019).
 const effectTool = normalizeEffect({});
-let effectPlace = null; // in-flight Effect placement (centre → radius drag), or null when idle
+// The Effect tool's current shape variant (issue #100): the last-picked shape
+// tool id, mirrored on every tool switch like measureTool.shape, so the family
+// button and the placed region's shape never disagree. 'effect' = circle,
+// 'effect-poly' = polygon.
+let effectShapeTool = 'effect';
+let effectPlace = null; // in-flight circle Effect placement (centre → radius drag), or null when idle
 let effectDrag = null; // in-flight Effect body move / rim-grip resize drag, or null when idle
+let effectTrace = null; // { sceneId, points } while a polygon Effect is being traced (#100), or null
+let effectTraceHover = null; // { p, closing } — the resolved cursor for the trace preview
 let wallEdit = null; // in-flight Wall vertex/body gesture (ticket 04), or null when idle
 // The Token tool's view-local settings the next placed Token takes (label,
 // chip colour, embedded light None-or-slice, darkvision) — normalizeToken({})
@@ -1557,11 +1564,13 @@ function effectLayerHtml(o) {
 }
 
 // Every Effect Region's edit chrome, one HTML layer above the stack — the
-// invisible circular hit surface that picks and moves the region (the glow
-// itself is DM-visible content, not a grabbable target), plus, for the selected
-// single, a resize grip on its rim (Select or the Effect tool, never a locked
-// one — the Light-ring rule). Armed by CSS only under those tools; a hidden
-// Effect keeps a findable hit area while its tool is open, matching its ghost.
+// invisible hit surface (the region's bounds box) that picks and moves the
+// region (the glow itself is DM-visible content, not a grabbable target), plus,
+// for a selected single circle, a resize grip on its rim (Select or the Effect
+// tool, never a locked one — the Light-ring rule). A polygon has no radius grip:
+// it is movable, not resizable (its geometry is the traced chain, #100). Armed
+// by CSS only under those tools; a hidden Effect keeps a findable hit area while
+// its tool is open, matching its ghost.
 function effectChromeLayer(scene) {
   const bg = scene.background;
   const single = singleSelected();
@@ -1569,10 +1578,11 @@ function effectChromeLayer(scene) {
   const items = sceneEffects(scene)
     .map((o) => {
       if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
-      const { x, y, r } = o.shape;
+      const b = effectBounds(o);
       const selected = selection.has(o.id);
       const cls = [
         'effect-hit',
+        o.shape.type === 'polygon' ? 'is-poly' : '', // a rectangular bounds hit, not a circle's disc
         selected ? 'is-selected' : '',
         o.locked ? 'is-locked' : '',
         o.visible === false ? 'is-hidden' : '',
@@ -1581,11 +1591,12 @@ function effectChromeLayer(scene) {
         .filter(Boolean)
         .join(' ');
       const hit = `<div class="${cls}" data-effect-hit="${o.id}"
-          style="left:${pct(x - r, bg.w)}%;top:${pct(y - r, bg.h)}%;width:${pct(r * 2, bg.w)}%;height:${pct(r * 2, bg.h)}%"></div>`;
+          style="left:${pct(b.x, bg.w)}%;top:${pct(b.y, bg.h)}%;width:${pct(b.w, bg.w)}%;height:${pct(b.h, bg.h)}%"></div>`;
+      // Only a circle carries a rim resize grip; a polygon reshapes by re-tracing.
       const grip =
-        selected && single?.id === o.id && !o.locked
+        o.shape.type === 'circle' && selected && single?.id === o.id && !o.locked
           ? `<span class="handle effect-radius-grip" data-effect-grip="${o.id}"
-              style="left:${pct(x + r, bg.w)}%;top:${pct(y, bg.h)}%"></span>`
+              style="left:${pct(o.shape.x + o.shape.r, bg.w)}%;top:${pct(o.shape.y, bg.h)}%"></span>`
           : '';
       return hit + grip;
     })
@@ -1593,14 +1604,55 @@ function effectChromeLayer(scene) {
   return items ? `<div class="effect-chrome" data-effect-chrome>${items}</div>` : '';
 }
 
-// The in-progress Effect placement, previewed on its own canvas until the
-// release commits it (object/add). Present only while the Effect tool is open,
-// so there is always a surface to paint the centre→radius drag into — the
-// measurePreviewLayer idiom, painting the real feathered glow so the DM sees
-// exactly what they're drawing.
+// The in-progress circle Effect placement, previewed on its own canvas until the
+// release commits it (object/add). Present only while the circle Effect variant
+// is open, so there is always a surface to paint the centre→radius drag into —
+// the measurePreviewLayer idiom, painting the real feathered glow so the DM sees
+// exactly what they're drawing. The polygon variant traces instead (its preview
+// is effectTracePreviewLayer).
 function effectPreviewLayer(scene) {
-  if (!isEffectTool()) return '';
+  if (!isEffectTool() || isEffectPolygonTool()) return '';
   return `<canvas class="effect-layer effect-preview" data-effect-preview aria-hidden="true"></canvas>`;
+}
+
+// The in-progress polygon Effect trace (#100): the placed chain as a translucent
+// draft fill in the tool's colour, a rubber band to the cursor, a dot per placed
+// vertex (the start dot larger — it is the close-the-region target), rebuilt
+// from effectTrace/effectTraceHover here so an echo's re-render mid-trace
+// repaints it whole (the wallPreviewLayer idiom). Only present under the polygon
+// variant.
+function effectTracePreviewLayer(scene) {
+  if (!isEffectPolygonTool()) return '';
+  return `<div class="effect-trace-preview" data-effect-trace aria-hidden="true">${effectTraceContent(scene.background)}</div>`;
+}
+
+function effectTraceContent(bg) {
+  const d = effectTrace;
+  if (!d) return '';
+  const h = effectTraceHover;
+  const color = normalizeEffect(effectTool).color;
+  // The live outline: the placed vertices plus the point under the cursor (the
+  // start itself when the hover is snapped to close). The draft fill previews the
+  // region the trace will enclose without the cost of the feather mask.
+  const live = h ? [...d.points, h.closing ? d.points[0] : h.p] : d.points;
+  const coords = live.map((p) => `${p.x},${p.y}`).join(' ');
+  const fill = live.length >= 3 ? `<polygon class="effect-draft-fill" points="${coords}" style="fill:${color}" />` : '';
+  const line = live.length >= 2 ? `<polyline class="effect-draft-line" points="${coords}" />` : '';
+  const dots = d.points
+    .map(
+      (p, i) =>
+        `<span class="effect-draft-vertex${i === 0 ? ' is-start' : ''}" style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"></span>`,
+    )
+    .join('');
+  return `<svg class="effect-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${fill}${line}</svg>${dots}`;
+}
+
+// Repaint just the polygon-trace preview in place, mid-trace — no stage rebuild
+// (the paintWallPreview idiom).
+function paintEffectTracePreview() {
+  const layer = stageEl.querySelector('[data-effect-trace]');
+  const bg = editingScene()?.scene.background;
+  if (layer && bg) layer.innerHTML = effectTraceContent(bg);
 }
 
 // Paint every Effect Region's canvas after the stage settles — the arcane
@@ -2228,12 +2280,13 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${placingEffect ? ' is-effect-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${placingEffect ? ' is-effect-edit' : ''}${isEffectPolygonTool() ? ' is-effect-trace' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
           ${backgroundTileLayer(scene)}
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
           ${effectPreviewLayer(scene)}
+          ${effectTracePreviewLayer(scene)}
           ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
@@ -3528,6 +3581,10 @@ const ICON_TOKEN =
 // glint at glyph size.
 const ICON_SPARKLES =
   '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.8 5.2L19 9l-5.2 1.8L12 16l-1.8-5.2L5 9l5.2-1.8z"/><path d="M18.5 13.5l.85 2.15 2.15.85-2.15.85-.85 2.15-.85-2.15-2.15-.85 2.15-.85z"/></svg>';
+// The polygon Effect variant's glyph (issue #100): a traced, feathered pentagon
+// — a freeform region, distinct from the circle variant's sparkle.
+const ICON_EFFECT_POLYGON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 6-3 9.5H7L4 9z"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -3588,10 +3645,12 @@ const TOOLS = [
   // Token in its own group: click the map to drop a party chip with the panel's
   // current label, colour and light (ADR-0013, ticket 01).
   { id: 'token', label: 'Token', key: 'K', icon: ICON_TOKEN, group: 'token' },
-  // Effect in its own group: press-drag a circular Effect Region on the map
-  // (centre → radius) that paints a feathered atmosphere glow (ADR-0019).
-  // #100 / #101 add polygon and rect via the variant-dropdown (TOOL_FAMILIES).
-  { id: 'effect', label: 'Effect', key: 'F', icon: ICON_SPARKLES, group: 'effect' },
+  // Effect in its own group — a variant family (ADR-0020): each variant paints a
+  // feathered atmosphere region (ADR-0019), differing only in shape. Circle is
+  // press-drag (centre → radius); Polygon is a click-by-click freeform trace
+  // (#100). rect joins the dropdown later (#101).
+  { id: 'effect', label: 'Circle', key: 'F', icon: ICON_SPARKLES, group: 'effect' },
+  { id: 'effect-poly', label: 'Polygon', key: 'Y', icon: ICON_EFFECT_POLYGON, group: 'effect' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -3617,11 +3676,13 @@ const ICON_CHEVRON =
 // to reuse the same control. Adding an entry is all it takes to collapse a group.
 const TOOL_FAMILIES = {
   measure: { label: 'Measurement' },
+  effect: { label: 'Effect' },
 };
 // A family's current (last-picked) variant id, read when the bar is built. For
-// Measurement it's the shape the next Measurement takes (mirrored on every tool
-// switch, see setActiveTool), so the button and the drawn shape never disagree.
-const familyCurrent = () => ({ measure: measureTool.shape });
+// Measurement it's the shape the next Measurement takes; for Effect it's the
+// shape variant the next region takes (#100) — both mirrored on every tool
+// switch (see setActiveTool), so the button and the drawn shape never disagree.
+const familyCurrent = () => ({ measure: measureTool.shape, effect: effectShapeTool });
 // The variants of a family group, in bar order — the dropdown's item list.
 const familyVariants = (group) => TOOLS.filter((t) => t.group === group);
 const TOOL_ORDER = TOOLS.map((t) => t.id);
@@ -3638,9 +3699,14 @@ const isDrawTool = () => activeTool === 'draw';
 // The Light tool: click the map to place a Light with the panel's current
 // settings; the placed Light is retuned via Select (ADR-0009).
 const isLightTool = () => activeTool === 'light';
-// The Effect tool: press-drag a circular Effect Region on the map (centre →
-// radius); the placed Effect is retuned via Select (ADR-0019, the Light-tool rule).
-const isEffectTool = () => activeTool === 'effect';
+// The Effect tool: a variant family (ADR-0020) whose shapes place a feathered
+// Effect Region — the circle variant press-drags (centre → radius), the polygon
+// variant traces a freeform chain click by click (#100); the placed Effect is
+// retuned via Select (ADR-0019, the Light-tool rule). isEffectTool is
+// group-based so both variants count as "the Effect tool" for picking, chrome
+// and the inspector; only the placement gesture branches on the variant.
+const isEffectTool = () => toolGroup(activeTool) === 'effect';
+const isEffectPolygonTool = () => activeTool === 'effect-poly';
 // The Wall tool: trace a light-blocking chain on the map, click by click
 // (ADR-0010, ticket 03).
 const isWallTool = () => activeTool === 'wall';
@@ -3795,6 +3861,8 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     drawPass = null; // switching tools ends the drawing pass (ticket 05)
     wallDraw = null; // an in-progress wall trace cancels, uncommitted (ticket 03)
     wallHover = null;
+    effectTrace = null; // an in-progress polygon Effect trace cancels too (#100)
+    effectTraceHover = null;
     doorDraw = null; // an in-progress door drag cancels too (ticket 05)
     doorHover = null;
     doorConvert = null; // the conversion highlight dies with the tool (ticket 06)
@@ -3805,6 +3873,7 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     if (tool === 'fog-reveal') fogBrush.mode = 'reveal';
     else if (tool === 'fog-hide') fogBrush.mode = 'hide';
     if (isMeasureTool()) measureTool.shape = tool;
+    if (isEffectTool()) effectShapeTool = tool; // remember the Effect shape variant (#100)
     if (tool === 'text') {
       // Seed the default letter size from the Scene's grid — about one 5-ft
       // cell, the scale the measurement labels read at — so new Text is
@@ -4601,9 +4670,12 @@ function effectFormatFields(e) {
 // The Effect tool panel: the look the next placed Effect takes (view-local
 // until a press-drag places one), over the map gesture explainer.
 function effectBody(scene) {
+  const intro = isEffectPolygonTool()
+    ? 'The <b>Effect</b> tool is active (Polygon) — click on the map to trace a freeform region, click the start dot or press <b>Enter</b> to finish, <b>Backspace</b> to undo the last corner, <b>Esc</b> to cancel. Click an existing region to pick it. New Effects are shared.'
+    : 'The <b>Effect</b> tool is active (Circle) — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.';
   return `
     <div class="inspector-body">
-      <p class="insp-sub">The <b>Effect</b> tool is active — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.</p>
+      <p class="insp-sub">${intro}</p>
       ${effectFormatFields(normalizeEffect(effectTool))}
       <p class="hint grid-hint">${
         scene.background
@@ -4626,7 +4698,11 @@ function effectSelectionBody(scene) {
         <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
         ${sharedChip(o)}
       </div>
-      <p class="insp-sub">Drag its body on the map to move it; drag the rim grip to set its radius.</p>
+      <p class="insp-sub">${
+        o.shape.type === 'polygon'
+          ? 'Drag its body on the map to move it.'
+          : 'Drag its body on the map to move it; drag the rim grip to set its radius.'
+      }</p>
       ${effectFormatFields(o)}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete effect</button>
     </div>`;
@@ -7367,7 +7443,7 @@ window.addEventListener('keydown', (e) => {
     if (selection.size || cameraSelected) {
       clearSelection();
       render();
-    } else if (!isSelectTool() && !pointerGestureInFlight() && !wallDraw && !doorDraw && !openToolMenu) {
+    } else if (!isSelectTool() && !pointerGestureInFlight() && !wallDraw && !doorDraw && !effectTrace && !openToolMenu) {
       setActiveTool('select');
     }
   }
@@ -8688,13 +8764,29 @@ function onLightUp() {
 
 // --- effects (ADR-0019) ----------------------------------------------------
 
+// The object/add payload for a new Effect Region: the tool's current look knobs
+// (kind, colour, feather, density/speed) around the placed `shape` — a circle
+// from the press-drag or a polygon from the trace, the one thing the two
+// placement gestures differ on. Born Shared at the server (ADR-0019).
+function effectAddObject(shape) {
+  return {
+    type: 'effect',
+    kind: effectTool.kind,
+    shape,
+    color: effectTool.color,
+    feather: effectTool.feather,
+    density: effectTool.density,
+    speed: effectTool.speed,
+  };
+}
+
 // Place an Effect Region: press-drag on the map with the Effect tool — press
 // the centre, drag out to the radius — the Measurement-circle draw idiom. The
 // preview canvas paints the real feathered glow as it grows; the release
 // commits it (object/add, born Shared). A press on an existing region's body or
 // rim grip picks/drags it instead (the handler below takes it).
 stageEl.addEventListener('pointerdown', (e) => {
-  if (!isEffectTool() || isPanGesture(e)) return;
+  if (!isEffectTool() || isEffectPolygonTool() || isPanGesture(e)) return; // the polygon variant traces instead
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
   if (e.target.closest('[data-effect-hit], [data-effect-grip]')) return;
   const canvas = stageEl.querySelector('.scene-canvas');
@@ -8740,18 +8832,7 @@ function onEffectPlaceUp() {
   if (d && d.r > 0) {
     // Commit the region as a persisted Object — the server mints the id and
     // the echo renders it into the stack on every window (ADR-0007).
-    sendObject({
-      type: 'object/add',
-      object: {
-        type: 'effect',
-        kind: effectTool.kind,
-        shape: { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r },
-        color: effectTool.color,
-        feather: effectTool.feather,
-        density: effectTool.density,
-        speed: effectTool.speed,
-      },
-    });
+    sendObject({ type: 'object/add', object: effectAddObject({ type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r }) });
   }
   render(); // rebuild the stage cleanly now the placement is done
 }
@@ -8800,13 +8881,16 @@ stageEl.addEventListener('pointerdown', (e) => {
   // detached node measures as a zero rect — the light-drag re-find rule.
   const live = stageEl.querySelector('.scene-canvas');
   if (!live) return;
+  const rect = live.getBoundingClientRect();
   effectDrag = {
     sceneId: scene.id,
     scene: scene.background,
     grid: normalizeGrid(scene.grid),
-    rect: live.getBoundingClientRect(),
+    rect,
     id,
     effect: { ...o },
+    origShape: o.shape, // the pristine geometry a polygon move translates from
+    start: scenePoint(rect, scene.background, e.clientX, e.clientY), // the grab anchor (polygon move)
     mode: grip ? 'radius' : 'move',
     patch: null,
   };
@@ -8818,7 +8902,15 @@ function onEffectDrag(e) {
   const d = effectDrag;
   if (!d) return;
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (d.mode === 'move') {
+  if (d.mode === 'move' && d.origShape.type === 'polygon') {
+    // A polygon moves as a block: translate every vertex by the drag delta.
+    // Shift snaps the grab anchor to the Grid, so the whole chain steps in grid
+    // increments (the circle centre's snap, applied to the moved anchor).
+    if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+    const moved = translateEffectShape(d.origShape, p.x - d.start.x, p.y - d.start.y);
+    d.effect = { ...d.effect, shape: moved };
+    d.patch = { shape: { points: moved.points } };
+  } else if (d.mode === 'move') {
     if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
     d.effect = { ...d.effect, shape: { ...d.effect.shape, x: p.x, y: p.y } };
     d.patch = { shape: { x: p.x, y: p.y } };
@@ -8839,19 +8931,20 @@ function onEffectDrag(e) {
 // guard holds; the paintLightChrome idiom for a region).
 function paintEffectChrome(d) {
   const bg = d.scene;
-  const { x, y, r } = d.effect.shape;
+  const b = effectBounds(d.effect);
   const pct = (v, size) => (v / size) * 100;
   const hit = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
   if (hit) {
-    hit.style.left = `${pct(x - r, bg.w)}%`;
-    hit.style.top = `${pct(y - r, bg.h)}%`;
-    hit.style.width = `${pct(r * 2, bg.w)}%`;
-    hit.style.height = `${pct(r * 2, bg.h)}%`;
+    hit.style.left = `${pct(b.x, bg.w)}%`;
+    hit.style.top = `${pct(b.y, bg.h)}%`;
+    hit.style.width = `${pct(b.w, bg.w)}%`;
+    hit.style.height = `${pct(b.h, bg.h)}%`;
   }
+  // Only a circle carries a rim grip (a polygon has none — it's move-only).
   const grip = stageEl.querySelector(`[data-effect-grip="${cssId(d.id)}"]`);
-  if (grip) {
-    grip.style.left = `${pct(x + r, bg.w)}%`;
-    grip.style.top = `${pct(y, bg.h)}%`;
+  if (grip && d.effect.shape.type === 'circle') {
+    grip.style.left = `${pct(d.effect.shape.x + d.effect.shape.r, bg.w)}%`;
+    grip.style.top = `${pct(d.effect.shape.y, bg.h)}%`;
   }
   const canvas = stageEl.querySelector(`[data-effect="${cssId(d.id)}"]`);
   if (canvas) paintEffect(canvas, { effect: d.effect, background: bg, onViewer: false });
@@ -8875,6 +8968,147 @@ function onEffectUp() {
     sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
   }
   effectDrag = null;
+  render();
+}
+
+// --- polygon Effect trace (#100) --------------------------------------------
+//
+// Trace a freeform polygon Effect Region click by click, the Wall-tool idiom
+// (ADR-0010 / #95) narrowed to one closed region: click to add a vertex, click
+// the start dot or press Enter to finish, Backspace to undo the last vertex,
+// Escape to cancel. No fusing, welding or Doors — a polygon is a single closed
+// chain, committed as one Effect (born Shared, ADR-0019). The commit round-trips
+// through the same normalize gate as a circle, so persistence and export come
+// free (the pure core owns the shape).
+
+const EFFECT_SNAP_PX = 10; // close-the-region reach over the start dot, in screen px
+
+// Resolve a pointer event to the point the next vertex would take: the raw Scene
+// point, Grid-snapped under Shift, unless it lands within reach of the trace's
+// own start dot once the region can close (≥ 3 points) — then it snaps to the
+// start and marks the hover as closing.
+function resolveEffectTracePoint(e, rect, scene) {
+  const raw = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const tol = (EFFECT_SNAP_PX * scene.background.w) / rect.width;
+  if (effectTrace && effectTrace.points.length >= POLYGON_MIN_POINTS) {
+    const start = effectTrace.points[0];
+    if (Math.hypot(raw.x - start.x, raw.y - start.y) <= tol) return { p: start, closing: true };
+  }
+  const p = shouldSnap(e) ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw;
+  return { p, closing: false };
+}
+
+// The rubber band and start-dot highlight follow the bare pointer — no button
+// held (the wall-preview idiom).
+stageEl.addEventListener('pointermove', (e) => {
+  if (!isEffectPolygonTool()) return;
+  const scene = editingScene()?.scene;
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
+  const inside =
+    e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  effectTraceHover = inside ? resolveEffectTracePoint(e, rect, scene) : null;
+  paintEffectTracePreview();
+});
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isEffectPolygonTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a vertex
+  if (e.target.closest('[data-effect-hit], [data-effect-grip]')) return; // a press on a region picks/moves it
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface traces
+  }
+  e.preventDefault();
+  const hit = resolveEffectTracePoint(e, rect, scene);
+  if (!effectTrace) {
+    if (selection.size) {
+      // Tracing on the open map drops a stale pick — the chrome goes with it.
+      clearSelection();
+      renderStage();
+      renderInspector();
+    }
+    effectTrace = { sceneId: scene.id, points: [hit.p] };
+  } else if (hit.closing) {
+    finishEffectTrace();
+    return;
+  } else {
+    const last = effectTrace.points.at(-1);
+    // A re-click on or next to the last vertex places nothing — measured in
+    // screen pixels, because a double-click's two presses land a hair apart and
+    // the second must not inject a near-duplicate before the dblclick finishes.
+    const dupTol = (4 * scene.background.w) / rect.width;
+    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) effectTrace.points.push({ ...hit.p });
+  }
+  effectTraceHover = hit;
+  paintEffectTracePreview();
+});
+
+// Double-click finishes the region — its two presses ran through the handler
+// above (the first placed a vertex, the second was swallowed by the duplicate
+// guard), so this just closes what's traced (the wall dblclick idiom).
+stageEl.addEventListener('dblclick', (e) => {
+  if (!isEffectPolygonTool() || !effectTrace) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const rect = canvas?.getBoundingClientRect();
+  if (!rect || e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface closes
+  }
+  e.preventDefault();
+  finishEffectTrace();
+});
+
+// Enter finishes the region; Escape drops it uncommitted; Backspace walks it
+// back one vertex at a time (traceRemoveLast, the Wall-tool helper — #95). Only
+// while a polygon trace is live, and ignored while typing, like the tool
+// hotkeys.
+window.addEventListener('keydown', (e) => {
+  if (!effectTrace || !isEffectPolygonTool()) return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    finishEffectTrace();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    effectTrace = null;
+    effectTraceHover = null;
+    render();
+  } else if (e.key === 'Backspace') {
+    e.preventDefault();
+    const next = traceRemoveLast(effectTrace.points, []);
+    if (!next.points.length) {
+      // The last vertex removed drops the whole trace (a further Backspace then
+      // no-ops, since this handler bails with no effectTrace).
+      effectTrace = null;
+      effectTraceHover = null;
+      render();
+    } else {
+      effectTrace.points = next.points;
+      paintEffectTracePreview();
+    }
+  }
+});
+
+// Commit the traced polygon as a persisted Effect — the server mints the id and
+// the echo renders it into the stack on every window (ADR-0007). A trace below
+// the 3-point floor, or one whose Scene was switched out from under it, cancels
+// cleanly. The region is born Shared like a circle Effect and every look knob
+// rides the tool defaults.
+function finishEffectTrace() {
+  const d = effectTrace;
+  effectTrace = null;
+  effectTraceHover = null;
+  const scene = editingScene()?.scene;
+  if (!d || d.points.length < POLYGON_MIN_POINTS || !scene || scene.id !== d.sceneId) {
+    render();
+    return;
+  }
+  sendObject({ type: 'object/add', object: effectAddObject({ type: 'polygon', points: d.points }) });
   render();
 }
 
