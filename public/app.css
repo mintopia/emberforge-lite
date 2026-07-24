@@ -1594,6 +1594,25 @@ body {
   touch-action: none;
 }
 
+/* A rect region's hit is its own (possibly spun) frame — rectangular (not the
+   base disc), rotated about its centre by the inline transform (the Overlay
+   edit-frame idiom, #101). Its resize handles (shared .handle rules above) and
+   rotate arm (shared .rotate-arm chrome) live inside it and turn with the frame;
+   the handles and grip take the pointer while the frame itself is armed by tool. */
+.effect-hit.is-rect {
+  border-radius: calc(2px / var(--zoom, 1));
+  transform-origin: 50% 50%;
+}
+.effect-hit.is-rect .handle,
+.effect-hit.is-rect .handle--rotate {
+  pointer-events: auto;
+}
+/* The rotate arm fills the frame so the shared .rotate-arm stem/grabber sit above
+   the top edge, centred, and turn with the rect. */
+.effect-hit.is-rect .rotate-arm {
+  inset: 0;
+}
+
 /* Placing an Effect: the whole map is the target (press-drag centre → radius,
    or click-by-click for the polygon variant, #100). */
 .scene-canvas.is-effect-edit,
@@ -2275,7 +2294,12 @@ select.text-font {
   box-shadow: 0 0 12px var(--ember-glow) inset;
 }
 
-.overlay-frame .handle {
+/* The resize handles: the same square grips and corner/edge positions for an
+   Overlay's edit frame and a rect Effect's frame (#101), which are geometric
+   twins — an unrotated box CSS-rotated about its centre. Shared so the two never
+   drift. The rect Effect gates pointer-events on its handles itself (below). */
+.overlay-frame .handle,
+.effect-hit.is-rect .handle {
   position: absolute;
   width: calc(12px / var(--zoom, 1));
   height: calc(12px / var(--zoom, 1));
@@ -2285,14 +2309,14 @@ select.text-font {
   touch-action: none;
 }
 
-.overlay-frame .handle.nw { top: 0; left: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
-.overlay-frame .handle.ne { top: 0; right: 0; transform: translate(50%, -50%); cursor: nesw-resize; }
-.overlay-frame .handle.sw { bottom: 0; left: 0; transform: translate(-50%, 50%); cursor: nesw-resize; }
-.overlay-frame .handle.se { bottom: 0; right: 0; transform: translate(50%, 50%); cursor: nwse-resize; }
-.overlay-frame .handle.e { top: 50%; right: 0; transform: translate(50%, -50%); cursor: ew-resize; }
-.overlay-frame .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
-.overlay-frame .handle.n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
-.overlay-frame .handle.s { left: 50%; bottom: 0; transform: translate(-50%, 50%); cursor: ns-resize; }
+.overlay-frame .handle.nw, .effect-hit.is-rect .handle.nw { top: 0; left: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
+.overlay-frame .handle.ne, .effect-hit.is-rect .handle.ne { top: 0; right: 0; transform: translate(50%, -50%); cursor: nesw-resize; }
+.overlay-frame .handle.sw, .effect-hit.is-rect .handle.sw { bottom: 0; left: 0; transform: translate(-50%, 50%); cursor: nesw-resize; }
+.overlay-frame .handle.se, .effect-hit.is-rect .handle.se { bottom: 0; right: 0; transform: translate(50%, 50%); cursor: nwse-resize; }
+.overlay-frame .handle.e, .effect-hit.is-rect .handle.e { top: 50%; right: 0; transform: translate(50%, -50%); cursor: ew-resize; }
+.overlay-frame .handle.w, .effect-hit.is-rect .handle.w { top: 50%; left: 0; transform: translate(-50%, -50%); cursor: ew-resize; }
+.overlay-frame .handle.n, .effect-hit.is-rect .handle.n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
+.overlay-frame .handle.s, .effect-hit.is-rect .handle.s { left: 50%; bottom: 0; transform: translate(-50%, 50%); cursor: ns-resize; }
 
 /* The marquee: the rubber-band rect a plain drag draws on empty canvas to scoop
    up a multi-selection. Counter-scaled hairline like the other edit chrome. */
