@@ -7115,9 +7115,18 @@ window.addEventListener('keydown', (e) => {
       selection.delete(o.id);
       sendObject({ type: 'object/remove', objectId: o.id });
     }
-  } else if (e.key === 'Escape' && (selection.size || cameraSelected)) {
-    clearSelection();
-    render();
+  } else if (e.key === 'Escape') {
+    // Escape does the nearest thing: drop a live pick first; otherwise put the
+    // active tool away, back to the neutral Select pointer (the Figma/Excalidraw
+    // idiom). An in-progress gesture, wall/door trace, placement, or open variant
+    // dropdown consumes Escape through its own handler, so the tool only clears
+    // when the editor is otherwise idle — one press, one effect.
+    if (selection.size || cameraSelected) {
+      clearSelection();
+      render();
+    } else if (!isSelectTool() && !pointerGestureInFlight() && !wallDraw && !doorDraw && !openToolMenu) {
+      setActiveTool('select');
+    }
   }
 });
 
