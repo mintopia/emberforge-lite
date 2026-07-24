@@ -993,6 +993,98 @@ body {
   background: var(--border);
 }
 
+/* A variant-dropdown tool-button (issue #97, ADR-0020): the family's current
+   variant as the main button, a slim caret that opens the dropdown, and the
+   anchored menu. The main + caret read as one split control — the seam between
+   them is squared off, their outer corners rounded. */
+.tool-family {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+.tool-family .tool-family-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.toolbar-dock .tool-caret {
+  width: 16px;
+  min-width: 16px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  /* Sit flush against the main button — a 1px seam keeps the two halves legible
+     without a full gap opening between them. */
+  margin-left: 1px;
+}
+.toolbar-dock .tool-caret .tool-icon svg {
+  width: 11px;
+  height: 11px;
+}
+/* When the family is active or its menu is open, tint the caret to match the lit
+   main button so the split control reads as one unit. */
+.tool-family:has(.tool-family-main.is-on) .tool-caret,
+.toolbar-dock .tool-caret.is-open {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+  border-color: var(--ember-dim);
+}
+
+/* The dropdown the caret opens: a vertical list of the family's variants,
+   anchored under the split button. Mirrors the swatch popover's surface. */
+.tool-menu {
+  position: absolute;
+  top: calc(100% + var(--sp-1));
+  left: 0;
+  z-index: var(--z-dropdown);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 152px;
+  padding: var(--sp-1);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-2);
+}
+.tool-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+.tool-menu-item .tool-icon {
+  display: inline-flex;
+  line-height: 1;
+}
+.tool-menu-item .tool-icon svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+.tool-menu-item:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+.tool-menu-item.is-on {
+  color: var(--ember-bright);
+  background: var(--ember-tint);
+}
+.tool-menu-item:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
 /* The Presented Scene shows whole and undistorted; the DM frames a 16:9 Camera
    over it (the frame the Viewer crops to). */
 .stage-scene {
