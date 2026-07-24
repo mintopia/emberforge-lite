@@ -3327,6 +3327,44 @@ body.viewer {
   background: var(--live-tint);
 }
 
+/* Go-Live ignition — the forge catches.
+   The design system keeps motion for state and never decoration; going on air IS
+   the product's defining state change, so this one flourish is earned. A single
+   spark rings out from the badge the DM just pressed and cools from ember to azure
+   as it fades — the colour semantics themselves ("mine" ember → "live to players"
+   azure) played once, in the half-second the hand-off happens. It's an ephemeral,
+   fixed-position overlay (the ping / fog-cursor idiom) so the toolbar's per-render
+   rebuild can never replay or truncate it, and reduced motion skips it entirely —
+   the instant Off-air→Live swap already tells the story. */
+.ignition {
+  position: fixed;
+  z-index: var(--z-toast);
+  border-radius: var(--r-md);
+  border: 2px solid var(--ember-bright);
+  box-shadow: 0 0 10px 1px var(--ember-glow);
+  pointer-events: none;
+  opacity: 0;
+  animation: ignite 620ms var(--ease-out) forwards;
+}
+
+@keyframes ignite {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.82);
+    border-color: var(--ember-bright);
+    box-shadow: 0 0 10px 1px var(--ember-glow);
+  }
+  55% {
+    border-color: var(--ember);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.9);
+    border-color: var(--live);
+    box-shadow: 0 0 24px 7px oklch(0.78 0.125 225 / 0);
+  }
+}
+
 /* Status bar: cursor position (left) and zoom controls (right). */
 .statusbar {
   flex: 0 0 auto;

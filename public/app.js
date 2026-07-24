@@ -1348,6 +1348,7 @@ const RENDER_PHASES = [
   ['syncPingScene', syncPingScene],
   ['renderPresentStatus', renderPresentStatus],
   ['renderToolbar', renderToolbar],
+  ['renderGoLiveSpark', renderGoLiveSpark],
   ['renderStage', renderStage],
   ['renderInspector', renderInspector],
   ['renderLibrary', renderLibrary],
@@ -3529,6 +3530,39 @@ function renderToolbar() {
   toolbarEl.innerHTML = editing
     ? `${stageBadge(editing.scene)}<span class="tool-sep" aria-hidden="true"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
     : '';
+}
+
+// The forge catches: a one-shot ember→azure spark when a Scene goes on air. Going
+// live is the product's defining state change (this map is now in front of the
+// room), so it earns the one flourish the motion language otherwise reserves for
+// state. Fired only on the Off-air→Live transition of the Scene on the DM's own
+// stage — where the "Live" badge exists to ignite from — and never on a reload
+// that merely resumes an already-presented Scene. The spark is an ephemeral,
+// fixed-position overlay (the ping / fog-cursor idiom) so renderToolbar's per-frame
+// innerHTML rebuild can't replay or cut it short; reduced motion skips it and lets
+// the instant badge swap speak. Runs as a render phase right after renderToolbar,
+// so the freshly-built badge is in the DOM to measure.
+let sparkPrevPresented; // undefined until the first render seeds it (so boot never sparks)
+function renderGoLiveSpark() {
+  const now = state.presentedSceneId ?? null;
+  const prev = sparkPrevPresented;
+  sparkPrevPresented = now;
+  if (prev === undefined) return; // first render after boot: seed only
+  if (!now || now === prev) return; // only the moment a Scene enters Present
+  if (now !== editingSceneId) return; // only when the on-air Scene is the one on the stage
+  if (reducedMotion?.matches) return;
+  const badge = toolbarEl.querySelector('.stage-badge--live');
+  if (!badge) return;
+  const r = badge.getBoundingClientRect();
+  const spark = document.createElement('div');
+  spark.className = 'ignition';
+  spark.setAttribute('aria-hidden', 'true');
+  spark.style.left = `${r.left}px`;
+  spark.style.top = `${r.top}px`;
+  spark.style.width = `${r.width}px`;
+  spark.style.height = `${r.height}px`;
+  document.body.appendChild(spark);
+  spark.addEventListener('animationend', () => spark.remove(), { once: true });
 }
 
 // Switch the active tool. `focusTab` refocuses the newly-active toolbar button
