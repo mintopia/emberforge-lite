@@ -29,6 +29,8 @@ import {
   moveWallVertex,
   removeWallSegment,
   wallHitsRect,
+  traceRemoveLast,
+  splitTrace,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from '../public/wall.js';
@@ -591,4 +593,83 @@ test('nearestWallVertex picks the nearest inside the tolerance, ties keep the ol
   const tie = nearestWallVertex({ x: 102, y: 0 }, [a, b], 10);
   assert.equal(tie.id, 'a'); // dead heat (both 2 away) keeps the older wall
   assert.equal(nearestWallVertex({ x: 50, y: 50 }, [a, b], 10), null);
+});
+
+// --- in-progress trace: Backspace (ticket 95) --------------------------------
+
+test('traceRemoveLast drops the last vertex and its segment, keeping the pair aligned', () => {
+  const points = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }];
+  const segTypes = ['wall', 'door'];
+  const next = traceRemoveLast(points, segTypes);
+  assert.deepEqual(next.points, [{ x: 0, y: 0 }, { x: 10, y: 0 }]);
+  assert.deepEqual(next.segTypes, ['wall']); // one segment left for two points
+  // The source arrays are untouched — the helper is pure.
+  assert.equal(points.length, 3);
+  assert.equal(segTypes.length, 2);
+});
+
+test('traceRemoveLast walks a trace all the way back to empty, then no-ops', () => {
+  let t = { points: [{ x: 0, y: 0 }, { x: 10, y: 0 }], segTypes: ['wall'] };
+  t = traceRemoveLast(t.points, t.segTypes);
+  assert.deepEqual(t.points, [{ x: 0, y: 0 }]);
+  assert.deepEqual(t.segTypes, []);
+  t = traceRemoveLast(t.points, t.segTypes);
+  assert.deepEqual(t.points, []);
+  assert.deepEqual(t.segTypes, []);
+  // Backspace on an empty trace is a safe no-op.
+  assert.deepEqual(traceRemoveLast([], []), { points: [], segTypes: [] });
+  assert.deepEqual(traceRemoveLast(undefined, undefined), { points: [], segTypes: [] });
+});
+
+// --- in-progress trace: mixed Wall/Door commit (ticket 96) -------------------
+
+const A = { x: 0, y: 0 };
+const B = { x: 10, y: 0 };
+const C = { x: 20, y: 0 };
+const D = { x: 30, y: 0 };
+
+test('an open mixed trace splits into wall chains and single-segment doors', () => {
+  const parts = splitTrace([A, B, C, D], ['wall', 'door', 'wall'], false);
+  assert.deepEqual(parts, [
+    { type: 'wall', points: [A, B], closed: false },
+    { type: 'door', points: [B, C], closed: false },
+    { type: 'wall', points: [C, D], closed: false },
+  ]);
+});
+
+test('consecutive wall segments coalesce into one chain; each door stands alone', () => {
+  const parts = splitTrace([A, B, C, D], ['wall', 'wall', 'door'], false);
+  assert.deepEqual(parts, [
+    { type: 'wall', points: [A, B, C], closed: false },
+    { type: 'door', points: [C, D], closed: false },
+  ]);
+});
+
+test('an all-door trace commits one Door per segment, no walls', () => {
+  const parts = splitTrace([A, B, C], ['door', 'door'], false);
+  assert.deepEqual(parts, [
+    { type: 'door', points: [A, B], closed: false },
+    { type: 'door', points: [B, C], closed: false },
+  ]);
+});
+
+test('a closed mixed loop joins the wraparound wall run and never emits a closed Wall', () => {
+  // Square A→B→C→D→A with the C→D leg a door and the rest walls (segTypes carry
+  // the closing D→A segment as the 4th entry).
+  const parts = splitTrace([A, B, C, D], ['wall', 'wall', 'door', 'wall'], true);
+  // The D→A run and the A→B→C run share the start point A and join into one
+  // open Wall; the door bridges C→D. No part is closed.
+  assert.deepEqual(parts, [
+    { type: 'wall', points: [D, A, B, C], closed: false },
+    { type: 'door', points: [C, D], closed: false },
+  ]);
+  assert.ok(parts.every((p) => p.closed === false));
+});
+
+test('a closed loop with a door on the opening segment leaves the wall run open', () => {
+  const parts = splitTrace([A, B, C, D], ['door', 'wall', 'wall', 'wall'], true);
+  assert.deepEqual(parts, [
+    { type: 'door', points: [A, B], closed: false },
+    { type: 'wall', points: [B, C, D, A], closed: false },
+  ]);
 });

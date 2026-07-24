@@ -54,6 +54,8 @@ import {
   removeWallVertex,
   moveWallVertex,
   removeWallSegment,
+  traceRemoveLast,
+  splitTrace,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from './wall.js';
@@ -1742,10 +1744,20 @@ function wallPreviewContent(bg) {
   let path = '';
   let dots = '';
   if (d) {
-    // The rubber band runs to the resolved cursor point — when the hover snaps
-    // to the chain's own start, the band IS the closing run.
-    const pts = h ? [...d.points, h.p] : d.points;
-    if (pts.length > 1) path = `<path d="M ${pts.map((p) => `${p.x} ${p.y}`).join(' L ')}" />`;
+    // Each placed segment paints in its own type — walls in the wall hue, doors
+    // in door amber (the `is-door` class) — so an interleaved trace reads
+    // honestly as you lay it down (ticket 96). The live rubber band to the
+    // cursor takes the current mode; when the hover snaps to the chain's own
+    // start, that band IS the closing run.
+    const segs = [];
+    for (let i = 1; i < d.points.length; i++) {
+      segs.push({ a: d.points[i - 1], b: d.points[i], door: d.segTypes[i - 1] === 'door' });
+    }
+    if (h) segs.push({ a: d.points.at(-1), b: h.p, door: d.mode === 'door' });
+    path = segs
+      .filter((s) => s.a && s.b)
+      .map((s) => `<path class="${s.door ? 'is-door' : ''}" d="M ${s.a.x} ${s.a.y} L ${s.b.x} ${s.b.y}" />`)
+      .join('');
     dots = d.points
       .map(
         (p, i) =>
@@ -2534,7 +2546,7 @@ function wallBody(scene) {
       <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? `Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Placing corners, ${gridSnapHint()}. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.`
+          ? `Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Backspace</b> undoes the last corner; <b>Esc</b> cancels. Press <b>E</b> mid-trace to lay Doors, <b>W</b> to go back to Walls — one trace can mix both. Placing corners, ${gridSnapHint()}. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.`
           : 'Add a background first — walls are traced on the map.'
       }</p>
     </div>`;
@@ -3640,6 +3652,14 @@ window.addEventListener('keydown', (e) => {
   const tool = TOOL_KEYS.get(e.key.toLowerCase());
   if (!tool || !editingSceneId) return;
   e.preventDefault();
+  // Mid-trace, the Wall and Door hotkeys switch the type of the next segment
+  // rather than the tool — one continuous trace interleaves walls and doors
+  // (ticket 96), and a type switch never ends the trace.
+  if (wallDraw && isWallTool() && (tool === 'wall' || tool === 'door')) {
+    wallDraw.mode = tool; // the guard already narrowed it to 'wall' | 'door'
+    paintWallPreview();
+    return;
+  }
   setActiveTool(tool);
 });
 
@@ -8531,7 +8551,10 @@ function enableReorder(container, itemSelector, idAttr, onDrop, companions = nul
 // then any wall vertex (a weld — exact shared coordinates, separate Objects,
 // ticket 09), then the grid lattice when the gesture snaps (snap mode xor
 // Shift, ticket 01), then the raw point.
-let wallDraw = null; // { sceneId, points } while a chain is being traced
+let wallDraw = null; // { sceneId, points, mode, segTypes } while a chain is being traced
+// `mode` is the type ('wall'|'door') the next segment takes; the Wall/Door
+// hotkeys toggle it mid-trace so one path can interleave the two (ticket 96).
+// `segTypes[i]` is the type of the segment from points[i] to points[i+1].
 let wallHover = null; // { p, snap, closing } — the resolved cursor, for the preview
 
 const WALL_SNAP_PX = 10; // endpoint-snap reach in *screen* pixels, any zoom
@@ -8626,7 +8649,7 @@ stageEl.addEventListener('pointerdown', (e) => {
       renderStage();
       renderInspector();
     }
-    wallDraw = { sceneId: scene.id, points: [hit.p] };
+    wallDraw = { sceneId: scene.id, points: [hit.p], mode: 'wall', segTypes: [] };
   } else if (hit.closing) {
     finishWallDraw(true);
     return;
@@ -8637,7 +8660,10 @@ stageEl.addEventListener('pointerdown', (e) => {
     // and the second must not inject a near-duplicate vertex before the
     // dblclick below closes the loop.
     const dupTol = (4 * scene.background.w) / rect.width;
-    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) wallDraw.points.push({ ...hit.p });
+    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) {
+      wallDraw.points.push({ ...hit.p });
+      wallDraw.segTypes.push(wallDraw.mode); // the new segment takes the live type (ticket 96)
+    }
   }
   paintWallPreview();
 });
@@ -8670,7 +8696,8 @@ stageEl.addEventListener('dblclick', (e) => {
 });
 
 // Enter finishes the traced chain as an open run; Escape drops it without
-// committing. Ignored while typing, like the tool hotkeys.
+// committing; Backspace walks it back one vertex at a time (ticket 95).
+// Ignored while typing, like the tool hotkeys.
 window.addEventListener('keydown', (e) => {
   if (!wallDraw || !isWallTool()) return;
   const t = e.target;
@@ -8683,6 +8710,21 @@ window.addEventListener('keydown', (e) => {
     wallDraw = null;
     wallHover = null;
     render();
+  } else if (e.key === 'Backspace') {
+    // Remove the most recently placed vertex, leaving the rest of the trace
+    // intact; the last vertex removed drops the whole trace back to null (a
+    // further Backspace then no-ops, since this handler bails with no wallDraw).
+    e.preventDefault();
+    const next = traceRemoveLast(wallDraw.points, wallDraw.segTypes);
+    if (!next.points.length) {
+      wallDraw = null;
+      wallHover = null;
+      render();
+    } else {
+      wallDraw.points = next.points;
+      wallDraw.segTypes = next.segTypes;
+      paintWallPreview();
+    }
   }
 });
 
@@ -8704,7 +8746,20 @@ function finishWallDraw(closed) {
     render();
     return;
   }
-  if (closed) {
+  // A trace that interleaved Doors commits each run as its own Object (ticket
+  // 96): consecutive wall segments as Wall chains, each door segment as a Door.
+  // The closing segment (last point → first) takes the live mode. A pure-wall
+  // trace never enters here — it keeps the closed-loop and fuse paths below, so
+  // single-type drawing is unaffected.
+  if (d.segTypes.some((type) => type === 'door') || (closed && d.mode === 'door')) {
+    const segTypes = closed ? [...d.segTypes, d.mode] : d.segTypes;
+    // splitTrace already tags each part { type:'wall'|'door', points, closed },
+    // the object/add shape — a Door's stray closed:false is dropped at its
+    // normalize gate, so the part rides straight onto the socket.
+    for (const part of splitTrace(d.points, segTypes, closed)) {
+      sendObject({ type: 'object/add', object: part });
+    }
+  } else if (closed) {
     sendObject({ type: 'object/add', object: { type: 'wall', points: d.points, closed: true } });
   } else {
     const plan = fuseDraw(d.points, sceneObjects(scene));

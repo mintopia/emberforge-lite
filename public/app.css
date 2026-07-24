@@ -2666,6 +2666,13 @@ body.viewer {
   stroke-linecap: round;
 }
 
+/* A trace segment typed as a Door mid-draw (ticket 96): the same dashed draft,
+   re-inked in door amber so an interleaved Wall/Door trace reads its two kinds
+   apart as you lay it down. */
+.wall-draft path.is-door {
+  stroke: var(--door-bright);
+}
+
 /* Placed vertices: counter-scaled dots (the handle idiom). The start dot is
    larger — once the chain can legally close, it is the close-the-loop target. */
 .wall-draft-vertex {

@@ -325,6 +325,75 @@ export function fuseDraw(points, objects) {
   return { op: 'update', id: tailEnd.id, points: [...chain, ...startingAt(wallPoints(tailEnd), tailEnd.which).slice(1)], closed: false };
 }
 
+// --- in-progress trace (tickets 95 & 96) -------------------------------------
+//
+// The Wall tool traces a chain click by click. Each placed segment carries a
+// type — 'wall' or 'door' — toggled mid-trace by the Wall/Door hotkeys so one
+// continuous path can interleave the two (ticket 96). By convention
+// `segTypes[i]` is the type of the segment from `points[i]` to `points[i+1]`,
+// so an open trace of n points runs one segType behind at n−1; a closed trace
+// adds one more segment (the last point back to the first) and so carries an
+// n-th closing entry. Both helpers are pure (fresh arrays, no mutation) so the
+// Effect Region polygon tool can borrow the same idioms later.
+
+// Drop the most recently placed vertex from an in-progress trace — the
+// Backspace idiom (ticket 95), walking the trace back one point at a time. The
+// vertex and the segment that reached it fall together, keeping points and
+// segTypes paired. An already-empty trace stays empty: a safe no-op.
+export function traceRemoveLast(points, segTypes) {
+  const pts = Array.isArray(points) ? points.slice() : [];
+  const types = Array.isArray(segTypes) ? segTypes.slice() : [];
+  if (!pts.length) return { points: [], segTypes: [] };
+  pts.pop();
+  types.pop(); // the trailing segment goes with the point it reached
+  return { points: pts, segTypes: types };
+}
+
+// Split a finished mixed trace into the Objects it commits as (ticket 96):
+// runs of consecutive wall segments become open Wall chains, and every door
+// segment becomes its own two-point Door. A door breaks a wall run — and on a
+// closed trace a door breaks the ring, so a mixed loop yields only open wall
+// chains, never a closed Wall (the caller keeps the plain closed-loop and fuse
+// paths for a single-type trace, so that drawing is unaffected). Returns
+// { type: 'wall'|'door', points, closed:false } objects; each Door's two
+// points and each Wall run pass the store's normalize gate on commit.
+export function splitTrace(points, segTypes, closed) {
+  const pts = (Array.isArray(points) ? points : []).filter(isPoint);
+  const types = Array.isArray(segTypes) ? segTypes : [];
+  const n = pts.length;
+  const segCount = closed ? n : n - 1;
+  const out = [];
+  let run = [];
+  const flush = () => {
+    if (run.length >= WALL_MIN_OPEN) out.push({ type: 'wall', points: run, closed: false });
+    run = [];
+  };
+  for (let i = 0; i < segCount; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    if (types[i] === 'door') {
+      flush();
+      out.push({ type: 'door', points: [a, b], closed: false });
+    } else {
+      if (!run.length) run.push(a);
+      run.push(b);
+    }
+  }
+  flush();
+  // A closed trace whose first and last segments are both walls has one chain
+  // that passes through the start point — join the trailing run onto the
+  // leading one so it commits as a single Wall, not two that meet at a seam.
+  if (closed && segCount >= 2 && types[0] !== 'door' && types[segCount - 1] !== 'door' && out.length >= 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (first.type === 'wall' && last.type === 'wall') {
+      out.pop();
+      out[0] = { type: 'wall', points: [...last.points, ...first.points.slice(1)], closed: false };
+    }
+  }
+  return out;
+}
+
 // --- vertex editing (ticket 04) -----------------------------------------------
 //
 // The pure half of the Google Maps grips. Every editor returns a fresh
