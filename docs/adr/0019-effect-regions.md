@@ -73,3 +73,34 @@ snaps a move and 45°-snaps a rotation — falls back to the Overlay aspect-lock
 scale verbatim. So "reuses the Overlay resize/rotate paths verbatim" holds for the
 rotate path and the *locked* resize; the unlocked default is the one deliberate
 divergence, because the region isn't a photo.
+
+**Amendment (2026-07-24, #102) — the kind library expands cheaply, and the kind
+picker lives in the inspector.** A kind is a pure `*Field(effect, seconds)` in
+`effect.js` returning the shared `{ glowStops, glints, dust }` shape, painted by
+one glow + particle pass in `effect-canvas.js`. Kinds are declared in ONE registry,
+`EFFECT_KIND_SPECS` (`{ arcane: { label, color, field }, … }`): the published sets
+(`EFFECT_KINDS`, `EFFECT_ANIMATED_KINDS`, the labels and default colours) all
+derive from it, and `effectField` dispatches off its `field` (null = a still kind).
+So adding a kind is one registry entry plus writing its `*Field` — nothing in the
+model, the server, the renderer, or any per-kind switch. This landed four kinds:
+`arcane` (the flagship),
+`embers` (rising warm motes over a bloom, cooling as they climb — the sparks ride
+the `glints` slot, a dim bed the `dust` slot), `mist` (slow cool banks in the
+`dust` slot, no hot sparks), and `glow` (a **still** kind — absent from
+`EFFECT_ANIMATED_KINDS`, so it paints the placeholder glow with zero per-frame
+work, making that dormant path first-class). Each kind carries a signature colour
+(`EFFECT_KIND_DEFAULTS`); switching kind adopts it only when the region wears a
+kind default (`effectColorForKind`), so embers arrive warm and mist cool without
+ever clobbering a hand-picked hue — the Light-preset "matches" idiom.
+
+A region's kind is chosen from a **`<select>` in the Effect inspector** (the tool
+panel for the next-placed region, the selection panel for a picked one — the
+`applyEffectSetting` path colour/feather already ride), styled like the Light
+`animation` picker. This **deviates from ADR-0020's extension-surface note**, which
+anticipated kinds reusing the *toolbar* variant-dropdown alongside shapes. The
+inspector was chosen instead because kind is a per-region **property** (like
+colour or feather), not a placement **tool**: the toolbar family machinery
+activates tools (`data-tool-tab` → `setActiveTool`), which a kind is not, and a
+property picker belongs beside the region's other knobs where it retunes a picked
+region live. Shapes stay the Effect tool's toolbar variant-dropdown (they *are*
+tools); kinds are an inspector control. See ADR-0020's amendment.

@@ -262,7 +262,10 @@ test('an Effect Region round-trips through campaign export→import (pure data, 
   src.apply({
     type: 'object/add',
     id: 'id2',
-    object: { type: 'effect', kind: 'arcane', shape: { type: 'circle', x: 80, y: 90, r: 60 }, color: '#7c4dff', feather: 0.35 },
+    // A non-default kind (embers, #102) with a deliberately independent colour —
+    // so the round-trip proves `kind` is actually carried (not just defaulted to
+    // the flagship) and rides free of the colour.
+    object: { type: 'effect', kind: 'embers', shape: { type: 'circle', x: 80, y: 90, r: 60 }, color: '#7c4dff', feather: 0.35 },
   });
   const campaign = src.getState().campaigns[0];
 
@@ -281,7 +284,7 @@ test('an Effect Region round-trips through campaign export→import (pure data, 
   const state = dst.apply({ type: 'campaign/import', campaign: fresh });
   const landed = state.campaigns.at(-1).scenes[0].objects.find((o) => o.type === 'effect');
   assert.ok(landed, 'the Effect survived the round-trip');
-  assert.equal(landed.kind, 'arcane');
+  assert.equal(landed.kind, 'embers', 'the chosen kind survives export→import');
   assert.deepEqual(landed.shape, { type: 'circle', x: 80, y: 90, r: 60 });
   assert.equal(landed.color, '#7c4dff');
   assert.equal(landed.feather, 0.35);

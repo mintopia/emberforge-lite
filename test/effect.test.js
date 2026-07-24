@@ -15,6 +15,13 @@ import {
   effectGlowStops,
   effectAnimates,
   arcaneField,
+  embersField,
+  mistField,
+  effectField,
+  effectColorForKind,
+  EFFECT_KIND_SPECS,
+  EFFECT_KIND_DEFAULTS,
+  EFFECT_KIND_LABELS,
   effectBounds,
   effectPolygonBounds,
   effectPolygonFeatherPx,
@@ -52,7 +59,7 @@ test('junk input coerces to a sane default Effect (a zero-size arcane circle)', 
 
 test('the gate clamps and falls back field by field', () => {
   const e = normalizeEffect({
-    kind: 'embers', // not a published kind → default
+    kind: 'wildfire', // not a published kind → default
     shape: { type: 'circle', x: 'x', y: 40, r: -5 }, // junk x → 0, negative r → 0
     feather: 7, // clamps into 0..1
     color: 'violet', // not a 6-digit hex → default
@@ -92,10 +99,18 @@ test('an unknown or missing shape type falls back to a circle', () => {
 
 test('EFFECT_KINDS and EFFECT_SHAPE_TYPES are the published sets', () => {
   assert.ok(EFFECT_KINDS.includes('arcane'));
+  assert.ok(EFFECT_KINDS.includes('embers'), 'the second kind (#102)');
+  assert.ok(EFFECT_KINDS.includes('mist'));
+  assert.ok(EFFECT_KINDS.includes('glow'), 'a still kind exercises the static path');
   assert.ok(EFFECT_SHAPE_TYPES.includes('circle'));
   assert.ok(EFFECT_SHAPE_TYPES.includes('rect'));
   assert.ok(EFFECT_SHAPE_TYPES.includes('polygon'));
-  for (const k of EFFECT_KINDS) assert.equal(normalizeEffect({ kind: k }).kind, k);
+  for (const k of EFFECT_KINDS) assert.equal(normalizeEffect({ kind: k }).kind, k, `${k} survives the gate`);
+  // Every published kind names itself and owns a signature colour.
+  for (const k of EFFECT_KINDS) {
+    assert.equal(typeof EFFECT_KIND_LABELS[k], 'string', `${k} has a label`);
+    assert.match(EFFECT_KIND_DEFAULTS[k], /^#[0-9a-f]{6}$/, `${k} has a hex default colour`);
+  }
 });
 
 // --- polygon shape (#100) ----------------------------------------------------
@@ -384,6 +399,10 @@ test('the arcane kind animates; EFFECT_ANIMATED_KINDS is the published set', () 
   // Junk normalises to the flagship arcane, which animates.
   assert.equal(effectAnimates(null), true);
   assert.equal(effectAnimates({}), true);
+  // The second-and-later animated kinds shimmer too; the static `glow` does not.
+  assert.equal(effectAnimates({ kind: 'embers' }), true);
+  assert.equal(effectAnimates({ kind: 'mist' }), true);
+  assert.equal(effectAnimates({ kind: 'glow' }), false, 'a still kind costs zero per-frame work');
   // Every animated kind must be a published kind (so the renderer knows it).
   for (const k of EFFECT_ANIMATED_KINDS) assert.ok(EFFECT_KINDS.includes(k));
 });
@@ -478,4 +497,114 @@ test('feather pulls the edge in: a tighter feather dims particles nearer the rim
     return alpha;
   };
   assert.ok(rimAlpha(broad) < rimAlpha(crisp), 'a broad feather fades the rim glints');
+});
+
+// --- embersField (the second kind, ADR-0019 / #102) --------------------------
+
+const EMB = { id: 'fx-e1', kind: 'embers', shape: { type: 'circle', x: 0, y: 0, r: 100 }, feather: 0.3, color: '#ff7a1a', density: 0.5, speed: 0.5 };
+
+test('embersField returns a warm bloom plus rising sparks and an ember bed', () => {
+  const f = embersField(EMB, 0);
+  assert.ok(Array.isArray(f.glints) && f.glints.length > 0, 'rising sparks');
+  assert.ok(Array.isArray(f.dust) && f.dust.length > 0, 'a dim ember bed');
+  assert.equal(f.glowStops[0].at, 0);
+  assert.ok(f.glowStops[0].alpha > 0);
+  assert.equal(f.glowStops[f.glowStops.length - 1].alpha, 0, 'the warm bloom still fades to nothing at the rim');
+});
+
+test('ember particles sit in the unit disk with finite, in-range alphas', () => {
+  const f = embersField(EMB, 4.7);
+  for (const p of [...f.glints, ...f.dust]) {
+    assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y), 'finite position');
+    assert.ok(p.alpha >= 0 && p.alpha <= 1, 'alpha in range');
+    assert.ok(p.size > 0, 'a drawable size');
+    if (p.alpha > 0) assert.ok(Math.hypot(p.x, p.y) <= 1 + 1e-9, 'a lit ember sits in the disk');
+  }
+});
+
+test('density scales the ember counts; the counts are stable across time', () => {
+  const sparse = embersField({ ...EMB, density: 0 }, 0);
+  const dense = embersField({ ...EMB, density: 1 }, 0);
+  assert.ok(dense.glints.length > sparse.glints.length, 'denser ⇒ more sparks');
+  assert.ok(dense.dust.length > sparse.dust.length, 'denser ⇒ more bed');
+  assert.equal(embersField(EMB, 0).glints.length, embersField(EMB, 9).glints.length);
+  assert.equal(embersField(EMB, 0).dust.length, embersField(EMB, 9).dust.length);
+});
+
+test('embers rise as the clock advances (the sparks climb the screen)', () => {
+  const a = embersField(EMB, 0);
+  const b = embersField(EMB, 5);
+  const moved = a.glints.some((g, i) => Math.abs(g.y - b.glints[i].y) > 1e-6);
+  assert.ok(moved, 'sparks climb over time');
+});
+
+test('a null clock is the still ember field — the reduced-motion frame equals t=0', () => {
+  // AC3: reduced motion renders a static ember field, not a blank placeholder.
+  assert.deepEqual(embersField(EMB, null), embersField(EMB, 0));
+  const still = embersField(EMB, null);
+  assert.ok(still.glints.length > 0 && still.dust.length > 0, 'the still ember field has body');
+});
+
+test('embers are deterministic per id+time, and two ids differ (out of unison)', () => {
+  assert.deepEqual(embersField(EMB, 1.5), embersField(EMB, 1.5), 'same id+time ⇒ identical');
+  const other = embersField({ ...EMB, id: 'fx-e2' }, 1.5);
+  assert.ok(
+    embersField(EMB, 1.5).glints[0].x !== other.glints[0].x || embersField(EMB, 1.5).glints[0].y !== other.glints[0].y,
+    'a different region drifts out of step',
+  );
+});
+
+// --- mistField (a cool third kind) -------------------------------------------
+
+const MST = { id: 'fx-m1', kind: 'mist', shape: { type: 'circle', x: 0, y: 0, r: 100 }, feather: 0.3, color: '#9fb8c9', density: 0.5, speed: 0.5 };
+
+test('mistField is soft banks in the dust slot with no hot sparks', () => {
+  const f = mistField(MST, 2.2);
+  assert.deepEqual(f.glints, [], 'mist has no bright sparks');
+  assert.ok(f.dust.length > 0, 'drifting banks');
+  for (const p of f.dust) {
+    assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y) && p.size > 0);
+    assert.ok(p.alpha >= 0 && p.alpha <= 1);
+    if (p.alpha > 0) assert.ok(Math.hypot(p.x, p.y) <= 1 + 1e-9, 'a lit bank sits in the disk');
+  }
+  assert.deepEqual(mistField(MST, null), mistField(MST, 0), 'reduced motion freezes the bank');
+});
+
+// --- effectField dispatcher --------------------------------------------------
+
+test('effectField dispatches by kind, and returns null for a static kind', () => {
+  assert.deepEqual(effectField(EMB, 3), embersField(EMB, 3), 'embers → embersField');
+  assert.deepEqual(effectField(MST, 3), mistField(MST, 3), 'mist → mistField');
+  assert.deepEqual(effectField(ARC, 3), arcaneField(ARC, 3), 'arcane → arcaneField');
+  assert.equal(effectField({ ...ARC, kind: 'glow' }, 3), null, 'a still kind has no per-frame field');
+});
+
+// --- effectColorForKind (the signature-colour adoption) ----------------------
+
+test('effectColorForKind adopts the new kind default only when wearing the current kind default', () => {
+  // A region still wearing its CURRENT kind's default warms/cools to the new one.
+  assert.equal(effectColorForKind(EFFECT_KIND_DEFAULTS.arcane, 'arcane', 'embers'), EFFECT_KIND_DEFAULTS.embers);
+  assert.equal(effectColorForKind(EFFECT_KIND_DEFAULTS.embers, 'embers', 'mist'), EFFECT_KIND_DEFAULTS.mist);
+  // A hand-picked colour is never overwritten.
+  assert.equal(effectColorForKind('#123456', 'arcane', 'embers'), '#123456');
+  // A colour that equals a *different* kind's default is still the DM's choice —
+  // amber on an arcane region (arcane's default is violet) survives the switch.
+  assert.equal(
+    effectColorForKind(EFFECT_KIND_DEFAULTS.embers, 'arcane', 'mist'),
+    EFFECT_KIND_DEFAULTS.embers,
+    'amber is not arcane\'s default, so it is a hand-picked hue and survives',
+  );
+  // Uppercase normalises before the match (the gate's hex rule).
+  assert.equal(effectColorForKind(EFFECT_KIND_DEFAULTS.arcane.toUpperCase(), 'arcane', 'mist'), EFFECT_KIND_DEFAULTS.mist);
+});
+
+test('EFFECT_KIND_SPECS is the single source; the published sets derive from it', () => {
+  // Every published kind is a spec key; labels and colours mirror the spec.
+  assert.deepEqual(EFFECT_KINDS, Object.keys(EFFECT_KIND_SPECS));
+  for (const k of EFFECT_KINDS) {
+    assert.equal(EFFECT_KIND_LABELS[k], EFFECT_KIND_SPECS[k].label);
+    assert.equal(EFFECT_KIND_DEFAULTS[k], EFFECT_KIND_SPECS[k].color);
+    // Animated iff the spec names a field; the dispatcher agrees.
+    assert.equal(EFFECT_ANIMATED_KINDS.includes(k), Boolean(EFFECT_KIND_SPECS[k].field), `${k} animated ⇔ has a field`);
+  }
 });

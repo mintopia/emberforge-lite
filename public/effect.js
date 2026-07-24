@@ -27,15 +27,34 @@
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
-// The published effect varieties. `arcane` is the flagship — a slow shimmer of
-// orbiting glints, a faint runic glow and drifting arcane dust (arcaneField,
-// below). Further kinds (embers, mist, …) ride the same rails without touching
-// the model.
-export const EFFECT_KINDS = ['arcane'];
-// The kinds that shimmer on a clock, so the render loops know when to run one
-// (effectAnimates) and when a Scene costs zero per-frame work. A still kind
-// (none yet) would simply be absent here and paint its placeholder glow.
-export const EFFECT_ANIMATED_KINDS = ['arcane'];
+// The effect kind registry — the ONE place a variety is declared. Each entry
+// carries its human `label` (the inspector's kind picker), its signature `color`
+// (the wash a fresh region of that kind wants), and its animated `field` — a pure
+// `*Field(effect, seconds)` returning the shared `{ glowStops, glints, dust }`
+// shape, or `null` for a still kind that paints only the placeholder glow. The
+// published sets below all derive from this, and effectField dispatches off it,
+// so adding a kind is this one entry plus writing its `*Field` — nothing in the
+// model, the server, or the renderer (the effect library expands cheaply — #102).
+// The `field` references are hoisted function declarations defined later in this
+// module. `arcane` is the flagship (orbiting glints, a runic glow, drifting dust);
+// `embers` rising warm motes over a bloom (#102); `mist` a slow cool haze; `glow`
+// a still, steady wash — the placeholder glow made a first-class kind.
+export const EFFECT_KIND_SPECS = {
+  arcane: { label: 'Arcane', color: '#7c4dff', field: arcaneField }, // an arcane violet
+  embers: { label: 'Embers', color: '#ff7a1a', field: embersField }, // ember amber
+  mist: { label: 'Mist', color: '#9fb8c9', field: mistField }, // a cool blue-grey
+  glow: { label: 'Glow', color: '#ffd27a', field: null }, // a soft gold, still
+};
+
+// The published kind set (validation, the picker) and its derived views — all one
+// source of truth (EFFECT_KIND_SPECS). EFFECT_ANIMATED_KINDS is the kinds that
+// shimmer on a clock (a `field`), so the render loops know when to run one
+// (effectAnimates) and when a Scene costs zero per-frame work; a still kind is
+// simply absent from it and paints its placeholder glow.
+export const EFFECT_KINDS = Object.keys(EFFECT_KIND_SPECS);
+export const EFFECT_ANIMATED_KINDS = EFFECT_KINDS.filter((k) => EFFECT_KIND_SPECS[k].field);
+export const EFFECT_KIND_LABELS = Object.fromEntries(EFFECT_KINDS.map((k) => [k, EFFECT_KIND_SPECS[k].label]));
+
 // The shape varieties. Circle, rect and polygon are all wired: a circle
 // (`x,y,r`), a rect (`x,y,w,h,rotation`, the Overlay placement idiom — #101),
 // and a freeform polygon (a Scene-Space point chain — #100).
@@ -47,7 +66,13 @@ export const EFFECT_SHAPE_TYPES = ['circle', 'rect', 'polygon'];
 export const POLYGON_MIN_POINTS = 3;
 
 export const DEFAULT_EFFECT_KIND = 'arcane';
-export const DEFAULT_EFFECT_COLOR = '#7c4dff'; // an arcane violet
+// Each kind's signature colour, derived from the registry — the wash a fresh
+// region of that kind wants. Adopted on a kind switch only when the region wears
+// its current kind's default (effectColorForKind), so embers arrive warm and
+// mist cool without ever overriding a hand-picked hue. The flagship's colour is
+// also the model-wide fallback for a junk colour.
+export const EFFECT_KIND_DEFAULTS = Object.fromEntries(EFFECT_KINDS.map((k) => [k, EFFECT_KIND_SPECS[k].color]));
+export const DEFAULT_EFFECT_COLOR = EFFECT_KIND_DEFAULTS[DEFAULT_EFFECT_KIND];
 export const DEFAULT_EFFECT_FEATHER = 0.3; // a soft-edged region by default
 export const DEFAULT_EFFECT_DENSITY = 0.5;
 export const DEFAULT_EFFECT_SPEED = 0.5;
@@ -134,6 +159,20 @@ export function normalizeEffect(e) {
     density: unit(o.density, DEFAULT_EFFECT_DENSITY),
     speed: unit(o.speed, DEFAULT_EFFECT_SPEED),
   };
+}
+
+// The colour a region should take when its kind changes from `prevKind` to
+// `nextKind`: the new kind's signature colour IF the region still wears its
+// CURRENT kind's default (an un-recoloured region), else the DM's hand-picked
+// colour untouched. So switching to embers warms the wash and to mist cools it
+// out of the box, but a chosen hue is never overwritten — even one that happens
+// to equal a *different* kind's default (amber on an arcane region survives the
+// switch, because amber is not arcane's default). The Light-preset "matches"
+// idiom, made pure and testable.
+export function effectColorForKind(currentColor, prevKind, nextKind) {
+  const cur = hex(currentColor, DEFAULT_EFFECT_COLOR);
+  const wearsPrevDefault = cur === (EFFECT_KIND_DEFAULTS[prevKind] ?? DEFAULT_EFFECT_COLOR);
+  return wearsPrevDefault ? EFFECT_KIND_DEFAULTS[nextKind] ?? cur : cur;
 }
 
 // The characteristic Scene-Space size of an Effect's region — a circle's
@@ -450,8 +489,8 @@ const GLOW_BREATHE_RATE = 0.15; // the runic glow's slow swell
 
 // The one speed dial (0..1) scales every rate: 0 runs at a quarter of the base,
 // 1 at double — a sleepy ward to an eager rift. Mirrors light.js's `rate`: it
-// trusts an already-normalised speed (arcaneField's only caller passes e.speed),
-// so the two atmospheres share one felt sense of "speed".
+// trusts an already-normalised speed (every `*Field` passes e.speed), so all the
+// atmospheres — arcane, embers, mist — share one felt sense of "speed".
 function rate(speed, base) {
   return base * (0.25 + 1.75 * speed);
 }
@@ -570,4 +609,154 @@ export function arcaneField(effect, seconds) {
   }
 
   return { glowStops, glints, dust };
+}
+
+// --- ember drift (the second kind, ADR-0019 / #102) --------------------------
+//
+// The embers field: glowing motes rising through a gentle warm bloom — sparks
+// lifting off a fire, not orbiting glints. It rides the exact same rails as the
+// arcane shimmer (a pure function of the Effect and a time, unit-disk
+// coordinates, feather-folded alphas, still at `seconds` null for reduced
+// motion) and returns the same `{ glowStops, glints, dust }` shape, so the
+// renderer paints it with no new code — the whole point of the effect library
+// expanding cheaply. The motes climb (screen-up is toward −y), sway a little as
+// they rise, wrap from the top back to the bottom (a seamless updraft), and COOL
+// as they climb — brightest low where they are born, fading near the top — so
+// the field reads as embers, not a rising starfield. Bright sparks ride the
+// `glints` slot (painted additively → hot cores); a dim, slow ember bed rides
+// the `dust` slot for a warm underwash.
+
+// Spark and bed population sizes scale with density; sizes are fractions of the
+// region radius, alphas the base brightness. Slow, brooding rates like arcane.
+const EMBER_MIN = 6;
+const EMBER_MAX = 40;
+const EMBER_BED_MIN = 4;
+const EMBER_BED_MAX = 20;
+const EMBER_SIZE = 0.04;
+const EMBER_BED_SIZE = 0.05;
+const EMBER_ALPHA = 0.9;
+const EMBER_BED_ALPHA = 0.35;
+const EMBER_RISE_RATE = 0.12; // disk-fractions per second, times the mote's own climb
+const EMBER_SWAY_RATE = 0.5;
+const EMBER_TWINKLE_RATE = 0.5;
+
+// The vertical cool-off: a mote at the bottom of the disk (y = +1) burns full,
+// one at the top (y = −1) has all but died — (1 + y) / 2. Combined with the wrap,
+// a mote fades out as it reaches the top and is reborn (already dim) at the
+// bottom, so the loop never pops.
+function riseCool(y) {
+  return (1 + y) / 2;
+}
+
+// Evaluate the ember field at `seconds` on the local clock (null → the still
+// frame, t=0, a real reduced-motion visual). Pure in (effect, seconds), like
+// arcaneField.
+export function embersField(effect, seconds) {
+  const e = normalizeEffect(effect);
+  const t = Number.isFinite(seconds) ? seconds : 0;
+  const rand = seededRandom(e.id);
+
+  // The warm bloom: the feathered wash breathing gently, so the region glows
+  // rather than sitting inert. sin(0)=0 at the still frame — a calm mid-glow.
+  const breathe = 0.85 + 0.15 * Math.sin(TAU * rate(e.speed, GLOW_BREATHE_RATE) * t);
+  const glowStops = effectGlowStops(e).map((s) => ({ at: s.at, alpha: s.alpha * breathe }));
+
+  const glints = [];
+  const glintCount = countFor(e.density, EMBER_MIN, EMBER_MAX);
+  for (let i = 0; i < glintCount; i++) {
+    const x0 = rand() * 2 - 1;
+    const y0 = rand() * 2 - 1;
+    const climb = 0.6 + rand() * 0.8; // each spark rises at its own pace
+    const swayAmp = 0.04 + rand() * 0.08; // a gentle horizontal waver
+    const swayPhase = rand();
+    const swayRate = 0.5 + rand() * 0.8;
+    const twPhase = rand();
+    const twRate = 0.4 + rand() * 0.6;
+    const sizeBase = EMBER_SIZE * (0.7 + rand() * 0.7);
+    const y = wrapUnit(y0 - climb * rate(e.speed, EMBER_RISE_RATE) * t); // −y ⇒ up the screen
+    const x = x0 + swayAmp * Math.sin(TAU * (swayRate * rate(e.speed, EMBER_SWAY_RATE) * t + swayPhase));
+    const dist = Math.hypot(x, y);
+    const twinkle = 0.5 + 0.5 * Math.sin(TAU * (twRate * rate(e.speed, EMBER_TWINKLE_RATE) * t + twPhase));
+    // A spark swaying outside the disk is dark this frame (the wrap and the
+    // feather bring it home); otherwise it burns, cooling as it climbs.
+    const alpha = dist <= 1 ? EMBER_ALPHA * (0.3 + 0.7 * twinkle) * riseCool(y) * featherEnvelope(dist, e.feather) : 0;
+    glints.push({ x, y, size: sizeBase, alpha });
+  }
+
+  const dust = [];
+  const bedCount = countFor(e.density, EMBER_BED_MIN, EMBER_BED_MAX);
+  for (let i = 0; i < bedCount; i++) {
+    const x0 = rand() * 2 - 1;
+    const y0 = rand() * 2 - 1;
+    const climb = 0.2 + rand() * 0.4; // the bed rises slower than the sparks
+    const twPhase = rand();
+    const twRate = 0.2 + rand() * 0.3;
+    const sizeBase = EMBER_BED_SIZE * (0.7 + rand() * 0.6);
+    const y = wrapUnit(y0 - climb * rate(e.speed, EMBER_RISE_RATE) * t);
+    const dist = Math.hypot(x0, y);
+    const twinkle = 0.5 + 0.5 * Math.sin(TAU * (twRate * rate(e.speed, EMBER_TWINKLE_RATE) * t + twPhase));
+    const alpha = dist <= 1 ? EMBER_BED_ALPHA * (0.4 + 0.6 * twinkle) * riseCool(y) * featherEnvelope(dist, e.feather) : 0;
+    dust.push({ x: x0, y, size: sizeBase, alpha });
+  }
+
+  return { glowStops, glints, dust };
+}
+
+// --- mist drift (a cool third kind, ADR-0019) --------------------------------
+//
+// The mist field: slow, large, faint banks drifting sideways — a cool haze, the
+// counterpoint to the ember updraft. Same rails again (pure, unit-disk, still at
+// null). All motes ride the `dust` slot (no bright sparks — mist has no hot
+// cores), painted as big soft blobs at low alpha; `glints` is empty. The wash is
+// faint and even. Reduced motion freezes it to a still bank.
+const MIST_MIN = 5;
+const MIST_MAX = 22;
+const MIST_SIZE = 0.28; // large soft banks
+const MIST_ALPHA = 0.22; // faint
+const MIST_DRIFT_RATE = 0.03;
+
+export function mistField(effect, seconds) {
+  const e = normalizeEffect(effect);
+  const t = Number.isFinite(seconds) ? seconds : 0;
+  const rand = seededRandom(e.id);
+
+  // A faint, slow-breathing even wash — dimmer than the arcane/ember bloom.
+  const breathe = 0.9 + 0.1 * Math.sin(TAU * rate(e.speed, GLOW_BREATHE_RATE) * t);
+  const glowStops = effectGlowStops(e).map((s) => ({ at: s.at, alpha: s.alpha * breathe * 0.8 }));
+
+  const dust = [];
+  const count = countFor(e.density, MIST_MIN, MIST_MAX);
+  for (let i = 0; i < count; i++) {
+    const x0 = rand() * 2 - 1;
+    const y0 = rand() * 2 - 1;
+    const driftA = rand() * TAU;
+    const drift = 0.4 + rand() * 0.8;
+    const twPhase = rand();
+    const twRate = 0.15 + rand() * 0.25;
+    const sizeBase = MIST_SIZE * (0.7 + rand() * 0.7);
+    const adv = drift * rate(e.speed, MIST_DRIFT_RATE) * t;
+    // Drifts mostly sideways (the vertical component is halved) — banks rolling
+    // across the region, not billowing.
+    const x = wrapUnit(x0 + Math.cos(driftA) * adv);
+    const y = wrapUnit(y0 + Math.sin(driftA) * adv * 0.4);
+    const dist = Math.hypot(x, y);
+    const twinkle = 0.6 + 0.4 * Math.sin(TAU * (twRate * rate(e.speed, DUST_TWINKLE_RATE) * t + twPhase));
+    const alpha = dist <= 1 ? MIST_ALPHA * twinkle * featherEnvelope(dist, e.feather) : 0;
+    dust.push({ x, y, size: sizeBase, alpha });
+  }
+
+  return { glowStops, glints: [], dust };
+}
+
+// The animated field for an Effect at `seconds` on the local clock — the frame
+// the canvas paints, dispatched by `kind` off the registry. Returns the
+// `{ glowStops, glints, dust }` shape every animated kind shares, or null for a
+// still kind (`field: null`, e.g. `glow`), which paints its steady placeholder
+// glow instead (the renderer gates on effectAnimates first, so null is a
+// belt-and-braces guard). No per-kind switch to touch: a new kind's field is
+// wired the moment its EFFECT_KIND_SPECS entry names its `*Field`.
+export function effectField(effect, seconds) {
+  const e = normalizeEffect(effect);
+  const field = EFFECT_KIND_SPECS[e.kind]?.field;
+  return field ? field(e, seconds) : null;
 }

@@ -12,7 +12,18 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { normalizeEffect, effectAnimates, effectShows, effectBounds, translateEffectShape, resizeEffectRect, POLYGON_MIN_POINTS } from './effect.js';
+import {
+  normalizeEffect,
+  effectAnimates,
+  effectShows,
+  effectBounds,
+  translateEffectShape,
+  resizeEffectRect,
+  POLYGON_MIN_POINTS,
+  EFFECT_KINDS,
+  EFFECT_KIND_LABELS,
+  effectColorForKind,
+} from './effect.js';
 import { paintEffect } from './effect-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
@@ -4695,12 +4706,22 @@ function lightSelectionBody(scene) {
 // as feather (each patches its own 0..1 field), so a knob move both re-paints
 // the region live and persists on release.
 function effectFormatFields(e) {
+  const kindOpts = EFFECT_KINDS.map(
+    (k) => `<option value="${k}"${e.kind === k ? ' selected' : ''}>${EFFECT_KIND_LABELS[k] ?? k}</option>`,
+  ).join('');
+  // Density/Speed exist only for an animated kind (arcane/embers/mist); the
+  // static `glow` kind hides them — the panel re-renders on a kind change so they
+  // appear/disappear with it (the Light Speed-row idiom).
   const shimmer = effectAnimates(e)
     ? `${pxRange('effect-density', 'Density', 'density', Math.round(e.density * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
        ${pxRange('effect-speed', 'Speed', 'speed', Math.round(e.speed * 100), 0, 100, { attr: 'effect-range', unit: '%' })}`
     : '';
   return `
     <div class="field-group">
+      <label class="field field--row">
+        <span class="field-label">Kind</span>
+        <select class="num" data-effect-kind aria-label="Effect kind">${kindOpts}</select>
+      </label>
       ${swatchPicker('Colour', 'effect', e.color)}
       ${pxRange('effect-feather', 'Edge feather', 'feather', Math.round(e.feather * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
       ${shimmer}
@@ -5060,6 +5081,19 @@ inspectorEl.addEventListener('change', (e) => {
   if (erange) {
     applyEffectSetting({ [erange.dataset.effectRange]: Number(erange.value) / 100 });
     gridSliding = false;
+    return;
+  }
+  const ekind = e.target.closest('[data-effect-kind]');
+  if (ekind) {
+    // Switching kind updates the render and persists (the tool default, and a
+    // picked region live). It also adopts the new kind's signature colour when
+    // the region hasn't been hand-recoloured (effectColorForKind), so embers
+    // arrive warm without ever clobbering a chosen hue. The panel re-renders so
+    // the Density/Speed rows and the swatch follow the new kind.
+    const kind = ekind.value;
+    const cur = normalizeEffect(singleSelected()?.type === 'effect' ? singleSelected() : effectTool);
+    applyEffectSetting({ kind, color: effectColorForKind(cur.color, cur.kind, kind) });
+    renderInspector();
     return;
   }
   const range = e.target.closest('[data-light-range]');

@@ -2293,6 +2293,23 @@ test('object/update moves, resizes and retunes an Effect through the gate; a no-
   assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { feather: 1 } }), null);
 });
 
+test('an Effect is placed with a chosen kind, and object/update switches it (#102)', () => {
+  const store = storeWithBackground();
+  // A region placed with the embers kind persists it (the tool picks the kind).
+  const embers = objectsOf(addEffect(store, 'id2', { kind: 'embers' }))[0];
+  assert.equal(embers.kind, 'embers');
+
+  // Switching kind rides the same patch shape as colour/feather; a junk kind
+  // falls back through the gate to the flagship, never a shape the renderer
+  // can't paint.
+  const toMist = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'mist' } });
+  assert.equal(objectsOf(toMist)[0].kind, 'mist', 'the kind switch persists');
+  const toGlow = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'glow' } });
+  assert.equal(objectsOf(toGlow)[0].kind, 'glow', 'a static kind persists too');
+  const junk = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'wildfire' } });
+  assert.equal(objectsOf(junk)[0].kind, 'arcane', 'an unknown kind reverts to the flagship');
+});
+
 test('a polygon Effect persists, gates emptiness, and moves through the update gate (#100)', () => {
   const store = storeWithBackground();
   // A traced polygon lands as its own Object, born Shared like a circle Effect.
