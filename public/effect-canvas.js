@@ -7,11 +7,14 @@
 // <canvas>, and a Viewer path that encodes a data-URL <image> inside the shared
 // camera-cropped SVG (ADR-0019).
 //
-// This paints the flagship's arcane look: a faint runic glow, slowly orbiting
-// glints, and drifting arcane dust (effect.js arcaneField), driven by a local
-// `t` clock — DM and Viewer run the same rig on their own unsynced clocks
-// (ADR-0009). A `t` of null is the still field (the reduced-motion frame). A
-// still kind (none yet) falls through to its placeholder glow. Unlike a Light,
+// This paints whichever animated kind an Effect carries — arcane shimmer, ember
+// updraft, mist bank — from the field the pure core authors (effect.js
+// effectField, dispatched by `kind`): a breathing glow plus particle sets in
+// unit-disk coordinates, driven by a local `t` clock so DM and Viewer run the
+// same rig on their own unsynced clocks (ADR-0009). A `t` of null is the still
+// field (the reduced-motion frame). A still kind (`glow`) falls through to its
+// placeholder glow — no field, no per-frame work. One glow + particle pass
+// serves every animated kind, so the library expands in the core alone. Unlike a Light,
 // an Effect is NOT composited through the illumination buffer: it is a painted
 // layer with a live place in the Object stack, so each Effect owns its own
 // on-stage canvas at its z-slot (the layer(o) closure), and it renders at TRUE
@@ -23,7 +26,7 @@ import {
   effectShows,
   effectGlowStops,
   effectAnimates,
-  arcaneField,
+  effectField,
   effectPolygonBounds,
   effectPolygonFeatherPx,
   polygonInsideAlpha,
@@ -78,7 +81,7 @@ export function paintEffect(canvas, { effect, background, onViewer = false, t = 
   if (!(radius > 0)) return;
   const cx = x * sx;
   const cy = y * sy;
-  if (effectAnimates(e)) paintArcane(ctx, e, cx, cy, radius, t);
+  if (effectAnimates(e)) paintAnimated(ctx, e, cx, cy, radius, t);
   else paintGlow(ctx, e, cx, cy, radius);
 }
 
@@ -111,7 +114,7 @@ function paintRect(ctx, e, buf, sx, sy, t) {
 // double-dim it. Both edge shapes are identical here; only the mask differs.
 function paintFeatheredRegion(ctx, e, sx, sy, t, b, mask) {
   const c = hexToRgb(e.color);
-  const field = effectAnimates(e) ? arcaneField({ ...e, feather: 0 }, t) : null;
+  const field = effectAnimates(e) ? effectField({ ...e, feather: 0 }, t) : null;
   // The breathing swell rides the runic glow's centre alpha; a still kind is the
   // flat placeholder wash.
   const washAlpha = field ? field.glowStops[0].alpha : effectGlowStops(e)[0].alpha;
@@ -227,15 +230,17 @@ function paintGlow(ctx, e, cx, cy, radius) {
   ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
 }
 
-// The arcane shimmer: the breathing runic glow first (the underwash), then the
-// dust and glints painted additively on top so overlaps sum toward a hot white
-// sparkle — the field the core authored (arcaneField), mapped from unit-disk
-// coordinates onto the buffer by the region radius. The particles blit a warm,
-// pre-tinted soft-dot sprite rather than minting a gradient each — a dense field
-// is dozens of motes a frame at up to 60fps, and per-particle gradients would be
-// pure GC churn (the light-canvas scratch rationale).
-function paintArcane(ctx, e, cx, cy, radius, t) {
-  const field = arcaneField(e, t);
+// An animated kind's circle paint: the breathing glow first (the underwash),
+// then the dust and glints painted additively on top so overlaps sum toward a
+// hot core — the field the core authored (effectField, dispatched by kind:
+// arcane shimmer, ember updraft, mist bank), mapped from unit-disk coordinates
+// onto the buffer by the region radius. The particles blit a warm, pre-tinted
+// soft-dot sprite rather than minting a gradient each — a dense field is dozens
+// of motes a frame at up to 60fps, and per-particle gradients would be pure GC
+// churn (the light-canvas scratch rationale). Kind-agnostic: every animated kind
+// shares this one pass, so a new kind is a core `*Field`, nothing here.
+function paintAnimated(ctx, e, cx, cy, radius, t) {
+  const field = effectField(e, t);
   const c = hexToRgb(e.color);
   // Runic glow underwash.
   const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);

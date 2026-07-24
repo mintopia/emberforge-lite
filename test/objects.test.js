@@ -365,7 +365,7 @@ test('an effect Object carries the Shared axis and its atmosphere slice (ADR-001
   });
   // Junk geometry falls back field by field through the Effect core, and an
   // unknown shape coerces to a circle (circle/rect/polygon are the wired shapes).
-  const junk = normalizeObject({ type: 'effect', kind: 'embers', shape: { type: 'sphere' }, color: 'violet' });
+  const junk = normalizeObject({ type: 'effect', kind: 'wildfire', shape: { type: 'sphere' }, color: 'violet' });
   assert.equal(junk.kind, 'arcane');
   assert.equal(junk.shape.type, 'circle');
   assert.equal(junk.color, '#7c4dff');

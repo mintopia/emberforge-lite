@@ -41,7 +41,18 @@ rather than through the un-importable browser entry.
 **Extension surface.** A group becomes a family purely by declaration: adding its
 id (with a display label) to the `TOOL_FAMILIES` map in app.js collapses it in
 the bar; nothing else changes. Effect Regions (ADR-0019) reuse this verbatim for
-their **shapes** (polygon / rect / circle) and **kinds** — the reason this pattern
-was built as a general control rather than baked into Measurement. A future
-reader wondering why Measurement is one button, or where the next family's
-dropdown comes from, should find the answer here.
+their **shapes** (polygon / rect / circle) — the reason this pattern was built as
+a general control rather than baked into Measurement. A future reader wondering
+why Measurement is one button, or where the next family's dropdown comes from,
+should find the answer here.
+
+**Amendment (2026-07-24, #102) — kinds are NOT a variant-dropdown.** This ADR
+originally anticipated Effect **kinds** (arcane / embers / …) also reusing the
+variant-dropdown alongside shapes. They do not. A variant-dropdown is a
+**tool-picker** — each item is a tool that `setActiveTool` activates
+(`data-tool-tab`) — and a shape *is* a placement tool, but a kind is a per-region
+**property** like colour or feather. So kinds are surfaced as a `<select>` in the
+Effect **inspector** (ADR-0019's #102 amendment), retuning the next-placed and the
+picked region live, while **shapes** remain the Effect tool's variant-dropdown.
+The dropdown pattern stays shape-only; the general control was still worth
+building for Measurement + Effect shapes.
