@@ -15,7 +15,7 @@
 // Export/Import stay identical by construction. The "nothing open to export"
 // fallback below still applies — it fires before any dialog, when no campaign is open.
 
-import { Menu, dialog, app, shell } from 'electron';
+import { Menu, dialog, app, shell, ipcMain } from 'electron';
 
 import { buildMenuTemplate } from './menu.js';
 import { pushRecent, prunedRecents } from './recents.js';
@@ -25,6 +25,17 @@ import { parseHash, formatHash } from '../public/hashRoute.js';
 import { checkForUpdate } from './updates.js';
 
 const RECENTS_KEY = 'recentCampaigns';
+
+// The renderer → main channel carrying the top of the DM window's Undo History
+// (#103, ADR-0021). Kept in lock-step with the same name in electron/preload.js,
+// which runs sandboxed and can't import this module.
+const IPC_EDIT_MENU_STATE = 'menu:editState';
+const EMPTY_EDIT_STATE = Object.freeze({
+  canUndo: false,
+  canRedo: false,
+  undoLabel: null,
+  redoLabel: null,
+});
 
 // Click the DM app's New Campaign header control from the main process. The web
 // client owns the flow (the prompt, the sync message); the menu just triggers
@@ -146,6 +157,17 @@ export function installAppMenu({ dmWindow, store, subscribeCommit, settings, vie
     closeCampaign: () => {
       dmWindow.webContents.executeJavaScript(`window.emberforgeCloseCampaign?.();`, true);
     },
+    // Step the edited Scene's Undo History (#103, ADR-0021). Renderer-owned, the
+    // closeCampaign shape: the stack is DM-View-local, so the menu asks the DM
+    // window to step and the window pushes the new labels back over the bridge.
+    // The in-page keydown dispatcher owns the actual shortcut (the menu items
+    // display it with registerAccelerator: false), so these fire on a click only.
+    undo: () => {
+      dmWindow.webContents.executeJavaScript(`window.emberforgeUndo?.();`, true);
+    },
+    redo: () => {
+      dmWindow.webContents.executeJavaScript(`window.emberforgeRedo?.();`, true);
+    },
     about: () => {
       dialog.showMessageBox(dmWindow, {
         type: 'info',
@@ -204,6 +226,11 @@ export function installAppMenu({ dmWindow, store, subscribeCommit, settings, vie
     },
   };
 
+  // The Edit menu's Undo/Redo half — labels and availability — as last pushed by
+  // the DM window. It is renderer state, not Store state: the Undo History is
+  // DM-View-local (ADR-0021), so nothing in the main process can derive it.
+  let editState = EMPTY_EDIT_STATE;
+
   function rebuild() {
     const campaigns = store.getState().campaigns;
     // Prune against the live Store on every rebuild so a deleted/replaced
@@ -215,6 +242,7 @@ export function installAppMenu({ dmWindow, store, subscribeCommit, settings, vie
       platform: process.platform,
       recentCampaigns: recents,
       openCampaignList,
+      editState,
       commands,
     });
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -245,6 +273,18 @@ export function installAppMenu({ dmWindow, store, subscribeCommit, settings, vie
     const next = pushRecent(settings.get(RECENTS_KEY, []), { id: parsed.campaignId, name });
     settings.set(RECENTS_KEY, next);
     rebuild(); // reflect the new front-of-list entry immediately
+  });
+
+  // The DM window pushes the top of its Undo History whenever it changes — an
+  // edit, an undo, a redo, a Scene switch. The renderer already dedupes on a
+  // signature of exactly this payload (public/app.js pushEditMenuState), so every
+  // message that arrives is a real change and rebuilding here is not per-frame.
+  // Only the DM window drives the menu; a message from any other webContents (the
+  // Viewer) is ignored.
+  ipcMain.on(IPC_EDIT_MENU_STATE, (event, next) => {
+    if (event.sender !== dmWindow.webContents) return;
+    editState = { ...EMPTY_EDIT_STATE, ...(next ?? {}) };
+    rebuild();
   });
 
   rebuild();

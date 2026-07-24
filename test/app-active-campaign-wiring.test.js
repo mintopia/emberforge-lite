@@ -15,6 +15,11 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../public/app.js', import.meta.url)), 'utf8');
 
+// The whole `onState(next)` handler of the sync callbacks, bounded by the next
+// callback rather than a character count — the handler grows as new per-snapshot
+// work joins it, and a fixed window would silently slide off the end.
+const onStateBody = src.slice(src.indexOf('onState(next)'), src.indexOf('onStatus(link)'));
+
 test('app.js imports the pure reconcile/boot core', () => {
   assert.match(src, /import\s*\{[\s\S]*resolveActive[\s\S]*reconcileActive[\s\S]*\}\s*from\s*'\.\/activeCampaignState\.js'/);
 });
@@ -101,8 +106,7 @@ test('the pending present-stop re-asserts on snapshot and reconnect, and clears 
   assert.match(body, /pendingStopApplies\(/);
   assert.match(body, /pendingPresentStop\s*=\s*null/, 'clears the pending stop when it no longer applies');
   // Wired to both the state snapshot and the reconnect edge.
-  const onState = src.slice(src.indexOf('onState(next)'), src.indexOf('onState(next)') + 700);
-  assert.match(onState, /reassertPendingPresentStop\(\)/);
+  assert.match(onStateBody, /reassertPendingPresentStop\(\)/);
   const onStatus = src.slice(src.indexOf('onStatus(link)'), src.indexOf('onStatus(link)') + 1000);
   assert.match(onStatus, /reassertPendingPresentStop\(\)/);
 });
@@ -159,8 +163,7 @@ test('a pending activation resolves on the snapshot that includes it, exactly on
   assert.match(body, /activationForTarget\(/);
   assert.match(body, /pendingActivationCampaignId\s*=\s*null/, 'clears the pending id before activating');
   assert.match(body, /activateCampaign\(/);
-  const onState = src.slice(src.indexOf('onState(next)'), src.indexOf('onState(next)') + 900);
-  assert.match(onState, /resolvePendingActivation\(\)/, 'onState resolves any pending activation');
+  assert.match(onStateBody, /resolvePendingActivation\(\)/, 'onState resolves any pending activation');
 });
 
 test('campaign/create-rejected clears the pending activation and shows the OK-only modal', () => {

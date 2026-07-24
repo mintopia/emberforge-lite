@@ -15,6 +15,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 // as a dead Export/Import in the desktop build.)
 const IPC_SAVE_EXPORT = 'dialogs:saveCampaignExport';
 const IPC_PICK_IMPORT = 'dialogs:pickCampaignImportFile';
+// …and with electron/app-menu.js, for the Edit menu's Undo/Redo state.
+const IPC_EDIT_MENU_STATE = 'menu:editState';
 
 contextBridge.exposeInMainWorld('emberforge', {
   // Marks the page as running inside the desktop shell (vs. a plain browser
@@ -35,4 +37,11 @@ contextBridge.exposeInMainWorld('emberforge', {
   // (Keep Both / Replace) → commit flow. Resolves { canceled: true } if the DM
   // backs out, or { name, data } where `data` is the archive as a base64 string.
   pickCampaignImportFile: () => ipcRenderer.invoke(IPC_PICK_IMPORT),
+
+  // The Edit menu's Undo / Redo (#103, ADR-0021). The Undo History is
+  // DM-View-local, so the native menu can't read it — the renderer pushes the top
+  // of each stack ({ canUndo, canRedo, undoLabel, redoLabel }) and the main
+  // process relabels and greys the two items. Fire-and-forget: the menu is a
+  // mirror of the DM View's state, and nothing is ever read back.
+  setEditMenuState: (state) => ipcRenderer.send(IPC_EDIT_MENU_STATE, state),
 });

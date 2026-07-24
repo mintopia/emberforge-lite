@@ -1,0 +1,82 @@
+# Scene-scoped Undo/Redo is a client-side stack that replays messages
+
+EmberForge gains Undo/Redo (standard hotkeys plus an **Edit** entry in the
+application menu, not the toolbar). It is scoped to **the Scene being edited** —
+"the map is the document" — and generalizes the pre-existing per-stroke Fog undo
+into one mechanism, folding Fog into a single interleaved per-Scene timeline that
+also, for the first time, gives Fog a Redo.
+
+**Where it lives and how it applies.** The undo history is **DM-View-local**, the
+same class of state as `editingSceneId` / `activeCampaignId` (ADR-0012): a
+per-Scene stack held in the DM window, in memory only. It is **not** server state
+and the reducer in `server/store.js` stays pure and history-free. Each entry
+stores an inverse message (undo) and a forward message (redo) built from the
+**existing message vocabulary** — undoing a move is another `object/move`, undoing
+a delete is `object/add`, undoing a grid change is `scene/set-grid` with the old
+value, undoing a Fog stroke is a mask PUT. Undo/Redo therefore just `sync.send`
+an ordinary message: the server applies it, bumps `rev`, and broadcasts, so the
+change reaches the Viewer for free with **no new server contract**. One continuous
+gesture or editing interaction is one step (a whole drag, one Fog stroke, one
+slider adjustment, one focus→blur text edit); a new edit clears the redo stack;
+the stack is capped per Scene.
+
+The rejected alternative was a **server-side snapshot stack** driven by new
+`undo`/`redo` messages. It would give a single authoritative history across
+windows and could survive reload, but it turns the pure, history-free reducer
+stateful, departs from the established server seam, and is heavier (a full Scene
+snapshot per step). For a single-DM, single-machine app (ADR-0001) the client
+stack is the better fit, and it matches how Fog undo already worked. The cost we
+accept: the client stack is only valid while this window is the sole author of the
+edited Scene, so it is invalidated when the Scene is deleted, reimported, or
+changed by another window — the same spirit as Fog undo clearing on Scene change.
+
+**Scope boundaries (the no-s are the point).**
+
+- **In:** Object add / remove / move / resize / rotate / update / reorder / group /
+  ungroup / paste and the Visible / Shared / Locked axes; `scene/set-grid`,
+  `set-lighting`, `set-player-vision`; Fog strokes.
+- **Out — Camera** (pan / zoom / 90° rotate / lock). The Camera moves constantly
+  mid-session to frame the action; if every gesture were an undo step, Cmd-Z would
+  bury the high-value content undo (an over-revealed Fog patch you cannot easily
+  repaint) under a stack of pans. A bad Camera move needs no undo — it is right
+  there on screen to drag back. Undo is for *my edits*; the Camera is *where I'm
+  looking*.
+- **Out — background image swap.** Structural setup, done once at Scene creation;
+  undoing it would restore the old image, regenerate the Tile Pyramid, and restore
+  the pre-swap Fog for a rare action. Re-drop the right image instead.
+- **Out — `scene/set-tiles`** (derived cache) and **all library-structural
+  actions** (create / delete / rename / reorder a Campaign or Scene, Present,
+  Import, palette), which keep their own confirmations.
+
+**Live on the Presented Scene, silently.** Undo/Redo apply even when the edited
+Scene is the Presented Scene and players are watching — no warning, exactly as Fog
+undo already behaved. Undoing a mis-reveal in front of the table is the single most
+valuable case, and a confirm dialog on a reflex hotkey is the mid-session fumble the
+product exists to avoid (PRODUCT.md, Design Principle 2). Consequently the "can't be
+undone" confirm on **Group delete** is removed: deleting a Group is now immediate
+and undoable, like deleting any single Object.
+
+**Undo retracts the Explored it caused — amending ADR-0013.** ADR-0013 decided
+(user-confirmed 2026-07-22) that Explored reveal is permanent and the correction is
+the hide brush, *not* an undo of exploration, and it rejected tracking exploration
+as reversible history. General Undo revisits that: because it now exists, Cmd-Z
+cleanly reversing an accidental Token drag *and* the Explored trail it stamped is a
+better correction than hunting with the hide brush. So Undo of any vision-affecting
+edit (Token move, Door open/close, Light on/off, ambient-light change, Player-Vision
+toggle, Token vision/light change, Wall edit) **also retracts the Explored it
+caused**, uniformly. Mechanically this is affordable because Explored is stamped on
+the DM client (ADR-0013): a vision-affecting edit snapshots the Fog mask into its
+undo entry **while Player Vision is on** (off ⇒ no stamping ⇒ no snapshot). This
+partially resurrects the "tracked exploration history" 0013 turned down, and
+qualifies the "Explored is permanent and monotonic" invariant to "permanent, except
+Undo can retract a reveal it caused" (CONTEXT.md). ADR-0013 is amended accordingly.
+
+**Menu and hotkeys.** An **Edit** menu carries **Undo** / **Redo** with dynamic
+labels ("Undo Move Token") and a greyed-out disabled state when there is nothing to
+undo/redo, fed by a small web→native bridge that pushes the top-of-stack action name
+and availability (the shape of the existing `campaignSignature` bridge in
+`app-menu.js`). Accelerators are Cmd-Z / Cmd-Shift-Z on macOS and
+Ctrl-Z / Ctrl-Y / Ctrl-Shift-Z on Windows/Linux. The actual keypress is handled
+**in-page** — the existing Fog-undo keydown handler already guards text fields, so
+Cmd-Z inside a rename box or Text object still performs *text* undo — and the menu
+items show the shortcut without capturing it via `registerAccelerator: false`.

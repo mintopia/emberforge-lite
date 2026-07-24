@@ -15,6 +15,9 @@
 //       native Viewer actions from windows.js / viewer.js (#72).
 //   openRecent(id) — navigate the DM window to a recent campaign; the only
 //       command that takes an argument (the chosen campaign id).
+//   undo, redo — step the Scene's Undo History (#103, ADR-0021). Renderer-owned
+//       like closeCampaign: the history is DM-View-local, so the menu asks the DM
+//       window to step and the window pushes the new labels back.
 //   about — show the About panel.
 //   checkForUpdates — manual update check (#78, ADR-0016): v1 ships unsigned
 //       so real auto-update is blocked, so this is a one-shot check against the
@@ -60,13 +63,25 @@ function openCampaignItems(openCampaignList, commands) {
     }));
 }
 
+// An Edit-menu action's label: the bare verb when there is nothing on that side
+// of the Undo History, the verb plus the action name when there is — "Undo Move
+// Token", so the menu says what pressing it would walk back (ADR-0021).
+function editActionLabel(verb, action) {
+  return action ? `${verb} ${action}` : verb;
+}
+
 // Build the application menu template — a plain array of role/label descriptors
 // in the exact shape Menu.buildFromTemplate accepts. Pure: no `electron`, no
 // side effects; the click handlers close over the injected `commands`.
+//
+// `editState` is the top of the DM window's Undo History — { canUndo, canRedo,
+// undoLabel, redoLabel } — pushed over the renderer bridge (app-menu.js). It
+// only ever relabels and enables/disables; the stack itself lives in the DM View.
 export function buildMenuTemplate({
   platform,
   recentCampaigns = [],
   openCampaignList = [],
+  editState = {},
   commands = {},
 } = {}) {
   const isMac = platform === 'darwin';
@@ -116,14 +131,34 @@ export function buildMenuTemplate({
   }
   template.push({ label: '&File', role: 'fileMenu', submenu: fileSubmenu });
 
-  // Edit: standard roles so the OS wires copy/paste/undo for the DM's text
-  // inputs (rename dialogs, Text objects) for free.
+  // Edit: the Scene's Undo / Redo at the top (#103, ADR-0021), then the standard
+  // roles so the OS wires cut/copy/paste for the DM's text inputs (rename
+  // dialogs, Text objects) for free.
+  //
+  // Undo/Redo replace the `undo`/`redo` roles because they mean something else
+  // here: they walk the Scene's edit history, not a text field's. They carry
+  // dynamic labels and a greyed-out disabled state from `editState`, and
+  // `registerAccelerator: false` shows the shortcut WITHOUT capturing the key —
+  // the in-page dispatcher owns the keypress, which is what keeps Cmd-Z inside a
+  // rename box doing *text* undo.
   template.push({
     label: '&Edit',
     role: 'editMenu',
     submenu: [
-      { role: 'undo' },
-      { role: 'redo' },
+      {
+        label: editActionLabel('Undo', editState.undoLabel),
+        accelerator: 'CmdOrCtrl+Z',
+        registerAccelerator: false,
+        enabled: !!editState.canUndo,
+        click: () => commands.undo(),
+      },
+      {
+        label: editActionLabel('Redo', editState.redoLabel),
+        accelerator: isMac ? 'Shift+CmdOrCtrl+Z' : 'CmdOrCtrl+Y',
+        registerAccelerator: false,
+        enabled: !!editState.canRedo,
+        click: () => commands.redo(),
+      },
       { type: 'separator' },
       { role: 'cut' },
       { role: 'copy' },
