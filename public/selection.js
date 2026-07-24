@@ -56,6 +56,13 @@ function objectRegion(o) {
   if (o.type === 'token') {
     return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
   }
+  // An Effect Region is its shape — a circle here (ADR-0019) — so a marquee
+  // picks it by real geometry (sweeping the glow selects it) and a selection
+  // outline wraps the circle, not a point.
+  if (o.type === 'effect') {
+    const { x, y, r } = o.shape;
+    return { kind: 'circle', cx: x, cy: y, r, bbox: [x - r, y - r, x + r, y + r] };
+  }
   // A Wall is its chain's extent — an infinitely thin line has no thickness
   // to pad, and walls never rotate at all (user decision, ticket 04) — their
   // orientation is their points. A Door is a 2-point chain to this module

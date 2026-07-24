@@ -24,6 +24,7 @@ export const FILTERABLE_TYPES = Object.freeze([
   'drawing',
   'measurement',
   'light',
+  'effect',
   'wall',
   'door',
   'token',

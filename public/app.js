@@ -12,6 +12,8 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
+import { normalizeEffect } from './effect.js';
+import { paintEffect } from './effect-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
@@ -186,6 +188,9 @@ function sceneDrawings(scene) {
 function sceneLights(scene) {
   return renderObjects(scene).filter((o) => o.type === 'light');
 }
+function sceneEffects(scene) {
+  return renderObjects(scene).filter((o) => o.type === 'effect');
+}
 // Every emitting light the illumination buffer paints (light-canvas.js): the
 // placed Lights plus each Token's embedded light folded in at the Token
 // (token.js lightEmitters), which is what makes a Token's torch illuminate both
@@ -347,6 +352,7 @@ function objectDisplayName(o) {
   }
   if (o.type === 'drawing') return 'Drawing';
   if (o.type === 'light') return 'Light';
+  if (o.type === 'effect') return 'Effect';
   if (o.type === 'wall') return 'Wall';
   if (o.type === 'door') return 'Door';
   if (o.type === 'token') return 'Token';
@@ -458,6 +464,13 @@ const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 // birth defaults (ADR-0009).
 const lightTool = normalizeLight({});
 let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null when idle
+// The Effect tool's view-local settings the next placed Effect Region takes
+// (kind, colour, feather, density/speed) — normalizeEffect({}) seeds the core's
+// defaults, the lightTool idiom. The shape comes from the placing press-drag;
+// the common axes are birth defaults (born Shared, ADR-0019).
+const effectTool = normalizeEffect({});
+let effectPlace = null; // in-flight Effect placement (centre → radius drag), or null when idle
+let effectDrag = null; // in-flight Effect body move / rim-grip resize drag, or null when idle
 let wallEdit = null; // in-flight Wall vertex/body gesture (ticket 04), or null when idle
 // The Token tool's view-local settings the next placed Token takes (label,
 // chip colour, embedded light None-or-slice, darkvision) — normalizeToken({})
@@ -685,13 +698,21 @@ function recordOptimistic(message) {
       // so it must merge like the store does — a plain assign would replace
       // the whole slice with the one patched field and every other knob would
       // read undefined (NaN in the panel) until the TTL let the echo through.
-      const { light, ...rest } = patch;
+      // An Effect's `shape` is the same kind of nested slice: a move sends
+      // { shape: { x, y } } and a resize { shape: { r } }, so it must merge onto
+      // the current shape (the store's object/update does exactly this) — a
+      // plain assign would drop the untouched coordinate and the glow would read
+      // NaN geometry until the echo landed.
+      const { light, shape, ...rest } = patch;
       Object.assign(object, rest);
       if ('light' in patch) {
         object.light =
           light && typeof light === 'object'
             ? { ...(object.light ?? normalizeLight({})), ...light } // over a default when None, the store's move
             : light;
+      }
+      if ('shape' in patch && shape && typeof shape === 'object') {
+        object.shape = { ...(object.shape ?? {}), ...shape };
       }
     };
   } else if (message?.type === 'scene/set-camera' && message.id && message.camera) {
@@ -1499,6 +1520,14 @@ function objectStackLayers(scene, campaign) {
         if (o.visible === false && !reachable) return '';
         return measurementLayerSvg(grid, scene.background, o);
       }
+      if (o.type === 'effect') {
+        // Live z-order (ADR-0019): each Effect is its own painted canvas at its
+        // stack slot, so the DM can drag it above or below Fog and other
+        // Objects. Hidden vanishes from the map but keeps a findable ghost while
+        // Select or the Effect tool is open (the Text/Drawing ghost rule).
+        if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
+        return effectLayerHtml(o);
+      }
       return '';
   };
   const { lit, unlit, aboveFog } = partitionForLighting(renderObjects(scene));
@@ -1507,6 +1536,83 @@ function objectStackLayers(scene, campaign) {
     : '<canvas class="light-layer" data-light aria-hidden="true"></canvas>';
   const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
   return [...lit.map(layer), lightCanvas, ...unlit.map(layer), fogCanvas, ...aboveFog.map(layer)].join('');
+}
+
+// One Effect Region's painted layer: a Scene-Space-stretched <canvas> at the
+// Effect's own stack slot (ADR-0019), painted by paintDmEffects after the stage
+// settles. A DM-only Effect goes semi-opaque on the DM View (the overlay
+// is-dm-only signal) and never reaches the Viewer; a Hidden one keeps a faded
+// ghost while its tool is open. The glow renders at true strength above the
+// lighting multiply — the DM sees exactly what players see.
+function effectLayerHtml(o) {
+  const cls = [
+    'effect-layer',
+    o.visible === false ? 'is-hidden' : '',
+    o.shared ? '' : 'is-dm-only',
+    selection.has(o.id) ? 'is-selected' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return `<canvas class="${cls}" data-effect="${o.id}" aria-hidden="true"></canvas>`;
+}
+
+// Every Effect Region's edit chrome, one HTML layer above the stack — the
+// invisible circular hit surface that picks and moves the region (the glow
+// itself is DM-visible content, not a grabbable target), plus, for the selected
+// single, a resize grip on its rim (Select or the Effect tool, never a locked
+// one — the Light-ring rule). Armed by CSS only under those tools; a hidden
+// Effect keeps a findable hit area while its tool is open, matching its ghost.
+function effectChromeLayer(scene) {
+  const bg = scene.background;
+  const single = singleSelected();
+  const pct = (v, size) => (v / size) * 100;
+  const items = sceneEffects(scene)
+    .map((o) => {
+      if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
+      const { x, y, r } = o.shape;
+      const selected = selection.has(o.id);
+      const cls = [
+        'effect-hit',
+        selected ? 'is-selected' : '',
+        o.locked ? 'is-locked' : '',
+        o.visible === false ? 'is-hidden' : '',
+        o.shared ? '' : 'is-dm-only',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const hit = `<div class="${cls}" data-effect-hit="${o.id}"
+          style="left:${pct(x - r, bg.w)}%;top:${pct(y - r, bg.h)}%;width:${pct(r * 2, bg.w)}%;height:${pct(r * 2, bg.h)}%"></div>`;
+      const grip =
+        selected && single?.id === o.id && !o.locked
+          ? `<span class="handle effect-radius-grip" data-effect-grip="${o.id}"
+              style="left:${pct(x + r, bg.w)}%;top:${pct(y, bg.h)}%"></span>`
+          : '';
+      return hit + grip;
+    })
+    .join('');
+  return items ? `<div class="effect-chrome" data-effect-chrome>${items}</div>` : '';
+}
+
+// The in-progress Effect placement, previewed on its own canvas until the
+// release commits it (object/add). Present only while the Effect tool is open,
+// so there is always a surface to paint the centre→radius drag into — the
+// measurePreviewLayer idiom, painting the real feathered glow so the DM sees
+// exactly what they're drawing.
+function effectPreviewLayer(scene) {
+  if (!isEffectTool()) return '';
+  return `<canvas class="effect-layer effect-preview" data-effect-preview aria-hidden="true"></canvas>`;
+}
+
+// Paint every Effect Region's canvas after the stage settles — one static,
+// feathered glow per region (ADR-0019). Synchronous, like the lighting buffer:
+// the glow is pure gradient, no files to load. The animated kinds (#99) drive
+// these from a self-terminating clock instead.
+function paintDmEffects(scene) {
+  const effects = sceneEffects(scene);
+  for (const canvas of stageEl.querySelectorAll('[data-effect]')) {
+    const o = effects.find((e) => e.id === canvas.dataset.effect);
+    if (o) paintEffect(canvas, { effect: o, background: scene.background, onViewer: false });
+  }
 }
 
 // One Text's layer contents: the shared SVG markup tagged with the selection /
@@ -1946,13 +2052,17 @@ function selectionLayer(scene) {
   // same ruling (and rotationPivot would read an origin it doesn't have).
   // A Token is a point like a Light — chip ring for chrome, no arm (and the
   // same origin trap in rotationPivot).
+  // An Effect Region (a circle here — ADR-0019) never rotates either: its
+  // chrome is the rim ring/grip like a Light, and rotationPivot would read the
+  // origin it doesn't have. The rect shape (#101) brings its own rotate handle.
   const arm =
     single &&
     !single.locked &&
     single.type !== 'light' &&
     single.type !== 'wall' &&
     single.type !== 'door' &&
-    single.type !== 'token'
+    single.type !== 'token' &&
+    single.type !== 'effect'
       ? rotationArm(single, bg)
       : '';
   if (!outline && !arm) return '';
@@ -2056,7 +2166,7 @@ function renderPresentStatus() {
 function pointerGestureInFlight() {
   return Boolean(
     camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee ||
-    rotDrag || textDrag || drawDrag || lightDrag || wallEdit || tokenDrag,
+    rotDrag || textDrag || drawDrag || lightDrag || effectPlace || effectDrag || wallEdit || tokenDrag,
   );
 }
 
@@ -2105,6 +2215,7 @@ function renderStage() {
     const placingText = isTextTool();
     const freehandDrawing = isDrawTool();
     const placingLight = isLightTool();
+    const placingEffect = isEffectTool();
     const tracingWall = isWallTool();
     const placingDoor = isDoorTool();
     const placingToken = isTokenTool();
@@ -2116,11 +2227,12 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${placingEffect ? ' is-effect-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
           ${backgroundTileLayer(scene)}
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
+          ${effectPreviewLayer(scene)}
           ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
@@ -2130,6 +2242,7 @@ function renderStage() {
           ${doorMarkerLayer(scene)}
           ${tokenChipLayer(scene)}
           ${lightMarkerLayer(scene)}
+          ${effectChromeLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
           ${editingOverlays ? drawingEditLayer(scene) : ''}
@@ -2142,6 +2255,7 @@ function renderStage() {
     if (scene.fog) ensureDmFog(scene, campaign);
     paintDmLight(scene);
     ensureDmLightLoop();
+    paintDmEffects(scene);
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
@@ -2363,6 +2477,11 @@ function contextSection(scene, campaign) {
     // config wins over the tool defaults — the Select-tool rule, in-tool.
     return singleSelected()?.type === 'light' ? lightSelectionBody(scene) : lightBody(scene);
   }
+  if (isEffectTool()) {
+    // The Effect tool can pick its own regions (the Light-tool rule), so a
+    // picked Effect's config wins over the tool defaults.
+    return singleSelected()?.type === 'effect' ? effectSelectionBody(scene) : effectBody(scene);
+  }
   if (activeTool === 'ping') return pingBody(scene);
   if (isWallTool()) {
     // The Wall tool picks its own kind (ticket 04), so a picked Wall's panel
@@ -2402,7 +2521,9 @@ function contextSection(scene, campaign) {
             ? drawingSelectionBody()
             : picked[0].type === 'light'
               ? lightSelectionBody(scene)
-              : picked[0].type === 'wall'
+              : picked[0].type === 'effect'
+                ? effectSelectionBody(scene)
+                : picked[0].type === 'wall'
                 ? wallSelectionBody()
                 : picked[0].type === 'door'
                   ? doorSelectionBody()
@@ -2777,6 +2898,8 @@ function objectRowBody(o, scene, campaign, child) {
           ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
           : o.type === 'light'
             ? `<span class="obj-glyph" aria-hidden="true">${ICON_FLAME}</span>`
+          : o.type === 'effect'
+            ? `<span class="obj-glyph" aria-hidden="true">${ICON_SPARKLES}</span>`
             : o.type === 'wall'
               ? `<span class="obj-glyph" aria-hidden="true">${ICON_WALL}</span>`
               : o.type === 'door'
@@ -3397,6 +3520,12 @@ const ICON_DOOR =
 // member standing on a chip, distinct from the flame and door glyphs.
 const ICON_TOKEN =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.25"/><path d="M5.5 19a6.5 6.5 0 0 1 13 0"/></svg>';
+// A four-point sparkle for the Effect tool, an Effect's list row and its type
+// filter — arcane shimmer reads as a burst of light, distinct from the flame
+// (a Light) and the map-shape glyphs. Filled, not stroked, so it reads as a
+// glint at glyph size.
+const ICON_SPARKLES =
+  '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.8 5.2L19 9l-5.2 1.8L12 16l-1.8-5.2L5 9l5.2-1.8z"/><path d="M18.5 13.5l.85 2.15 2.15.85-2.15.85-.85 2.15-.85-2.15-2.15-.85 2.15-.85z"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -3412,6 +3541,7 @@ const TYPE_FILTER_ICONS = {
   drawing: ICON_PEN,
   measurement: ICON_RULER,
   light: ICON_FLAME,
+  effect: ICON_SPARKLES,
   wall: ICON_WALL,
   door: ICON_DOOR,
   token: ICON_TOKEN,
@@ -3423,6 +3553,7 @@ const TYPE_FILTER_LABELS = {
   drawing: 'Drawings',
   measurement: 'Measurements',
   light: 'Lights',
+  effect: 'Effect Regions',
   wall: 'Walls',
   door: 'Doors',
   token: 'Tokens',
@@ -3455,6 +3586,10 @@ const TOOLS = [
   // Token in its own group: click the map to drop a party chip with the panel's
   // current label, colour and light (ADR-0013, ticket 01).
   { id: 'token', label: 'Token', key: 'K', icon: ICON_TOKEN, group: 'token' },
+  // Effect in its own group: press-drag a circular Effect Region on the map
+  // (centre → radius) that paints a feathered atmosphere glow (ADR-0019).
+  // #100 / #101 add polygon and rect via the variant-dropdown (TOOL_FAMILIES).
+  { id: 'effect', label: 'Effect', key: 'F', icon: ICON_SPARKLES, group: 'effect' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -3501,6 +3636,9 @@ const isDrawTool = () => activeTool === 'draw';
 // The Light tool: click the map to place a Light with the panel's current
 // settings; the placed Light is retuned via Select (ADR-0009).
 const isLightTool = () => activeTool === 'light';
+// The Effect tool: press-drag a circular Effect Region on the map (centre →
+// radius); the placed Effect is retuned via Select (ADR-0019, the Light-tool rule).
+const isEffectTool = () => activeTool === 'effect';
 // The Wall tool: trace a light-blocking chain on the map, click by click
 // (ADR-0010, ticket 03).
 const isWallTool = () => activeTool === 'wall';
@@ -4436,6 +4574,54 @@ function lightSelectionBody(scene) {
     </div>`;
 }
 
+// --- Effect inspector (ADR-0019) -------------------------------------------
+
+// The Effect Region settings this slice exposes: colour and edge feather (the
+// arcane kind's density/speed land with its animation, #99). Shared by the
+// tool panel (the next Effect placed) and the selection panel (the picked
+// Effect, patched live) so the two never diverge — the lightEmissionFields idiom.
+function effectFormatFields(e) {
+  return `
+    <div class="field-group">
+      ${swatchPicker('Colour', 'effect', e.color)}
+      ${pxRange('effect-feather', 'Edge feather', 'feather', Math.round(e.feather * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
+    </div>`;
+}
+
+// The Effect tool panel: the look the next placed Effect takes (view-local
+// until a press-drag places one), over the map gesture explainer.
+function effectBody(scene) {
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">The <b>Effect</b> tool is active — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.</p>
+      ${effectFormatFields(normalizeEffect(effectTool))}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'An Effect Region paints a soft, feathered glow clipped to its shape — on the DM View and, when Shared, on the Viewer. Drag it above or below Fog in the list to decide what it sits over.'
+          : 'Add a background first — Effect Regions are placed on the map.'
+      }</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Effect: the Shared chip in the header
+// (an Effect carries the Shared axis, unlike a Wall/Door/Token), the colour and
+// feather fields applied live, plus delete. Show/hide, sharing, lock and z-order
+// live on its object-list row like every other Object.
+function effectSelectionBody(scene) {
+  const o = singleSelected();
+  if (o?.type !== 'effect') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+        ${sharedChip(o)}
+      </div>
+      <p class="insp-sub">Drag its body on the map to move it; drag the rim grip to set its radius.</p>
+      ${effectFormatFields(o)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete effect</button>
+    </div>`;
+}
+
 // A preset chip: apply the whole rig — to the tool defaults, and live to a
 // selected Light — then rebuild the panel so every knob shows the new values.
 inspectorEl.addEventListener('click', (e) => {
@@ -4564,6 +4750,32 @@ function applyLightSetting(patch) {
   }
   Object.assign(lightTool, patch);
   if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// Route an Effect look change (colour, feather): the Effect tool's defaults
+// follow (the next Effect inherits the last look), and a selected Effect is
+// patched live (object/update; the echo repaints both windows). The
+// applyLightSetting idiom.
+function applyEffectSetting(patch) {
+  Object.assign(effectTool, patch);
+  const o = singleSelected();
+  if (o?.type === 'effect') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// The Effect feather range streams live, rAF-coalesced, while the sliding guard
+// holds the panel steady — the scheduleLightSetting idiom.
+let effectSettingScheduled = false;
+let pendingEffectPatch = null;
+function scheduleEffectSetting(patch) {
+  pendingEffectPatch = { ...(pendingEffectPatch ?? {}), ...patch };
+  if (effectSettingScheduled) return;
+  effectSettingScheduled = true;
+  requestAnimationFrame(() => {
+    effectSettingScheduled = false;
+    const p = pendingEffectPatch;
+    pendingEffectPatch = null;
+    if (p) applyEffectSetting(p);
+  });
 }
 
 // Route an emission change onto a Token's embedded light: the Token tool's
@@ -4696,6 +4908,15 @@ function lightRangePatch(name, value) {
 // The emission ranges stream live (readout in place, rAF-coalesced) while the
 // sliding guard holds the panel steady; the final value commits on change.
 inspectorEl.addEventListener('input', (e) => {
+  const erange = e.target.closest('[data-effect-range]');
+  if (erange) {
+    gridSliding = true;
+    const name = erange.dataset.effectRange;
+    const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
+    if (readout) readout.textContent = `${Math.round(Number(erange.value))} ${erange.dataset.unit || '%'}`;
+    scheduleEffectSetting({ [name]: Number(erange.value) / 100 }); // feather is 0..1 in the core
+    return;
+  }
   const range = e.target.closest('[data-light-range]');
   if (!range) return;
   gridSliding = true;
@@ -4705,6 +4926,12 @@ inspectorEl.addEventListener('input', (e) => {
   scheduleLightSetting(lightRangePatch(name, Number(range.value)));
 });
 inspectorEl.addEventListener('change', (e) => {
+  const erange = e.target.closest('[data-effect-range]');
+  if (erange) {
+    applyEffectSetting({ [erange.dataset.effectRange]: Number(erange.value) / 100 });
+    gridSliding = false;
+    return;
+  }
   const range = e.target.closest('[data-light-range]');
   if (range) {
     applyLightSetting(lightRangePatch(range.dataset.lightRange, Number(range.value)));
@@ -4770,6 +4997,12 @@ const SWATCH_CONSUMERS = {
       return lightTool.color;
     },
     set: (hex) => applyLightSetting({ color: hex }),
+  },
+  // An Effect Region's glow colour (ADR-0019). Follows the tool defaults, and
+  // patches a selected Effect live.
+  effect: {
+    get: () => (singleSelected()?.type === 'effect' ? singleSelected().color : effectTool.color),
+    set: (hex) => applyEffectSetting({ color: hex }),
   },
   // The Token chip's own colour (distinct from its embedded light's colour).
   'token-color': {
@@ -6464,7 +6697,7 @@ let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
-  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-wall-vertex], .token-chip, .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-effect-hit], [data-effect-grip], [data-wall-vertex], .token-chip, .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
     return; // those surfaces run their own gestures
   }
   // A Token chip is SVG, not a <button> like a Light marker, so it isn't caught
@@ -7109,7 +7342,7 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool() || isDoorTool() || isTokenTool()) && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isEffectTool() || isWallTool() || isDoorTool() || isTokenTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
@@ -7168,6 +7401,8 @@ window.addEventListener('keydown', (e) => {
       patch = { strokes: translateDrawing(o, dx, dy).strokes, thickness: o.thickness };
     } else if (o.type === 'light' || o.type === 'token') {
       patch = { x: o.x + dx, y: o.y + dy };
+    } else if (o.type === 'effect') {
+      patch = { shape: { x: o.shape.x + dx, y: o.shape.y + dy } };
     } else {
       // measurement
       patch = {
@@ -8413,6 +8648,198 @@ function onLightUp() {
     sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
   }
   lightDrag = null;
+  render();
+}
+
+// --- effects (ADR-0019) ----------------------------------------------------
+
+// Place an Effect Region: press-drag on the map with the Effect tool — press
+// the centre, drag out to the radius — the Measurement-circle draw idiom. The
+// preview canvas paints the real feathered glow as it grows; the release
+// commits it (object/add, born Shared). A press on an existing region's body or
+// rim grip picks/drags it instead (the handler below takes it).
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isEffectTool() || isPanGesture(e)) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
+  if (e.target.closest('[data-effect-hit], [data-effect-grip]')) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places an Effect
+  }
+  e.preventDefault();
+  if (selection.size) clearSelection(); // placing on the empty map drops a stale pick (the echo repaints)
+  effectPlace = {
+    scene: scene.background,
+    rect,
+    centre: scenePoint(rect, scene.background, e.clientX, e.clientY),
+    r: 0,
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onEffectPlaceMove);
+  window.addEventListener('pointerup', onEffectPlaceUp, { once: true });
+});
+
+function onEffectPlaceMove(e) {
+  const d = effectPlace;
+  if (!d) return;
+  const p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  d.r = Math.hypot(p.x - d.centre.x, p.y - d.centre.y);
+  const canvas = stageEl.querySelector('[data-effect-preview]');
+  if (canvas) {
+    paintEffect(canvas, {
+      effect: { ...effectTool, shape: { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r }, visible: true, shared: true },
+      background: d.scene,
+      onViewer: false,
+    });
+  }
+}
+
+function onEffectPlaceUp() {
+  window.removeEventListener('pointermove', onEffectPlaceMove);
+  const d = effectPlace;
+  effectPlace = null;
+  if (d && d.r > 0) {
+    // Commit the region as a persisted Object — the server mints the id and
+    // the echo renders it into the stack on every window (ADR-0007).
+    sendObject({
+      type: 'object/add',
+      object: {
+        type: 'effect',
+        kind: effectTool.kind,
+        shape: { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r },
+        color: effectTool.color,
+        feather: effectTool.feather,
+        density: effectTool.density,
+        speed: effectTool.speed,
+      },
+    });
+  }
+  render(); // rebuild the stage cleanly now the placement is done
+}
+
+// Escape cancels an in-progress placement, dropping the preview without committing.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && effectPlace) {
+    window.removeEventListener('pointermove', onEffectPlaceMove);
+    effectPlace = null;
+    render();
+  }
+});
+
+// Grab an Effect under Select or the Effect tool: its body moves it, the rim
+// grip resizes it — both live (chrome and glow repaint in place, rAF-coalesced
+// object/update stream), the light-drag idiom. Shift-click toggles membership in
+// a multi-selection instead of dragging; a locked Effect selects but never drags.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!(isSelectTool() || isEffectTool()) || isPanGesture(e)) return;
+  const grip = e.target.closest('[data-effect-grip]');
+  const hitEl = grip ? null : e.target.closest('[data-effect-hit]');
+  if (!grip && !hitEl) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const id = grip ? grip.dataset.effectGrip : hitEl.dataset.effectHit;
+  const o = sceneEffects(scene).find((x) => x.id === id);
+  if (!o) return;
+  e.preventDefault();
+  if (hitEl && e.shiftKey) {
+    // Shift-click: toggle membership, no drag — the row/canvas idiom.
+    cameraSelected = false;
+    if (selection.has(id)) selection.delete(id);
+    else selection.add(id);
+    render();
+    return;
+  }
+  if (hitEl) {
+    cameraSelected = false;
+    selection.clear();
+    selection.add(id);
+    render();
+  }
+  if (o.locked) return; // selected, but pinned — no drag
+  // Re-find the canvas: the select render above rebuilt the stage, and a
+  // detached node measures as a zero rect — the light-drag re-find rule.
+  const live = stageEl.querySelector('.scene-canvas');
+  if (!live) return;
+  effectDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect: live.getBoundingClientRect(),
+    id,
+    effect: { ...o },
+    mode: grip ? 'radius' : 'move',
+    patch: null,
+  };
+  window.addEventListener('pointermove', onEffectDrag);
+  window.addEventListener('pointerup', onEffectUp, { once: true });
+});
+
+function onEffectDrag(e) {
+  const d = effectDrag;
+  if (!d) return;
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (d.mode === 'move') {
+    if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, x: p.x, y: p.y } };
+    d.patch = { shape: { x: p.x, y: p.y } };
+  } else {
+    // The grip tracks the pointer's distance from the centre, in Scene-Space
+    // pixels — the region is drawn on the map, not sized in feet like a Light.
+    const r = Math.max(1, Math.round(Math.hypot(p.x - d.effect.shape.x, p.y - d.effect.shape.y)));
+    if (r === d.effect.shape.r) return;
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, r } };
+    d.patch = { shape: { r } };
+  }
+  paintEffectChrome(d);
+  scheduleEffectSend();
+}
+
+// Reposition the dragged Effect's hit surface and grip in place, and repaint its
+// glow with the patched shape — no innerHTML rebuild mid-drag (the renderStage
+// guard holds; the paintLightChrome idiom for a region).
+function paintEffectChrome(d) {
+  const bg = d.scene;
+  const { x, y, r } = d.effect.shape;
+  const pct = (v, size) => (v / size) * 100;
+  const hit = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
+  if (hit) {
+    hit.style.left = `${pct(x - r, bg.w)}%`;
+    hit.style.top = `${pct(y - r, bg.h)}%`;
+    hit.style.width = `${pct(r * 2, bg.w)}%`;
+    hit.style.height = `${pct(r * 2, bg.h)}%`;
+  }
+  const grip = stageEl.querySelector(`[data-effect-grip="${cssId(d.id)}"]`);
+  if (grip) {
+    grip.style.left = `${pct(x + r, bg.w)}%`;
+    grip.style.top = `${pct(y, bg.h)}%`;
+  }
+  const canvas = stageEl.querySelector(`[data-effect="${cssId(d.id)}"]`);
+  if (canvas) paintEffect(canvas, { effect: d.effect, background: bg, onViewer: false });
+}
+
+let effectSendScheduled = false;
+function scheduleEffectSend() {
+  if (effectSendScheduled) return;
+  effectSendScheduled = true;
+  requestAnimationFrame(() => {
+    effectSendScheduled = false;
+    if (effectDrag?.patch) {
+      sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
+    }
+  });
+}
+
+function onEffectUp() {
+  window.removeEventListener('pointermove', onEffectDrag);
+  if (effectDrag?.patch) {
+    sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
+  }
+  effectDrag = null;
   render();
 }
 

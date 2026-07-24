@@ -244,6 +244,50 @@ test('remapCampaignIds mints fresh ids everywhere, remaps group children, and le
   assert.deepEqual(campaign, snapshot);
 });
 
+// --- Effect Regions round-trip (ADR-0019) ----------------------------------
+
+test('an Effect Region round-trips through campaign export→import (pure data, no asset)', () => {
+  // Seed a real Effect through the store, then run its campaign subtree through
+  // the shared archive path — export envelope → parse → id-remap → import —
+  // exactly as a Campaign Export/Import does. An Effect carries no asset .file,
+  // so it must survive on its normalized data alone.
+  const src = seededStore();
+  src.apply({ type: 'campaign/create', name: 'Ashfall Reach' }); // id1
+  src.apply({ type: 'scene/create', campaignId: 'id1', name: 'Vault' }); // id2
+  src.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg.png', w: 200, h: 200, mime: 'image/png' },
+  });
+  src.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'effect', kind: 'arcane', shape: { type: 'circle', x: 80, y: 90, r: 60 }, color: '#7c4dff', feather: 0.35 },
+  });
+  const campaign = src.getState().campaigns[0];
+
+  // Export envelope → parse it back (the format the two directions share). The
+  // Effect adds no scenes/<id>/<file> entry — it references no asset.
+  const zip = new AdmZip();
+  zip.addFile('campaign.json', Buffer.from(JSON.stringify(buildEnvelope(campaign, 'now')), 'utf8'));
+  zip.addFile('scenes/id2/bg.png', PNG_1x1); // the background the scene references
+  const parsed = parseImport(zip.toBuffer());
+  assert.equal(parsed.error, undefined, 'the archive parses');
+
+  // Fresh identity on import, then land it into a clean library.
+  let n = 0;
+  const { campaign: fresh } = remapCampaignIds(parsed.campaign, () => `new${++n}`);
+  const dst = seededStore();
+  const state = dst.apply({ type: 'campaign/import', campaign: fresh });
+  const landed = state.campaigns.at(-1).scenes[0].objects.find((o) => o.type === 'effect');
+  assert.ok(landed, 'the Effect survived the round-trip');
+  assert.equal(landed.kind, 'arcane');
+  assert.deepEqual(landed.shape, { type: 'circle', x: 80, y: 90, r: 60 });
+  assert.equal(landed.color, '#7c4dff');
+  assert.equal(landed.feather, 0.35);
+  assert.equal(landed.shared, true, 'born Shared, and Shared survives the round-trip');
+});
+
 // --- parseImport error codes -----------------------------------------------
 
 test('parseImport: not a zip → not-emberforge', () => {

@@ -2228,6 +2228,82 @@ test('litBy opts a Text or Drawing into scene lighting; default is exempt', () =
   assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { litBy: 'yes' } }), null);
 });
 
+// --- Effect Regions (ADR-0019) -----------------------------------------------
+
+function addEffect(store, sceneId, e = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'effect', shape: { type: 'circle', x: 400, y: 300, r: 120 }, ...e },
+  });
+}
+
+test('a placed Effect persists as an Object, born Shared and visible (ADR-0019)', () => {
+  const store = storeWithBackground();
+  const state = addEffect(store, 'id2', { color: '#7C4DFF', feather: 0.4 });
+  const effect = objectsOf(state)[0];
+  assert.equal(effect.type, 'effect');
+  assert.equal(effect.shared, true, 'born Shared, like a Light — stagecraft aimed at the players');
+  assert.equal(effect.visible, true);
+  assert.equal(effect.locked, false);
+  assert.equal(effect.kind, 'arcane', 'the flagship kind by default');
+  assert.deepEqual(effect.shape, { type: 'circle', x: 400, y: 300, r: 120 });
+  assert.equal(effect.color, '#7c4dff');
+  assert.equal(effect.feather, 0.4);
+  // A freshly placed Effect lands on top of the stack; the DM re-orders it.
+  assert.deepEqual(objectsOf(state).length, 1);
+  assert.deepEqual(state.campaigns[0].scenes[0].objects.map((o) => o.type), ['fog', 'effect']);
+  // The message can still opt an Effect out of Shared.
+  const dmOnly = objectsOf(addEffect(store, 'id2', { shared: false }))[1];
+  assert.equal(dmOnly.shared, false);
+});
+
+test('an Effect needs Scene Space and a non-empty region', () => {
+  const noBackground = storeWithOneScene();
+  assert.equal(addEffect(noBackground, 'id2'), null, 'no background, no Scene Space');
+  const store = storeWithBackground();
+  // A zero-radius circle is nothing — refused like a shapeless Wall.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'circle', x: 10, y: 10, r: 0 } }), null);
+});
+
+test('object/update moves, resizes and retunes an Effect through the gate; a no-op returns null', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addEffect(store, 'id2'))[0].id;
+
+  // A move sends a partial shape patch — the untouched radius survives the merge.
+  const moved = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { shape: { x: 500, y: 250 } } });
+  assert.deepEqual(objectsOf(moved)[0].shape, { type: 'circle', x: 500, y: 250, r: 120 });
+
+  // A resize sends {r}; the look knobs ride the same message shape.
+  const tuned = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { shape: { r: 200 }, feather: 0.6, color: '#00FF88' },
+  });
+  const e = objectsOf(tuned)[0];
+  assert.deepEqual([e.shape.r, e.feather, e.color], [200, 0.6, '#00ff88']);
+
+  // Junk falls back through the gate; a radius of 0 is refused (an empty region).
+  const gated = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { color: 'violet', feather: 9 } });
+  assert.equal(objectsOf(gated)[0].color, '#7c4dff', 'a junk colour reverts to the default');
+  assert.equal(objectsOf(gated)[0].feather, 1, 'feather clamps into 0..1');
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { shape: { r: 0 } } }), null);
+  // Re-sending the same values changes nothing.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { feather: 1 } }), null);
+});
+
+test('the common axes and list plumbing treat an Effect like any Object', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addEffect(store, 'id2'))[0].id;
+  const dmOnly = store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: false });
+  assert.equal(objectsOf(dmOnly)[0].shared, false, 'an Effect carries the Shared axis');
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'Faerie mist' });
+  assert.equal(objectsOf(named)[0].name, 'Faerie mist');
+  const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });
+  assert.equal(objectsOf(removed).length, 0);
+});
+
 // --- Walls (ADR-0010) ---------------------------------------------------------
 
 const WALL_POINTS = [
