@@ -78,7 +78,10 @@ test('an in-progress polygon trace stands aside from the Escape-clears-tool path
 test('the renderer paints a polygon through the feathered clip mask (both surfaces)', () => {
   assert.match(canvas, /e\.shape\.type === 'polygon'/, 'paintEffect branches on the polygon shape');
   const fn = canvas.slice(canvas.indexOf('function paintPolygon('));
-  const body = fn.slice(0, 2000);
-  assert.match(body, /globalCompositeOperation = 'destination-in'/, 'the feathered polygon mask clips the paint');
+  const body = fn.slice(0, 400);
   assert.match(body, /polygonMask\(/, 'through a per-shape feathered mask');
+  assert.match(body, /paintFeatheredRegion\(/, 'via the shared edge-shape region pass');
+  // The shared region pass owns the destination-in feather clip both edge shapes use.
+  const shared = canvas.slice(canvas.indexOf('function paintFeatheredRegion('));
+  assert.match(shared.slice(0, 2000), /globalCompositeOperation = 'destination-in'/, 'the feathered mask clips the paint');
 });

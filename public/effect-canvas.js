@@ -28,6 +28,8 @@ import {
   effectPolygonFeatherPx,
   polygonInsideAlpha,
   pointInPolygon,
+  effectRectCorners,
+  effectRectFeatherPx,
 } from './effect.js';
 import { hexToRgb } from './light.js';
 import { lightBufferSize } from './light-canvas.js';
@@ -60,11 +62,15 @@ export function paintEffect(canvas, { effect, background, onViewer = false, t = 
   const e = normalizeEffect(effect);
   const sx = buf.w / (background?.w || 1);
   const sy = buf.h / (background?.h || 1);
-  // The two wired shapes clip differently but share the glow + particle passes:
-  // a circle by a radial gradient, a polygon by a feathered edge mask. rect
-  // joins the switch later (#101).
+  // The wired shapes clip differently but share the glow + particle passes: a
+  // circle by a radial gradient, a polygon or rect by a feathered edge mask (the
+  // rect is a polygon of its four spun corners — #100 / #101).
   if (e.shape.type === 'polygon') {
     paintPolygon(ctx, e, buf, sx, sy, t);
+    return;
+  }
+  if (e.shape.type === 'rect') {
+    paintRect(ctx, e, buf, sx, sy, t);
     return;
   }
   const { x, y, r } = e.shape;
@@ -76,23 +82,39 @@ export function paintEffect(canvas, { effect, background, onViewer = false, t = 
   else paintGlow(ctx, e, cx, cy, radius);
 }
 
-// Paint a polygon Effect: a flat runic wash filling the traced chain, the arcane
-// particles scattered across its bounds, then a feathered polygon mask clipped
-// over the lot (destination-in) so the edge fades to nothing — never a hard clip
-// (ADR-0019). Where a circle's radial gradient does the edge feather in one pass,
-// a polygon can't, so the feather lives in the mask; the wash is flat and the
-// particles ride their own local clock like the circle's shimmer. The particle
-// field is sampled with its *radial* feather off (feather 0) — the mask owns the
-// edge fade for a polygon, so the disk-shaped envelope would only double-dim it.
+// Paint a polygon Effect: an edge-shaped region cleared through the shared
+// feathered-region pass, clipped by a cached polygon mask (#100).
 function paintPolygon(ctx, e, buf, sx, sy, t) {
   const b = effectPolygonBounds(e.shape.points);
   if (!(b.w > 0 && b.h > 0)) return; // a lineless / zero-area chain paints nothing
+  paintFeatheredRegion(ctx, e, sx, sy, t, b, polygonMask(e, buf, sx, sy));
+}
+
+// Paint a rect Effect: the same feathered-region machinery as a polygon, its
+// mask built from the rect's four (possibly spun) corners, so a rotated rect
+// fades along its real edges and its wash/particles track the transform — never
+// a hard cut line (ADR-0019 / #101).
+function paintRect(ctx, e, buf, sx, sy, t) {
+  const b = effectPolygonBounds(effectRectCorners(e.shape));
+  if (!(b.w > 0 && b.h > 0)) return; // a zero-area rect paints nothing
+  paintFeatheredRegion(ctx, e, sx, sy, t, b, rectMask(e, buf, sx, sy));
+}
+
+// The shared edge-shaped region pass (polygon and rect, #100 / #101): a flat
+// runic wash across the region's bounds, the arcane particles scattered over it,
+// then the caller's feathered edge mask clipped over the lot (destination-in) so
+// the boundary fades to nothing. Where a circle's radial gradient does the edge
+// feather in one pass, an edge shape can't, so the feather lives in the mask; the
+// wash is flat and the particles ride their own local clock like the circle's
+// shimmer. The particle field samples with its *radial* feather off (feather 0)
+// — the mask owns the edge fade, so the disk-shaped envelope would only
+// double-dim it. Both edge shapes are identical here; only the mask differs.
+function paintFeatheredRegion(ctx, e, sx, sy, t, b, mask) {
   const c = hexToRgb(e.color);
-  const animated = effectAnimates(e);
-  const field = animated ? arcaneField({ ...e, feather: 0 }, t) : null;
+  const field = effectAnimates(e) ? arcaneField({ ...e, feather: 0 }, t) : null;
   // The breathing swell rides the runic glow's centre alpha; a still kind is the
   // flat placeholder wash.
-  const washAlpha = (field ? field.glowStops[0].alpha : effectGlowStops(e)[0].alpha);
+  const washAlpha = field ? field.glowStops[0].alpha : effectGlowStops(e)[0].alpha;
   ctx.globalCompositeOperation = 'source-over';
   ctx.fillStyle = `rgba(${c.r}, ${c.g}, ${c.b}, ${washAlpha})`;
   ctx.fillRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
@@ -118,10 +140,10 @@ function paintPolygon(ctx, e, buf, sx, sy, t) {
     for (const p of field.glints) blit(p);
     ctx.restore();
   }
-  // Clip to the feathered polygon: keep the painted wash + particles only where
-  // the mask has body, scaled by its feather alpha at the edges.
+  // Clip to the feathered edge: keep the painted wash + particles only where the
+  // mask has body, scaled by its feather alpha at the edges.
   ctx.globalCompositeOperation = 'destination-in';
-  ctx.drawImage(polygonMask(e, buf, sx, sy), 0, 0);
+  ctx.drawImage(mask, 0, 0);
   ctx.globalCompositeOperation = 'source-over';
 }
 
@@ -134,24 +156,26 @@ function paintPolygon(ctx, e, buf, sx, sy, t) {
 // folds in the feather and buffer size, so a feather tweak or a Scene swap
 // rebuilds correctly.
 const maskCache = new Map();
-function maskSignature(e, buf) {
-  const pts = e.shape.points.map((p) => `${p.x},${p.y}`).join(';');
-  return `${buf.w}x${buf.h}|${e.feather}|${pts}`;
-}
-function polygonMask(e, buf, sx, sy) {
-  const sig = maskSignature(e, buf);
-  const hit = maskCache.get(sig);
+const rectMaskCache = new Map();
+
+// The shared feathered alpha mask for an edge shape: white, its alpha the
+// polygonInsideAlpha envelope (1 inside, a linear fade across the edge band, 0
+// outside) evaluated per-pixel over the shape's `corners`. `band` is the feather
+// width in Scene-Space px (the caller floors it, so never a hard clip), `sig`
+// keys the cache, and `cache` is the shape's own store. Built over the corners'
+// bounding box only — everything beyond stays transparent for free — with `band`
+// and the corner list hoisted out of the loop (Seam A).
+function featheredMask(corners, band, buf, sx, sy, sig, cache) {
+  const hit = cache.get(sig);
   if (hit) return hit;
-  if (maskCache.size > 12) maskCache.clear(); // regions are few; never hoard masks
+  if (cache.size > 12) cache.clear(); // regions are few; never hoard masks
   const canvas = document.createElement('canvas');
   canvas.width = buf.w;
   canvas.height = buf.h;
   const ctx = canvas.getContext('2d');
   const img = ctx.createImageData(buf.w, buf.h);
   const data = img.data;
-  const pts = e.shape.points;
-  const band = effectPolygonFeatherPx(e);
-  const b = effectPolygonBounds(pts);
+  const b = effectPolygonBounds(corners);
   // Scan the bounding box in buffer pixels; map each back to Scene Space to read
   // the envelope. Clamp to the buffer so an off-map region never runs past it.
   const bx0 = Math.max(0, Math.floor(b.x * sx));
@@ -161,10 +185,8 @@ function polygonMask(e, buf, sx, sy) {
   for (let by = by0; by <= by1; by++) {
     for (let bx = bx0; bx <= bx1; bx++) {
       const p = { x: bx / sx, y: by / sy };
-      if (!pointInPolygon(p, pts)) continue;
-      // The same feather envelope effectPolygonAlpha exposes and the tests pin —
-      // shared per-point maths, with `band` hoisted out of the loop (Seam A).
-      const a = polygonInsideAlpha(p, pts, band);
+      if (!pointInPolygon(p, corners)) continue;
+      const a = polygonInsideAlpha(p, corners, band);
       const idx = (by * buf.w + bx) * 4;
       data[idx] = 255;
       data[idx + 1] = 255;
@@ -173,8 +195,24 @@ function polygonMask(e, buf, sx, sy) {
     }
   }
   ctx.putImageData(img, 0, 0);
-  maskCache.set(sig, canvas);
+  cache.set(sig, canvas);
   return canvas;
+}
+
+// A feathered polygon mask, keyed by its point chain + feather + buffer size.
+function polygonMask(e, buf, sx, sy) {
+  const pts = e.shape.points;
+  const sig = `${buf.w}x${buf.h}|${e.feather}|${pts.map((p) => `${p.x},${p.y}`).join(';')}`;
+  return featheredMask(pts, effectPolygonFeatherPx(e), buf, sx, sy, sig, maskCache);
+}
+
+// A feathered rect mask, built from the rect's four spun corners. Its signature
+// folds in the rotation (and the whole x/y/w/h box), so a spin or a resize
+// rebuilds correctly while a still region reuses the cached mask across frames.
+function rectMask(e, buf, sx, sy) {
+  const s = e.shape;
+  const sig = `${buf.w}x${buf.h}|${e.feather}|${s.x},${s.y},${s.w},${s.h},${s.rotation}`;
+  return featheredMask(effectRectCorners(s), effectRectFeatherPx(e), buf, sx, sy, sig, rectMaskCache);
 }
 
 // A still kind's placeholder: the feathered radial glow, filling the region and

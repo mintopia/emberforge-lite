@@ -36,9 +36,10 @@ export const EFFECT_KINDS = ['arcane'];
 // (effectAnimates) and when a Scene costs zero per-frame work. A still kind
 // (none yet) would simply be absent here and paint its placeholder glow.
 export const EFFECT_ANIMATED_KINDS = ['arcane'];
-// The shape varieties. Circle and polygon are wired; rect extends the
-// normaliser and the renderer later (#101).
-export const EFFECT_SHAPE_TYPES = ['circle', 'polygon'];
+// The shape varieties. Circle, rect and polygon are all wired: a circle
+// (`x,y,r`), a rect (`x,y,w,h,rotation`, the Overlay placement idiom — #101),
+// and a freeform polygon (a Scene-Space point chain — #100).
+export const EFFECT_SHAPE_TYPES = ['circle', 'rect', 'polygon'];
 
 // The smallest polygon that encloses an area — fewer points is a line or a dot,
 // nothing to fill — so the gate empties a chain below it, like a closed Wall
@@ -83,12 +84,27 @@ function isPoint(p) {
 }
 
 // Coerce an Effect's `shape` into a valid stored region, discriminated by
-// `type`. **circle** (`x, y, r`) and **polygon** (a Scene-Space point chain)
-// are wired; an unknown or missing type coerces to a circle so a stray message
-// can never yield a region the renderer can't clip to. rect adds its own branch
-// here later (#101).
+// `type`. **circle** (`x, y, r`), **rect** (`x, y, w, h, rotation`) and
+// **polygon** (a Scene-Space point chain) are wired; an unknown or missing type
+// coerces to a circle so a stray message can never yield a region the renderer
+// can't clip to.
 function normalizeShape(s) {
   const o = s && typeof s === 'object' ? s : {};
+  if (o.type === 'rect') {
+    // A rect Effect is the Overlay placement slice (overlays.js): an unrotated
+    // top-left box plus a spin about its centre, so it reuses the Overlay
+    // resize/rotate paths verbatim (ADR-0019). Sizes floor at 0 (a negative side
+    // is nothing, refused by the emptiness gate), and rotation wraps into
+    // [0, 360) — junk reads as no spin, the overlay convention.
+    return {
+      type: 'rect',
+      x: num(o.x, 0),
+      y: num(o.y, 0),
+      w: Math.max(0, num(o.w, 0)),
+      h: Math.max(0, num(o.h, 0)),
+      rotation: Number.isFinite(o.rotation) ? ((o.rotation % 360) + 360) % 360 : 0,
+    };
+  }
   if (o.type === 'polygon') {
     // A Scene-Space point chain, traced like a closed Wall (ADR-0019). Junk
     // points drop — never zero-filled, a phantom corner at the origin would
@@ -121,11 +137,14 @@ export function normalizeEffect(e) {
 }
 
 // The characteristic Scene-Space size of an Effect's region — a circle's
-// radius, or a polygon's larger bounds dimension — the number the emptiness
-// gate reads (a zero-size region is nothing, refused at add/update like a
-// shapeless Wall). rect reports its own size here later (#101).
+// radius, a polygon's larger bounds dimension, or a rect's SHORTER side — the
+// number the emptiness gate reads (a zero-size region is nothing, refused at
+// add/update like a shapeless Wall). A rect needs extent on both axes to enclose
+// any area, so a zero-height "line" rect is refused like a lineless polygon; the
+// shorter side is rotation-independent (a spin preserves area).
 export function effectShapePixels(effect) {
   const e = normalizeEffect(effect);
+  if (e.shape.type === 'rect') return Math.min(e.shape.w, e.shape.h);
   if (e.shape.type === 'polygon') {
     const b = effectPolygonBounds(e.shape.points);
     return Math.max(b.w, b.h);
@@ -159,6 +178,7 @@ export function effectPolygonBounds(points) {
 // outline read, so both shapes pick and frame the same way.
 export function effectBounds(effect) {
   const e = normalizeEffect(effect);
+  if (e.shape.type === 'rect') return effectPolygonBounds(effectRectCorners(e.shape));
   if (e.shape.type === 'polygon') return effectPolygonBounds(e.shape.points);
   const { x, y, r } = e.shape;
   return { x: x - r, y: y - r, w: r * 2, h: r * 2 };
@@ -242,12 +262,111 @@ export function effectPolygonAlpha(effect, p) {
   return polygonInsideAlpha(p, e.shape.points, effectPolygonFeatherPx(e));
 }
 
+// --- rect geometry (#101) ----------------------------------------------------
+//
+// A rect Effect is `{ x, y, w, h, rotation }` — the Overlay placement slice, so
+// it reuses the Overlay resize/rotate paths verbatim (ADR-0019). Its four
+// (possibly spun) corners are a convex polygon, so everything downstream — the
+// bounds, the feathered clip, the renderer's mask — is the polygon core
+// evaluated on those corners: one edge-distance fade shared with the freeform
+// shape, never a hard cut line. The one thing a rect owns is its feather band,
+// measured off its own w/h (not the rotated bounds), so the soft inset stays a
+// true fraction of the shape the DM drew whatever its spin.
+
+// The four corners of a rect Effect in Scene Space, wound nw→ne→se→sw, each
+// rotated about the rect's centre by its `rotation` (degrees, CW — the CSS
+// `rotate()` / Overlay convention). An unrotated rect is just its plain box.
+export function effectRectCorners(shape) {
+  const s = shape && shape.type === 'rect' ? shape : normalizeShape(shape);
+  if (s.type !== 'rect') return [];
+  const cx = s.x + s.w / 2;
+  const cy = s.y + s.h / 2;
+  const rad = (s.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corner = (x, y) => {
+    const dx = x - cx;
+    const dy = y - cy;
+    return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos };
+  };
+  return [corner(s.x, s.y), corner(s.x + s.w, s.y), corner(s.x + s.w, s.y + s.h), corner(s.x, s.y + s.h)];
+}
+
+// The feather band width in Scene-Space pixels for a rect: the feather fraction
+// of half the rect's SHORTER side, floored at MIN_EFFECT_FEATHER so the edge
+// always fades (never a hard clip, ADR-0019). Read off the unrotated w/h — a
+// spin turns the region, it never changes how deep the soft inset runs — so
+// feather 1 can fully fade even a thin sliver, the same contract a circle's
+// radius and a polygon's shorter side give.
+export function effectRectFeatherPx(effect) {
+  const e = normalizeEffect(effect);
+  return Math.max(MIN_EFFECT_FEATHER, e.feather) * (Math.min(e.shape.w, e.shape.h) / 2);
+}
+
+// The feathered-clip alpha at Scene-Space point `p` for a rect Effect: 0 outside
+// the (spun) rect, 1 well inside it, and a linear fade across the feather band
+// just inside every edge — the rect's answer to the circle's radial gradient,
+// riding the shared polygon core on the rect's corners so the maths the tests
+// pin and the renderer's mask paint are identical (Seam A).
+export function effectRectAlpha(effect, p) {
+  const e = normalizeEffect(effect);
+  if (e.shape.type !== 'rect') return 0;
+  const corners = effectRectCorners(e.shape);
+  if (!pointInPolygon(p, corners)) return 0;
+  return polygonInsideAlpha(p, corners, effectRectFeatherPx(e));
+}
+
+// The smallest rect side a free resize allows, so a handle can't collapse the
+// region to nothing (the emptiness gate refuses <= 0; this keeps it grabbable).
+export const MIN_EFFECT_RECT = 8; // Scene-Space px
+
+// Which point of the rect a resize handle holds fixed, as a fraction of the
+// rect's extent (0 = left/top, 1 = right/bottom): the opposite corner or edge
+// stays anchored while the dragged one moves — the overlays.js ANCHOR idiom.
+const RECT_ANCHOR = {
+  nw: { fx: 1, fy: 1 },
+  ne: { fx: 0, fy: 1 },
+  sw: { fx: 1, fy: 0 },
+  se: { fx: 0, fy: 0 },
+  e: { fx: 0, fy: 0.5 },
+  w: { fx: 1, fy: 0.5 },
+  n: { fx: 0.5, fy: 1 },
+  s: { fx: 0.5, fy: 0 },
+};
+
+// Free-resize a rect by dragging `handle` by a local-frame delta (dx, dy): width
+// and height move independently — a side handle (e/w/n/s) stretches one axis, a
+// corner both — with the handle's opposite anchor held fixed. This is the
+// Effect's default resize: a feathered region is not a photo, so it free-stretches
+// where an Overlay's scaleOverlay aspect-locks; the DM holds the aspect-lock
+// modifier to fall back to that Overlay path (#101). Takes/returns the unrotated
+// box; the caller un-rotates the drag into the rect's frame and re-applies the
+// spin (the onObjMove idiom). No bounds clamp, like scaleOverlay.
+export function resizeEffectRect(rect, handle, dx, dy) {
+  const anchor = RECT_ANCHOR[handle] ?? RECT_ANCHOR.se;
+  let w = rect.w;
+  let h = rect.h;
+  if (handle.includes('e')) w = rect.w + dx;
+  else if (handle.includes('w')) w = rect.w - dx;
+  if (handle.includes('s')) h = rect.h + dy;
+  else if (handle.includes('n')) h = rect.h - dy;
+  w = Math.max(MIN_EFFECT_RECT, w);
+  h = Math.max(MIN_EFFECT_RECT, h);
+  const anchorX = rect.x + anchor.fx * rect.w;
+  const anchorY = rect.y + anchor.fy * rect.h;
+  return { x: anchorX - anchor.fx * w, y: anchorY - anchor.fy * h, w, h };
+}
+
 // Shift an Effect's whole region by (dx, dy) in Scene Space — the body-move
 // drag. A circle moves its centre; a polygon moves every vertex (rounded to the
 // stored 0.01 px). Returns a fresh normalized shape, so a move never mutates the
 // dragged Object in place.
 export function translateEffectShape(shape, dx, dy) {
   const s = normalizeShape(shape);
+  if (s.type === 'rect') {
+    // A rect shifts its top-left; its size and spin ride along unchanged.
+    return { type: 'rect', x: s.x + dx, y: s.y + dy, w: s.w, h: s.h, rotation: s.rotation };
+  }
   if (s.type === 'polygon') {
     return { type: 'polygon', points: s.points.map((p) => ({ x: round(p.x + dx), y: round(p.y + dy) })) };
   }

@@ -12,7 +12,7 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { normalizeEffect, effectAnimates, effectShows, effectBounds, translateEffectShape, POLYGON_MIN_POINTS } from './effect.js';
+import { normalizeEffect, effectAnimates, effectShows, effectBounds, translateEffectShape, resizeEffectRect, POLYGON_MIN_POINTS } from './effect.js';
 import { paintEffect } from './effect-canvas.js';
 import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
@@ -469,12 +469,12 @@ let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null
 // defaults, the lightTool idiom. The shape comes from the placing press-drag;
 // the common axes are birth defaults (born Shared, ADR-0019).
 const effectTool = normalizeEffect({});
-// The Effect tool's current shape variant (issue #100): the last-picked shape
-// tool id, mirrored on every tool switch like measureTool.shape, so the family
-// button and the placed region's shape never disagree. 'effect' = circle,
-// 'effect-poly' = polygon.
+// The Effect tool's current shape variant (issue #100 / #101): the last-picked
+// shape tool id, mirrored on every tool switch like measureTool.shape, so the
+// family button and the placed region's shape never disagree. 'effect' = circle,
+// 'effect-rect' = rectangle, 'effect-poly' = polygon.
 let effectShapeTool = 'effect';
-let effectPlace = null; // in-flight circle Effect placement (centre → radius drag), or null when idle
+let effectPlace = null; // in-flight circle/rect Effect placement drag, or null when idle
 let effectDrag = null; // in-flight Effect body move / rim-grip resize drag, or null when idle
 let effectTrace = null; // { sceneId, points } while a polygon Effect is being traced (#100), or null
 let effectTraceHover = null; // { p, closing } — the resolved cursor for the trace preview
@@ -1566,11 +1566,14 @@ function effectLayerHtml(o) {
 // Every Effect Region's edit chrome, one HTML layer above the stack — the
 // invisible hit surface (the region's bounds box) that picks and moves the
 // region (the glow itself is DM-visible content, not a grabbable target), plus,
-// for a selected single circle, a resize grip on its rim (Select or the Effect
-// tool, never a locked one — the Light-ring rule). A polygon has no radius grip:
-// it is movable, not resizable (its geometry is the traced chain, #100). Armed
-// by CSS only under those tools; a hidden Effect keeps a findable hit area while
-// its tool is open, matching its ghost.
+// for a selected single region, its shape's edit grips: a circle gets a rim
+// resize grip; a rect gets the Overlay resize handles and a rotate arm on a
+// CSS-rotated frame (#101); a polygon has none — it is movable, not resizable
+// (its geometry is the traced chain, #100). Grips only under Select or the
+// Effect tool, never on a locked one (the Light-ring rule). Armed by CSS only
+// under those tools; a hidden Effect keeps a findable hit area while its tool is
+// open, matching its ghost.
+const RECT_HANDLES = ['nw', 'ne', 'sw', 'se', 'e', 'w', 'n', 's'];
 function effectChromeLayer(scene) {
   const bg = scene.background;
   const single = singleSelected();
@@ -1578,8 +1581,37 @@ function effectChromeLayer(scene) {
   const items = sceneEffects(scene)
     .map((o) => {
       if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
-      const b = effectBounds(o);
       const selected = selection.has(o.id);
+      const editable = selected && single?.id === o.id && !o.locked;
+      // A rect's hit surface is its own (possibly spun) frame — the unrotated box
+      // CSS-rotated about its centre, mirroring an Overlay's edit frame — so the
+      // grabbable area tracks the visible rotated region, and its resize handles
+      // and rotate arm live inside the frame and turn with it.
+      if (o.shape.type === 'rect') {
+        const s = o.shape;
+        const cls = [
+          'effect-hit',
+          'is-rect',
+          selected ? 'is-selected' : '',
+          o.locked ? 'is-locked' : '',
+          o.visible === false ? 'is-hidden' : '',
+          o.shared ? '' : 'is-dm-only',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const spin = s.rotation ? `;transform:rotate(${s.rotation}deg)` : '';
+        const handles = editable
+          ? RECT_HANDLES.map((h) => `<span class="handle ${h}" data-effect-handle="${h}"></span>`).join('') +
+            // The rotate arm reuses the Overlay/selection rotate-arm chrome verbatim
+            // (its stem + round grabber), living inside the spun frame so it turns
+            // with the rect; only its data hook differs (ADR-0019).
+            `<div class="rotate-arm"><span class="rotate-stem"></span>
+               <span class="handle--rotate" data-effect-rotate title="Drag to rotate — hold Shift to snap to 45°"></span></div>`
+          : '';
+        return `<div class="${cls}" data-effect-hit="${o.id}"
+            style="left:${pct(s.x, bg.w)}%;top:${pct(s.y, bg.h)}%;width:${pct(s.w, bg.w)}%;height:${pct(s.h, bg.h)}%${spin}">${handles}</div>`;
+      }
+      const b = effectBounds(o);
       const cls = [
         'effect-hit',
         o.shape.type === 'polygon' ? 'is-poly' : '', // a rectangular bounds hit, not a circle's disc
@@ -1594,7 +1626,7 @@ function effectChromeLayer(scene) {
           style="left:${pct(b.x, bg.w)}%;top:${pct(b.y, bg.h)}%;width:${pct(b.w, bg.w)}%;height:${pct(b.h, bg.h)}%"></div>`;
       // Only a circle carries a rim resize grip; a polygon reshapes by re-tracing.
       const grip =
-        o.shape.type === 'circle' && selected && single?.id === o.id && !o.locked
+        o.shape.type === 'circle' && editable
           ? `<span class="handle effect-radius-grip" data-effect-grip="${o.id}"
               style="left:${pct(o.shape.x + o.shape.r, bg.w)}%;top:${pct(o.shape.y, bg.h)}%"></span>`
           : '';
@@ -3585,6 +3617,11 @@ const ICON_SPARKLES =
 // — a freeform region, distinct from the circle variant's sparkle.
 const ICON_EFFECT_POLYGON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 6-3 9.5H7L4 9z"/></svg>';
+// The rect Effect variant's glyph (issue #101): a tilted, rounded rectangle — a
+// resizable, rotatable box region, distinct from the circle's sparkle and the
+// polygon's freeform pentagon.
+const ICON_EFFECT_RECT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="10" rx="1.5" transform="rotate(-8 12 12)"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -3647,9 +3684,11 @@ const TOOLS = [
   { id: 'token', label: 'Token', key: 'K', icon: ICON_TOKEN, group: 'token' },
   // Effect in its own group — a variant family (ADR-0020): each variant paints a
   // feathered atmosphere region (ADR-0019), differing only in shape. Circle is
-  // press-drag (centre → radius); Polygon is a click-by-click freeform trace
-  // (#100). rect joins the dropdown later (#101).
+  // press-drag (centre → radius); Rectangle is a bounding-box drag with Overlay
+  // resize/rotate handles (#101); Polygon is a click-by-click freeform trace
+  // (#100).
   { id: 'effect', label: 'Circle', key: 'F', icon: ICON_SPARKLES, group: 'effect' },
+  { id: 'effect-rect', label: 'Rectangle', key: 'B', icon: ICON_EFFECT_RECT, group: 'effect' },
   { id: 'effect-poly', label: 'Polygon', key: 'Y', icon: ICON_EFFECT_POLYGON, group: 'effect' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
@@ -3707,6 +3746,7 @@ const isLightTool = () => activeTool === 'light';
 // and the inspector; only the placement gesture branches on the variant.
 const isEffectTool = () => toolGroup(activeTool) === 'effect';
 const isEffectPolygonTool = () => activeTool === 'effect-poly';
+const isEffectRectTool = () => activeTool === 'effect-rect';
 // The Wall tool: trace a light-blocking chain on the map, click by click
 // (ADR-0010, ticket 03).
 const isWallTool = () => activeTool === 'wall';
@@ -4672,7 +4712,9 @@ function effectFormatFields(e) {
 function effectBody(scene) {
   const intro = isEffectPolygonTool()
     ? 'The <b>Effect</b> tool is active (Polygon) — click on the map to trace a freeform region, click the start dot or press <b>Enter</b> to finish, <b>Backspace</b> to undo the last corner, <b>Esc</b> to cancel. Click an existing region to pick it. New Effects are shared.'
-    : 'The <b>Effect</b> tool is active (Circle) — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.';
+    : isEffectRectTool()
+      ? 'The <b>Effect</b> tool is active (Rectangle) — press and drag on the map to place a rectangular Effect Region (drag a bounding box corner to corner), or click an existing region to pick it. New Effects are shared.'
+      : 'The <b>Effect</b> tool is active (Circle) — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.';
   return `
     <div class="inspector-body">
       <p class="insp-sub">${intro}</p>
@@ -4701,7 +4743,9 @@ function effectSelectionBody(scene) {
       <p class="insp-sub">${
         o.shape.type === 'polygon'
           ? 'Drag its body on the map to move it.'
-          : 'Drag its body on the map to move it; drag the rim grip to set its radius.'
+          : o.shape.type === 'rect'
+            ? 'Drag its body on the map to move it; drag a handle to resize (hold Shift to keep its proportions), the top grip to rotate.'
+            : 'Drag its body on the map to move it; drag the rim grip to set its radius.'
       }</p>
       ${effectFormatFields(o)}
       <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete effect</button>
@@ -8780,15 +8824,17 @@ function effectAddObject(shape) {
   };
 }
 
-// Place an Effect Region: press-drag on the map with the Effect tool — press
-// the centre, drag out to the radius — the Measurement-circle draw idiom. The
-// preview canvas paints the real feathered glow as it grows; the release
-// commits it (object/add, born Shared). A press on an existing region's body or
-// rim grip picks/drags it instead (the handler below takes it).
+// Place an Effect Region: press-drag on the map with the Effect tool. The circle
+// variant presses the centre and drags out to the radius (the Measurement-circle
+// idiom); the rectangle variant drags a bounding box corner to corner, born
+// un-rotated (#101). The preview canvas paints the real feathered glow as it
+// grows; the release commits it (object/add, born Shared). A press on an existing
+// region's body, rim grip or a rect handle picks/drags it instead (the handler
+// below takes it).
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isEffectTool() || isEffectPolygonTool() || isPanGesture(e)) return; // the polygon variant traces instead
   if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
-  if (e.target.closest('[data-effect-hit], [data-effect-grip]')) return;
+  if (e.target.closest('[data-effect-hit], [data-effect-grip], [data-effect-handle], [data-effect-rotate]')) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   if (!canvas || !stageEl.contains(canvas)) return;
   const scene = editingScene()?.scene;
@@ -8799,11 +8845,14 @@ stageEl.addEventListener('pointerdown', (e) => {
   }
   e.preventDefault();
   if (selection.size) clearSelection(); // placing on the empty map drops a stale pick (the echo repaints)
+  const start = scenePoint(rect, scene.background, e.clientX, e.clientY);
   effectPlace = {
+    mode: isEffectRectTool() ? 'rect' : 'circle',
     scene: scene.background,
     rect,
-    centre: scenePoint(rect, scene.background, e.clientX, e.clientY),
+    centre: start, // the circle's centre / the rect's first corner
     r: 0,
+    shape: null, // the live rect shape (rect mode)
   };
   canvas.setPointerCapture?.(e.pointerId);
   window.addEventListener('pointermove', onEffectPlaceMove);
@@ -8814,11 +8863,19 @@ function onEffectPlaceMove(e) {
   const d = effectPlace;
   if (!d) return;
   const p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  d.r = Math.hypot(p.x - d.centre.x, p.y - d.centre.y);
+  let shape;
+  if (d.mode === 'rect') {
+    // Bounding box from the pressed corner to the cursor, born un-rotated.
+    shape = { type: 'rect', x: Math.min(d.centre.x, p.x), y: Math.min(d.centre.y, p.y), w: Math.abs(p.x - d.centre.x), h: Math.abs(p.y - d.centre.y), rotation: 0 };
+    d.shape = shape;
+  } else {
+    d.r = Math.hypot(p.x - d.centre.x, p.y - d.centre.y);
+    shape = { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r };
+  }
   const canvas = stageEl.querySelector('[data-effect-preview]');
   if (canvas) {
     paintEffect(canvas, {
-      effect: { ...effectTool, shape: { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r }, visible: true, shared: true },
+      effect: { ...effectTool, shape, visible: true, shared: true },
       background: d.scene,
       onViewer: false,
     });
@@ -8829,9 +8886,13 @@ function onEffectPlaceUp() {
   window.removeEventListener('pointermove', onEffectPlaceMove);
   const d = effectPlace;
   effectPlace = null;
-  if (d && d.r > 0) {
-    // Commit the region as a persisted Object — the server mints the id and
-    // the echo renders it into the stack on every window (ADR-0007).
+  // Commit the region as a persisted Object — the server mints the id and the
+  // echo renders it into the stack on every window (ADR-0007). An empty region
+  // (a zero radius, or a rect with no extent on either axis) is a stray click,
+  // not a placement.
+  if (d && d.mode === 'rect' && d.shape && d.shape.w > 0 && d.shape.h > 0) {
+    sendObject({ type: 'object/add', object: effectAddObject(d.shape) });
+  } else if (d && d.mode !== 'rect' && d.r > 0) {
     sendObject({ type: 'object/add', object: effectAddObject({ type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r }) });
   }
   render(); // rebuild the stage cleanly now the placement is done
@@ -8846,14 +8907,17 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Grab an Effect under Select or the Effect tool: its body moves it, the rim
-// grip resizes it — both live (chrome and glow repaint in place, rAF-coalesced
+// Grab an Effect under Select or the Effect tool: its body moves it; a circle's
+// rim grip resizes it; a rect's Overlay handles resize it and its rotate arm
+// spins it (#101) — all live (chrome and glow repaint in place, rAF-coalesced
 // object/update stream), the light-drag idiom. Shift-click toggles membership in
 // a multi-selection instead of dragging; a locked Effect selects but never drags.
 stageEl.addEventListener('pointerdown', (e) => {
   if (!(isSelectTool() || isEffectTool()) || isPanGesture(e)) return;
-  const grip = e.target.closest('[data-effect-grip]');
-  const hitEl = grip ? null : e.target.closest('[data-effect-hit]');
+  const handleEl = e.target.closest('[data-effect-handle]'); // a rect resize handle
+  const rotateEl = e.target.closest('[data-effect-rotate]'); // a rect rotate grip
+  const grip = e.target.closest('[data-effect-grip]'); // a circle rim grip
+  const hitEl = e.target.closest('[data-effect-hit]'); // the region body / rect frame
   if (!grip && !hitEl) return;
   const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
@@ -8862,7 +8926,10 @@ stageEl.addEventListener('pointerdown', (e) => {
   const o = sceneEffects(scene).find((x) => x.id === id);
   if (!o) return;
   e.preventDefault();
-  if (hitEl && e.shiftKey) {
+  // A press on a handle/rotate grip is a reshape of the already-selected region,
+  // not a pick — leave the selection be. Only a plain body press picks or toggles.
+  const bodyPress = hitEl && !handleEl && !rotateEl && !grip;
+  if (bodyPress && e.shiftKey) {
     // Shift-click: toggle membership, no drag — the row/canvas idiom.
     cameraSelected = false;
     if (selection.has(id)) selection.delete(id);
@@ -8870,7 +8937,7 @@ stageEl.addEventListener('pointerdown', (e) => {
     render();
     return;
   }
-  if (hitEl) {
+  if (bodyPress) {
     cameraSelected = false;
     selection.clear();
     selection.add(id);
@@ -8882,6 +8949,8 @@ stageEl.addEventListener('pointerdown', (e) => {
   const live = stageEl.querySelector('.scene-canvas');
   if (!live) return;
   const rect = live.getBoundingClientRect();
+  const start = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const pivot = o.shape.type === 'rect' ? { x: o.shape.x + o.shape.w / 2, y: o.shape.y + o.shape.h / 2 } : null;
   effectDrag = {
     sceneId: scene.id,
     scene: scene.background,
@@ -8889,9 +8958,14 @@ stageEl.addEventListener('pointerdown', (e) => {
     rect,
     id,
     effect: { ...o },
-    origShape: o.shape, // the pristine geometry a polygon move translates from
-    start: scenePoint(rect, scene.background, e.clientX, e.clientY), // the grab anchor (polygon move)
-    mode: grip ? 'radius' : 'move',
+    origShape: o.shape, // the pristine geometry a polygon/rect move translates from
+    start, // the grab anchor (polygon/rect move, rect resize)
+    mode: handleEl ? 'scale' : rotateEl ? 'rotate' : grip ? 'radius' : 'move',
+    handle: handleEl?.dataset.effectHandle ?? null, // which rect resize handle
+    startRect: pivot ? { ...o.shape } : null, // the pristine rect a resize scales from
+    pivot, // the rect's centre, the rotate axis
+    startAngle: pivot ? (Math.atan2(start.y - pivot.y, start.x - pivot.x) * 180) / Math.PI : 0,
+    startRotation: pivot ? o.shape.rotation : 0,
     patch: null,
   };
   window.addEventListener('pointermove', onEffectDrag);
@@ -8902,14 +8976,37 @@ function onEffectDrag(e) {
   const d = effectDrag;
   if (!d) return;
   let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
-  if (d.mode === 'move' && d.origShape.type === 'polygon') {
-    // A polygon moves as a block: translate every vertex by the drag delta.
-    // Shift snaps the grab anchor to the Grid, so the whole chain steps in grid
+  if (d.mode === 'scale') {
+    // Resize the rect by its handle: a rotated rect's handles sit rotated on
+    // screen, so un-rotate the drag into the rect's own frame first (the onObjMove
+    // idiom). A region free-stretches by default (w and h move independently —
+    // resizeEffectRect); holding the constrain modifier (Shift, the move/rotate
+    // snap key) falls back to the Overlay aspect-locked path verbatim (ADR-0019).
+    const dx = p.x - d.start.x;
+    const dy = p.y - d.start.y;
+    const local = d.startRect.rotation ? rotateAboutDeg({ x: dx, y: dy }, { x: 0, y: 0 }, -d.startRect.rotation) : { x: dx, y: dy };
+    const r = shouldSnap(e)
+      ? scaleOverlay(d.startRect, d.handle, local.x, local.y)
+      : resizeEffectRect(d.startRect, d.handle, local.x, local.y);
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, x: r.x, y: r.y, w: r.w, h: r.h } };
+    d.patch = { shape: { x: r.x, y: r.y, w: r.w, h: r.h } };
+  } else if (d.mode === 'rotate') {
+    // Spin the rect about its centre, the Overlay rotate path: the angle the
+    // pointer has swept about the pivot since the grab, added to the start spin.
+    // Shift snaps to 45° (or free when snapMode is on) — the onRotMove idiom.
+    const delta = (Math.atan2(p.y - d.pivot.y, p.x - d.pivot.x) * 180) / Math.PI - d.startAngle;
+    const rotation = shouldSnap(e) ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
+    if (rotation === d.effect.shape.rotation) return;
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, rotation } };
+    d.patch = { shape: { rotation } };
+  } else if (d.mode === 'move' && d.origShape.type !== 'circle') {
+    // A polygon or rect moves as a block: translate the whole region by the drag
+    // delta. Shift snaps the grab anchor to the Grid, so it steps in grid
     // increments (the circle centre's snap, applied to the moved anchor).
     if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
     const moved = translateEffectShape(d.origShape, p.x - d.start.x, p.y - d.start.y);
     d.effect = { ...d.effect, shape: moved };
-    d.patch = { shape: { points: moved.points } };
+    d.patch = { shape: moved.type === 'polygon' ? { points: moved.points } : { x: moved.x, y: moved.y } };
   } else if (d.mode === 'move') {
     if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
     d.effect = { ...d.effect, shape: { ...d.effect.shape, x: p.x, y: p.y } };
@@ -8926,13 +9023,29 @@ function onEffectDrag(e) {
   scheduleEffectSend();
 }
 
-// Reposition the dragged Effect's hit surface and grip in place, and repaint its
+// Reposition the dragged Effect's hit surface and grips in place, and repaint its
 // glow with the patched shape — no innerHTML rebuild mid-drag (the renderStage
 // guard holds; the paintLightChrome idiom for a region).
 function paintEffectChrome(d) {
   const bg = d.scene;
-  const b = effectBounds(d.effect);
   const pct = (v, size) => (v / size) * 100;
+  // A rect's frame IS its hit surface: reposition the (possibly spun) box from
+  // its own dims; the handles and rotate arm are children and travel with it.
+  if (d.effect.shape.type === 'rect') {
+    const s = d.effect.shape;
+    const frame = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
+    if (frame) {
+      frame.style.left = `${pct(s.x, bg.w)}%`;
+      frame.style.top = `${pct(s.y, bg.h)}%`;
+      frame.style.width = `${pct(s.w, bg.w)}%`;
+      frame.style.height = `${pct(s.h, bg.h)}%`;
+      frame.style.transform = s.rotation ? `rotate(${s.rotation}deg)` : '';
+    }
+    const canvas = stageEl.querySelector(`[data-effect="${cssId(d.id)}"]`);
+    if (canvas) paintEffect(canvas, { effect: d.effect, background: bg, onViewer: false });
+    return;
+  }
+  const b = effectBounds(d.effect);
   const hit = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
   if (hit) {
     hit.style.left = `${pct(b.x, bg.w)}%`;

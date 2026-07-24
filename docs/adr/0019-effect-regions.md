@@ -61,3 +61,15 @@ campaign export/import needs nothing — it round-trips through the same normali
 gate. A future reader wondering why Effects animate un-synced, why reduced motion
 shows a static shimmer, or why an Effect's z-order changes what Fog hides should
 find the reason here.
+
+**Amendment (2026-07-24, #101) — the rect resize free-stretches by default.**
+The rect shape's placement, rotation and *rotate handle* reuse the Overlay paths
+verbatim as above, but its **resize does not aspect-lock by default**. An Overlay
+locks aspect so a photo never distorts (`scaleOverlay`); a feathered atmosphere
+region has no such constraint, and free-stretch (a side handle moves one axis, a
+corner both — `resizeEffectRect`) is the more useful default for shaping a beam or
+a broad wash. Holding the **constrain modifier (Shift)** — the same key that grid-
+snaps a move and 45°-snaps a rotation — falls back to the Overlay aspect-locked
+scale verbatim. So "reuses the Overlay resize/rotate paths verbatim" holds for the
+rotate path and the *locked* resize; the unlocked default is the one deliberate
+divergence, because the region isn't a photo.

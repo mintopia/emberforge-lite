@@ -21,6 +21,11 @@ import {
   effectPolygonAlpha,
   pointInPolygon,
   translateEffectShape,
+  effectRectCorners,
+  effectRectFeatherPx,
+  effectRectAlpha,
+  resizeEffectRect,
+  MIN_EFFECT_RECT,
   EFFECT_KINDS,
   EFFECT_SHAPE_TYPES,
   EFFECT_ANIMATED_KINDS,
@@ -77,10 +82,10 @@ test('a well-formed circle survives the gate; uppercase hex lowers', () => {
 });
 
 test('an unknown or missing shape type falls back to a circle', () => {
-  // rect lands in #101; until then the gate coerces it to circle so a stray
-  // message can never yield a shape the renderer can't paint. polygon (#100) is
-  // now a real shape and keeps its type — see the polygon block below.
-  assert.equal(normalizeEffect({ shape: { type: 'rect', x: 1, y: 2, r: 3 } }).shape.type, 'circle');
+  // circle, rect (#101) and polygon (#100) are the wired shapes; an unknown or
+  // missing type coerces to a circle so a stray message can never yield a shape
+  // the renderer can't paint.
+  assert.equal(normalizeEffect({ shape: { type: 'sphere', x: 1, y: 2, r: 3 } }).shape.type, 'circle');
   assert.equal(normalizeEffect({ shape: 'nope' }).shape.type, 'circle');
   assert.equal(normalizeEffect({}).shape.type, 'circle');
 });
@@ -88,6 +93,7 @@ test('an unknown or missing shape type falls back to a circle', () => {
 test('EFFECT_KINDS and EFFECT_SHAPE_TYPES are the published sets', () => {
   assert.ok(EFFECT_KINDS.includes('arcane'));
   assert.ok(EFFECT_SHAPE_TYPES.includes('circle'));
+  assert.ok(EFFECT_SHAPE_TYPES.includes('rect'));
   assert.ok(EFFECT_SHAPE_TYPES.includes('polygon'));
   for (const k of EFFECT_KINDS) assert.equal(normalizeEffect({ kind: k }).kind, k);
 });
@@ -182,6 +188,131 @@ test('translateEffectShape shifts a circle centre and a polygon chain', () => {
     translateEffectShape({ type: 'polygon', points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }] }, 5, 5),
     { type: 'polygon', points: [{ x: 5, y: 5 }, { x: 15, y: 5 }, { x: 15, y: 15 }] },
   );
+});
+
+// --- rect shape (#101) -------------------------------------------------------
+//
+// A rect Effect is x/y/w/h/rotation — the Overlay placement idiom (overlays.js),
+// so it reuses the Overlay resize/rotate paths verbatim (ADR-0019). Its four
+// (possibly spun) corners are a convex polygon, so the feathered clip is the
+// polygon core evaluated on those corners — one edge-distance fade shared with
+// the freeform shape, never a hard cut line.
+
+test('a well-formed rect survives the gate; rotation wraps into [0, 360)', () => {
+  const e = normalizeEffect({ shape: { type: 'rect', x: 100, y: 50, w: 200, h: 120, rotation: 400 } });
+  assert.deepEqual(e.shape, { type: 'rect', x: 100, y: 50, w: 200, h: 120, rotation: 40 });
+});
+
+test('a rect falls back field by field; negatives floor, a junk rotation reads no spin', () => {
+  const e = normalizeEffect({ shape: { type: 'rect', x: 'x', y: 10, w: -5, h: 30, rotation: 'nope' } });
+  assert.deepEqual(e.shape, { type: 'rect', x: 0, y: 10, w: 0, h: 30, rotation: 0 });
+});
+
+test('effectShapePixels reports a rect size; a zero-thickness rect is nothing', () => {
+  // The shorter side gates emptiness — a rect needs extent on both axes, so a
+  // zero-height "line" is refused like a lineless polygon (rotation is area-
+  // preserving, so it reads the unrotated dims).
+  assert.equal(effectShapePixels({ shape: { type: 'rect', x: 0, y: 0, w: 200, h: 80, rotation: 45 } }), 80);
+  assert.equal(effectShapePixels({ shape: { type: 'rect', x: 0, y: 0, w: 200, h: 0, rotation: 0 } }), 0);
+});
+
+test('effectRectCorners: unrotated is the plain box; a spin turns about the centre', () => {
+  assert.deepEqual(effectRectCorners({ type: 'rect', x: 0, y: 0, w: 100, h: 40, rotation: 0 }), [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 40 },
+    { x: 0, y: 40 },
+  ]);
+  // A 90° spin about the centre (50, 20) swaps the box extents (100×40 → 40×100)
+  // while holding the centre fixed.
+  const b = effectPolygonBounds(effectRectCorners({ type: 'rect', x: 0, y: 0, w: 100, h: 40, rotation: 90 }));
+  assert.equal(Math.round(b.w), 40);
+  assert.equal(Math.round(b.h), 100);
+  assert.ok(Math.abs(b.x + b.w / 2 - 50) < 1e-9 && Math.abs(b.y + b.h / 2 - 20) < 1e-9, 'the centre is preserved');
+});
+
+test('effectBounds wraps a rect; a spin re-boxes it about the same centre', () => {
+  assert.deepEqual(effectBounds({ shape: { type: 'rect', x: 10, y: 20, w: 100, h: 40, rotation: 0 } }), {
+    x: 10,
+    y: 20,
+    w: 100,
+    h: 40,
+  });
+  // A 45° spin of a 100×40 box makes its axis-aligned bounds near-square
+  // (100·cos45 + 40·sin45 ≈ 99 each way), taller than the flat 40 and centred on
+  // the same point (60, 40).
+  const rot = effectBounds({ shape: { type: 'rect', x: 10, y: 20, w: 100, h: 40, rotation: 45 } });
+  assert.ok(rot.h > 40, 'the shorter axis grows under the spin');
+  assert.equal(Math.round(rot.w), 99);
+  assert.equal(Math.round(rot.h), 99);
+  assert.ok(Math.abs(rot.x + rot.w / 2 - 60) < 1e-9 && Math.abs(rot.y + rot.h / 2 - 40) < 1e-9, 'centred the same');
+});
+
+test('the rect feathered clip: full inside, fading to nothing across the edge band', () => {
+  const e = normalizeEffect({ shape: { type: 'rect', x: 0, y: 0, w: 100, h: 100, rotation: 0 }, feather: 0.5 });
+  // Outside the rect paints nothing; the interior well past the band is full.
+  assert.equal(effectRectAlpha(e, { x: -5, y: 50 }), 0);
+  assert.equal(effectRectAlpha(e, { x: 50, y: 50 }), 1);
+  // The band width is feather × half the shorter side (0.5 × 50 = 25 px).
+  const band = effectRectFeatherPx(e);
+  assert.equal(Math.round(band), 25);
+  // Right at an edge the fade bottoms out; mid-band reads partial — never a hard clip.
+  assert.ok(effectRectAlpha(e, { x: 0.5, y: 50 }) < 0.1, 'the edge fades to almost nothing');
+  const mid = effectRectAlpha(e, { x: band / 2, y: 50 });
+  assert.ok(mid > 0 && mid < 1, 'a point mid-band fades partially');
+});
+
+test('feather 0 is never a hard clip for a rect either — a floored fade band', () => {
+  const e = normalizeEffect({ shape: { type: 'rect', x: 0, y: 0, w: 200, h: 200, rotation: 0 }, feather: 0 });
+  assert.ok(effectRectFeatherPx(e) > 0, 'the fade band never collapses to zero (ADR-0019)');
+  assert.ok(effectRectAlpha(e, { x: 0.2, y: 100 }) < 1, 'a point on the edge still fades below full');
+});
+
+test('a rotated rect clips to its spun corners — the effect tracks the transform', () => {
+  const flat = normalizeEffect({ shape: { type: 'rect', x: 0, y: 0, w: 200, h: 40, rotation: 0 }, feather: 0.2 });
+  const spun = normalizeEffect({ shape: { type: 'rect', x: 0, y: 0, w: 200, h: 40, rotation: 90 }, feather: 0.2 });
+  // A point far along the wide flat rect's long axis is well inside it…
+  const p = { x: 180, y: 20 };
+  assert.equal(effectRectAlpha(flat, p), 1);
+  // …but a 90° spin makes the rect tall and thin, so the same point falls outside.
+  assert.equal(effectRectAlpha(spun, p), 0);
+});
+
+test('translateEffectShape shifts a rect by its top-left, keeping its size and spin', () => {
+  assert.deepEqual(translateEffectShape({ type: 'rect', x: 10, y: 20, w: 100, h: 40, rotation: 30 }, 5, -5), {
+    type: 'rect',
+    x: 15,
+    y: 15,
+    w: 100,
+    h: 40,
+    rotation: 30,
+  });
+});
+
+test('resizeEffectRect free-stretches one axis from a side handle, holding the opposite edge', () => {
+  const rect = { x: 100, y: 100, w: 200, h: 120 };
+  // Drag the east edge out by 60 in the rect's own frame: width grows, height and
+  // the west edge (x) stay put — an independent-axis stretch (not aspect-locked).
+  assert.deepEqual(resizeEffectRect(rect, 'e', 60, 0), { x: 100, y: 100, w: 260, h: 120 });
+  // The north edge pulls height up while the south edge (y + h) stays anchored.
+  assert.deepEqual(resizeEffectRect(rect, 'n', 0, -40), { x: 100, y: 60, w: 200, h: 160 });
+  // A wandering perpendicular drag on a side handle is ignored — one axis only.
+  assert.deepEqual(resizeEffectRect(rect, 'e', 60, 99), { x: 100, y: 100, w: 260, h: 120 });
+});
+
+test('resizeEffectRect corners move both axes independently, anchoring the far corner', () => {
+  const rect = { x: 100, y: 100, w: 200, h: 120 };
+  // The SE corner grows w and h from its own drag; the NW corner stays put.
+  assert.deepEqual(resizeEffectRect(rect, 'se', 50, 30), { x: 100, y: 100, w: 250, h: 150 });
+  // The NW corner shrinks both while the SE corner (x + w, y + h) holds.
+  assert.deepEqual(resizeEffectRect(rect, 'nw', 20, 40), { x: 120, y: 140, w: 180, h: 80 });
+});
+
+test('resizeEffectRect floors each side so a handle can never collapse the region', () => {
+  const r = resizeEffectRect({ x: 0, y: 0, w: 100, h: 100 }, 'se', -1000, -1000);
+  assert.equal(r.w, MIN_EFFECT_RECT);
+  assert.equal(r.h, MIN_EFFECT_RECT);
+  assert.ok(MIN_EFFECT_RECT > 0, 'the floor keeps the rect non-empty');
 });
 
 // --- effectShapePixels (the emptiness gate) ---------------------------------

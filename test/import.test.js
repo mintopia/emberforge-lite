@@ -288,6 +288,39 @@ test('an Effect Region round-trips through campaign export→import (pure data, 
   assert.equal(landed.shared, true, 'born Shared, and Shared survives the round-trip');
 });
 
+test('a rect Effect Region round-trips through export→import (spin and all, #101)', () => {
+  // A rect carries no asset either — its x/y/w/h/rotation is pure data, so it
+  // must survive the archive path unchanged, the same gate the circle rides.
+  const src = seededStore();
+  src.apply({ type: 'campaign/create', name: 'Ashfall Reach' }); // id1
+  src.apply({ type: 'scene/create', campaignId: 'id1', name: 'Vault' }); // id2
+  src.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg.png', w: 200, h: 200, mime: 'image/png' },
+  });
+  src.apply({
+    type: 'object/add',
+    id: 'id2',
+    object: { type: 'effect', shape: { type: 'rect', x: 40, y: 50, w: 120, h: 80, rotation: 35 } },
+  });
+  const campaign = src.getState().campaigns[0];
+
+  const zip = new AdmZip();
+  zip.addFile('campaign.json', Buffer.from(JSON.stringify(buildEnvelope(campaign, 'now')), 'utf8'));
+  zip.addFile('scenes/id2/bg.png', PNG_1x1);
+  const parsed = parseImport(zip.toBuffer());
+  assert.equal(parsed.error, undefined, 'the archive parses');
+
+  let n = 0;
+  const { campaign: fresh } = remapCampaignIds(parsed.campaign, () => `new${++n}`);
+  const dst = seededStore();
+  const state = dst.apply({ type: 'campaign/import', campaign: fresh });
+  const landed = state.campaigns.at(-1).scenes[0].objects.find((o) => o.type === 'effect');
+  assert.ok(landed, 'the rect Effect survived the round-trip');
+  assert.deepEqual(landed.shape, { type: 'rect', x: 40, y: 50, w: 120, h: 80, rotation: 35 });
+});
+
 // --- parseImport error codes -----------------------------------------------
 
 test('parseImport: not a zip → not-emberforge', () => {

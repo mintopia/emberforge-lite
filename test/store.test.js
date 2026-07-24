@@ -2318,6 +2318,49 @@ test('a polygon Effect persists, gates emptiness, and moves through the update g
   assert.deepEqual(objectsOf(moved)[0].shape.points, shifted);
 });
 
+test('a rect Effect persists, gates emptiness, and resizes/rotates through the update gate (#101)', () => {
+  const store = storeWithBackground();
+  // A dragged-out rect lands as its own Object, born Shared like a circle Effect.
+  const state = addEffect(store, 'id2', { shape: { type: 'rect', x: 100, y: 80, w: 240, h: 160, rotation: 30 } });
+  const rect = objectsOf(state)[0];
+  assert.equal(rect.type, 'effect');
+  assert.equal(rect.shared, true);
+  assert.deepEqual(rect.shape, { type: 'rect', x: 100, y: 80, w: 240, h: 160, rotation: 30 });
+
+  // A zero-thickness rect is nothing — refused like a lineless polygon.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'rect', x: 0, y: 0, w: 200, h: 0, rotation: 0 } }), null);
+
+  // A resize sends a partial {w,h} shape patch; the untouched x/y/rotation survive.
+  const resized = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { w: 300, h: 120 } },
+  });
+  assert.deepEqual(objectsOf(resized)[0].shape, { type: 'rect', x: 100, y: 80, w: 300, h: 120, rotation: 30 });
+
+  // A rotate sends just {rotation}; it merges and wraps into [0, 360).
+  const spun = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { rotation: 400 } },
+  });
+  assert.equal(objectsOf(spun)[0].shape.rotation, 40, 'a 400° spin wraps to 40°');
+
+  // A move sends {x,y}; w/h/rotation ride through untouched.
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { x: 150, y: 90 } },
+  });
+  assert.deepEqual(objectsOf(moved)[0].shape, { type: 'rect', x: 150, y: 90, w: 300, h: 120, rotation: 40 });
+
+  // A patch that collapses the rect to a zero side is refused (an empty region).
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: rect.id, patch: { shape: { w: 0 } } }), null);
+});
+
 test('the common axes and list plumbing treat an Effect like any Object', () => {
   const store = storeWithBackground();
   const id = objectsOf(addEffect(store, 'id2'))[0].id;
