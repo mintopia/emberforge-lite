@@ -105,7 +105,7 @@ A per-Scene setting (default off, set in the Lighting tab) that puts the party's
 _Avoid_: fog of war mode, vision mode, visibility toggle
 
 **Explored**:
-The parts of a Scene that have ever been inside any Token's Vision while Player Vision is on. Entering a Token's Vision stamps reveal into the Scene's Fog mask permanently — the same mask the DM paints — the moment the Vision reaches it (a drag, a Door opening, a Light turning on). The hide brush re-hides Explored areas; manual paint always wins over history.
+The parts of a Scene that have ever been inside any Token's Vision while Player Vision is on. Entering a Token's Vision stamps reveal into the Scene's Fog mask — the same mask the DM paints — the moment the Vision reaches it (a drag, a Door opening, a Light turning on). Explored reveal is permanent, with one exception: Undo of the edit that caused a reveal also retracts the Explored it stamped (a vision-affecting edit snapshots the mask into its undo entry while Player Vision is on). The hide brush also re-hides Explored areas; manual paint always wins over history.
 _Avoid_: discovered, memory, seen (ambiguous with currently visible)
 
 **Group**:
@@ -127,3 +127,7 @@ _Avoid_: open campaign, current campaign, selected campaign
 **Landing**:
 The neutral state of the DM View when no Campaign is active: no sidebar Scenes and no stage, only the affordances to create, Open, Import, or reopen a Recent Campaign. Where Closing a Campaign leaves the DM, and where launch lands when there is no Presented Scene and no remembered Active Campaign to resume.
 _Avoid_: home, dashboard, empty state, start screen
+
+**Undo History**:
+The per-Scene record of the DM's own edits to the Scene being edited, walked back by Undo and forward by Redo (standard hotkeys; an Edit entry in the application menu). It covers edits to the Scene document — Objects (add, remove, move, resize, rotate, edit, reorder, group, ungroup, paste, and the Visible / Shared / Locked axes), the Grid, the Lighting, Player Vision, and Fog (painted strokes and the Explored a vision-affecting edit stamped) — as one interleaved timeline in the order the edits happened. It does **not** cover the Camera (pan, zoom, 90° rotate, lock — that is navigation, not an edit), a background image swap, or any library-structural action (create / delete / rename / reorder a Campaign or Scene, Present, Import, palette — those keep their own confirmations). It is DM-View-local (the family of ADR-0012 state) and lives only in memory: it survives switching Scenes and back, and is dropped on reload, on Scene delete or reimport, and when another window changes the Scene. Undo/Redo apply live and without ceremony even to the Presented Scene.
+_Avoid_: history (ambiguous), version history, revisions, timeline (the Object stack owns "order")

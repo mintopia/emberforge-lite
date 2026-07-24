@@ -24,6 +24,8 @@ function spyCommands() {
     'closeViewer',
     'openRecent',
     'closeCampaign',
+    'undo',
+    'redo',
     'about',
     'checkForUpdates',
   ];
@@ -311,4 +313,74 @@ test('Delete Campaign… sits below Export/Import in the File menu (destructive,
   const deleteIdx = labels.indexOf('Delete Campaign…');
   assert.ok(exportIdx >= 0 && deleteIdx >= 0, 'both items exist');
   assert.ok(deleteIdx > exportIdx, 'Delete sits below Export');
+});
+
+// --- Edit: Undo / Redo (issue #103, ADR-0021) ----------------------------------
+// The Undo History is DM-View-local, so the menu is a mirror: the renderer pushes
+// { canUndo, canRedo, undoLabel, redoLabel } and these items relabel and grey out
+// from it. They must show their accelerator WITHOUT capturing it — the in-page
+// dispatcher owns Cmd-Z, which is what keeps Cmd-Z in a rename box doing text undo.
+
+// The Edit submenu's first two items, in order.
+function editItems(template) {
+  const edit = template.find((m) => m.label === '&Edit');
+  return edit.submenu.slice(0, 2);
+}
+
+test('Edit leads with Undo / Redo, and they fire the renderer-owned commands', () => {
+  const { commands, calls } = spyCommands();
+  const template = buildMenuTemplate({
+    platform: 'darwin',
+    editState: { canUndo: true, canRedo: true, undoLabel: 'Move Token', redoLabel: 'Move Token' },
+    commands,
+  });
+  const [undo, redo] = editItems(template);
+  assert.equal(undo.label, 'Undo Move Token', 'the label names the action it walks back');
+  assert.equal(redo.label, 'Redo Move Token');
+  undo.click();
+  redo.click();
+  assert.deepEqual(
+    calls.map((c) => c.name),
+    ['undo', 'redo'],
+  );
+});
+
+test('Undo / Redo grey out with a bare verb when there is nothing on the stack', () => {
+  const template = buildMenuTemplate({ platform: 'darwin', commands: {} });
+  const [undo, redo] = editItems(template);
+  assert.equal(undo.label, 'Undo');
+  assert.equal(redo.label, 'Redo');
+  assert.equal(undo.enabled, false);
+  assert.equal(redo.enabled, false);
+});
+
+test('each side enables independently — undone work is redoable with nothing left to undo', () => {
+  const template = buildMenuTemplate({
+    platform: 'darwin',
+    editState: { canUndo: false, canRedo: true, undoLabel: null, redoLabel: 'Move Goblin' },
+    commands: {},
+  });
+  const [undo, redo] = editItems(template);
+  assert.equal(undo.enabled, false);
+  assert.equal(undo.label, 'Undo');
+  assert.equal(redo.enabled, true);
+  assert.equal(redo.label, 'Redo Move Goblin');
+});
+
+test('the items display their shortcut without capturing the key', () => {
+  const mac = editItems(buildMenuTemplate({ platform: 'darwin', commands: {} }));
+  assert.equal(mac[0].accelerator, 'CmdOrCtrl+Z');
+  assert.equal(mac[1].accelerator, 'Shift+CmdOrCtrl+Z', 'macOS redoes with Cmd-Shift-Z');
+  const win = editItems(buildMenuTemplate({ platform: 'win32', commands: {} }));
+  assert.equal(win[1].accelerator, 'CmdOrCtrl+Y', 'Windows/Linux redo the Ctrl-Y way');
+  for (const item of [...mac, ...win]) {
+    assert.equal(item.registerAccelerator, false, 'the in-page dispatcher owns the keypress');
+  }
+});
+
+test('the standard text-editing roles still sit under Edit', () => {
+  const template = buildMenuTemplate({ platform: 'linux', commands: {} });
+  const edit = template.find((m) => m.label === '&Edit');
+  const roles = edit.submenu.map((i) => i.role).filter(Boolean);
+  assert.deepEqual(roles, ['cut', 'copy', 'paste', 'selectAll']);
 });

@@ -93,6 +93,14 @@ import {
 } from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
 import { loadRememberedActive, saveRememberedActive, pruneRememberedActive } from './activeCampaignStore.js';
+import {
+  createUndoHistory,
+  createStalenessGuard,
+  sceneEditSignature,
+  isSceneEdit,
+  undoHotkey,
+  isTextEntry,
+} from './undo.js';
 
 const libraryEl = document.getElementById('library');
 const campaignBridgeEl = document.getElementById('campaign-bridge');
@@ -629,6 +637,16 @@ let fogDrag = null; // in-flight brush stroke, or null when idle
 let fogUndo = []; // [{ sceneId, data: Uint8Array }] newest last
 const FOG_UNDO_MAX = 40;
 
+// --- the Undo History (issue #103, ADR-0021) ---------------------------------
+// The DM's own edits to the Scene being edited, per Scene, in memory only — the
+// same DM-View-local class as editingSceneId (ADR-0012). Undo/Redo apply by
+// re-sending ordinary messages, so the server reducer stays history-free and the
+// change reaches the Viewer for free. `undoStaleness` answers the one question
+// the client stack can't assume: did somebody else change this Scene under us?
+// (The Fog stroke stack above is still separate; a later slice folds it in.)
+const undoHistory = createUndoHistory();
+const undoStaleness = createStalenessGuard();
+
 const sync = connectSync({
   onState(next) {
     state = next;
@@ -638,6 +656,12 @@ const sync = connectSync({
     // Prune orphaned localStorage against live ids (ADR-0012/§4).
     pruneViewState(viewStore, allSceneIds());
     pruneRememberedActive(viewStore, liveCampaignIds());
+    // A Scene that is gone (deleted, or replaced by a reimport) takes its Undo
+    // History with it, and a Scene another window edited loses its stack —
+    // the client stack is only valid while we are its sole author (ADR-0021).
+    undoHistory.prune(allSceneIds());
+    undoStaleness.prune(allSceneIds());
+    dropStaleUndoHistory();
     // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
     // the fresh snapshot before rendering (ADR-0018 §3.8).
     reassertPendingPresentStop();
@@ -762,6 +786,19 @@ function reapplyOptimistic(s) {
 const relaySend = sync.send;
 sync.send = (message) => {
   if (recordOptimistic(message)) scheduleStateRender();
+  if (isSceneEdit(message)) {
+    // A change we sent is, by definition, our own. Note the moment so the
+    // staleness guard can tell the echo of our own edit from another window's
+    // (ADR-0021) — there is no author id on the wire, so recency is the answer.
+    // Only Scene edits count: a Camera pan streams sends too, and holding the
+    // window open on those would let a foreign edit slip past as ours.
+    undoStaleness.localEdit(message.id, Date.now());
+    // And a new edit abandons the branch Redo was holding — including an edit
+    // that isn't on the rail yet (a Fog stroke), which would otherwise leave a
+    // step ahead of it that no longer makes sense. An Undo/Redo replaying its
+    // own commands is not a new edit, so it is exempt.
+    if (!undoReplaying) undoHistory.clearRedo(message.id);
+  }
   relaySend(message);
 };
 
@@ -784,6 +821,132 @@ function scheduleStateRender() {
     render();
   });
 }
+
+// --- Undo / Redo -------------------------------------------------------------
+// The rail every undoable edit hangs off (ADR-0021). An edit records ONE entry
+// per gesture — a pair of commands plus the action name the Edit menu shows —
+// and Undo/Redo apply an entry by calling its command, which re-sends an
+// ordinary message. Nothing here knows what a command does; that keeps the stack
+// open to a Fog-mask snapshot in a later slice.
+
+// True while an Undo or Redo is replaying its own commands. Their sends are the
+// one kind that must NOT count as a new edit — a redo that cleared the redo
+// stack on its way through would leave nothing to walk forward to.
+let undoReplaying = false;
+
+// Which rail the DM's most recent edit landed on. Fog still keeps its own
+// per-stroke stack until a later slice folds it into this timeline (ADR-0021),
+// and with two stacks the dispatcher has to know which one "the last thing I
+// did" is on — otherwise Cmd-Z right after a Fog stroke would walk back an
+// older Object move instead. Interim scaffolding; it goes when Fog joins.
+let lastEditRail = null; // 'scene' | 'fog' | null
+
+// Record a completed edit against the Scene it happened on, and refresh the
+// native Edit menu. Every producer goes through here rather than touching the
+// stack, so the menu can never drift from the Undo History.
+function pushUndoEntry(sceneId, entry) {
+  undoHistory.push(sceneId, entry);
+  lastEditRail = 'scene';
+  pushEditMenuState();
+}
+
+// Walk the edited Scene's Undo History back one step (or forward, for redo).
+// Returns whether anything happened, so the key dispatcher only swallows the
+// shortcut when it did. The command sends through sync.send, so the optimistic
+// layer repaints immediately and the server's broadcast carries the change to
+// the Viewer — live and silent, even on the Presented Scene.
+function undoScene() {
+  return replayStep(undoHistory.undo(editingSceneId), 'undo');
+}
+
+function redoScene() {
+  return replayStep(undoHistory.redo(editingSceneId), 'redo');
+}
+
+function replayStep(entry, direction) {
+  if (!entry) return false;
+  undoReplaying = true;
+  try {
+    entry[direction]();
+  } finally {
+    undoReplaying = false;
+  }
+  pushEditMenuState();
+  return true;
+}
+
+// Did the edited Scene change underneath us? Run on every state echo, but only
+// when there is a stack worth protecting — and the guard's own `busy` check
+// keeps the frame-rate echoes of our own drag from ever building a signature.
+function dropStaleUndoHistory() {
+  const sceneId = editingSceneId;
+  if (!sceneId || !undoHistory.hasHistory(sceneId)) return;
+  const stale = undoStaleness.observe(
+    sceneId,
+    () => sceneEditSignature(findScene(sceneId)?.scene),
+    Date.now(),
+    pointerGestureInFlight(), // our own drag is still painting — nothing to judge yet
+  );
+  if (!stale) return;
+  undoHistory.clear(sceneId);
+  undoStaleness.forget(sceneId);
+  pushEditMenuState();
+}
+
+// The edited Scene changed. The Undo History itself is per Scene and
+// deliberately survives the switch (edit Scene A, go to B and back — A's stack
+// is intact) — but the Scene we have just opened may have been changed by
+// another window while we were away, so it is checked against the baseline it
+// had when we left it before its stack is trusted again.
+function onEditedSceneChanged() {
+  dropStaleUndoHistory();
+  pushEditMenuState();
+}
+
+// Push the top of each stack to the native Edit menu (desktop only; a plain
+// browser has no menu to feed). Deduped on a signature, the same shape as
+// app-menu.js's campaignSignature — a drag streams entries, and rebuilding the
+// application menu per frame is not free.
+let lastEditMenuSignature = null;
+function pushEditMenuState() {
+  const menuState = undoHistory.state(editingSceneId);
+  const signature = JSON.stringify(menuState);
+  if (signature === lastEditMenuSignature) return;
+  lastEditMenuSignature = signature;
+  window.emberforge?.setEditMenuState?.(menuState);
+}
+
+// Undo one step of whatever the DM last did. Redo is the Scene stack's alone:
+// Fog's interim stack has no forward direction (giving Fog a Redo is exactly
+// what folding it in buys, in a later slice).
+function undoStep() {
+  return lastEditRail === 'fog' ? undoFog() || undoScene() : undoScene() || undoFog();
+}
+
+// The Edit menu's Undo / Redo items drive these from the main process, the same
+// renderer-owned-flow bridge Close Campaign uses (app-menu.js). The in-page
+// dispatcher below owns the actual keypress. The menu's enabled state is read
+// from the Scene stack alone, so a click can only ever arrive when there is a
+// Scene step to take — but it goes through the same door as the hotkey so the
+// two can never mean different things.
+window.emberforgeUndo = () => {
+  undoStep();
+};
+window.emberforgeRedo = () => {
+  redoScene();
+};
+
+// The ONE owner of Cmd-Z / Cmd-Shift-Z / Ctrl-Y. Undo used to be Fog's alone,
+// with its own keydown listener; consolidating it here means the shortcut can
+// never have two competing handlers as more edit kinds join the stack. A
+// keypress inside something that types is the field's own text undo and is left
+// well alone, and the shortcut is only consumed when something actually happened.
+window.addEventListener('keydown', (e) => {
+  const action = undoHotkey(e);
+  if (!action || isTextEntry(e.target)) return;
+  const acted = action === 'redo' ? redoScene() : undoStep();
+  if (acted) e.preventDefault();
+});
 
 // A themed confirm dialog: resolves true if the DM confirms, false on Cancel or
 // Esc. Replaces the OS confirm(), which dropped a light system dialog into the
@@ -945,6 +1108,7 @@ function reconcileEditing() {
     editingSceneId = next.editingSceneId;
     resetView();
     restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+    onEditedSceneChanged();
   }
   canonicalizeHash();
   // Keep the remembered record a faithful mirror of active state, like the hash:
@@ -1068,6 +1232,7 @@ function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(n
   editingSceneId = targetSceneId;
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (or defaults)
+  onEditedSceneChanged();
   canonicalizeHash();
   rememberActive(); // persist the switch/Close so relaunch resumes it (ADR-0018 §4)
   render(); // render's reconcileEditing constrains a foreign target to the Campaign
@@ -1133,6 +1298,7 @@ function openForEditing(sceneId) {
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  onEditedSceneChanged();
   rememberActive(); // remember the last-open Scene so relaunch resumes it (ADR-0018 §4)
   // Push a history entry so back/forward walk the DM's scene-switch history.
   if (found) {
@@ -5962,6 +6128,11 @@ async function runCampaignImport(bytes) {
     );
     if (commit.ok) {
       task.done();
+      // An import rewrites Scenes wholesale — in replace mode, over Scenes that
+      // may be sitting under a live Undo History. Every stack is stale against
+      // what just landed, so drop the lot (ADR-0021).
+      undoHistory.clearAll();
+      pushEditMenuState();
       // Importing a Campaign makes the resulting Campaign the Active Campaign (new and
       // replace modes). Read the id from the response (index.js returns it after the
       // commit's broadcast, so the broadcast may already have landed) and check-then-pend
@@ -7148,6 +7319,15 @@ function beginGroupMove(e, scene) {
                 },
     ),
   };
+  // Coalescing (ADR-0021): the whole drag is ONE Undo entry, so the pre-drag
+  // geometry is captured here at pointerdown and the entry is committed at
+  // pointerup — not per streamed frame, which would make Cmd-Z nudge the Object
+  // back a frame at a time. Only a move drag arms this; a resize or rotate drag
+  // builds its objDrag elsewhere and joins the rail in a later slice.
+  objDrag.undo = {
+    label: moveUndoLabel(movable),
+    before: objDrag.items.map((item) => ({ objectId: item.id, patch: dragPatch(item, 'start') })),
+  };
   canvas.setPointerCapture?.(e.pointerId);
   window.addEventListener('pointermove', onObjMove);
   window.addEventListener('pointerup', onObjUp, { once: true });
@@ -7255,9 +7435,70 @@ function snapOverlayScale(d, item) {
 
 function onObjUp() {
   window.removeEventListener('pointermove', onObjMove);
-  if (objDrag) sendObjDrag(); // flush the final geometry before releasing
+  if (objDrag) {
+    sendObjDrag(); // flush the final geometry before releasing
+    // The whole gesture lands on the stack as one step, against where it ended.
+    commitMoveUndo(objDrag, objDrag.items.map((item) => ({ objectId: item.id, patch: dragPatch(item, 'end') })));
+  }
   objDrag = null;
   render(); // rebuild from the (soon-to-be-echoed) authoritative state
+}
+
+// The action name a move drag shows in the Edit menu ("Undo Move Goblin"). One
+// Object reads by its display name — the DM's own label when it has one — so the
+// menu names the thing that actually moved.
+function moveUndoLabel(movable) {
+  if (selectedGroupId) return 'Move Group';
+  if (movable.length === 1) return `Move ${objectDisplayName(movable[0])}`;
+  return `Move ${movable.length} Objects`;
+}
+
+// Commit a finished move gesture to the Undo History as a single entry. `before`
+// (snapshotted at pointerdown, on the gesture's own `undo` descriptor) and
+// `after` are both lists of { objectId, patch }: both directions replay ordinary
+// object/update messages — the same ones the gesture itself streamed — so
+// undoing syncs to the Viewer with no new server contract (ADR-0021). A press
+// that selected without moving anything records nothing.
+function commitMoveUndo(d, after) {
+  if (!d?.undo || !after) return; // not a move gesture, or it never moved
+  const before = d.undo.before;
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const sceneId = d.sceneId;
+  const send = (patches) => () => {
+    for (const p of patches) sync.send({ type: 'object/update', id: sceneId, objectId: p.objectId, patch: p.patch });
+  };
+  pushUndoEntry(sceneId, { label: d.undo.label, undo: send(before), redo: send(after) });
+}
+
+// Where a single-Object gesture landed, in the same list form. A Token chip, a
+// Light marker, an Effect body and a Door line each run their own gesture loop
+// (each paints its own chrome in place) and stream one patch, held in `d.patch`
+// — the very message the gesture last sent. Null when it never moved.
+function pointMoveAfter(d) {
+  return d?.patch ? [{ objectId: d.id, patch: d.patch }] : null;
+}
+
+// The geometry patch for one dragged item, at the `'start'` snapshot taken at
+// pointerdown or where it stands at the `'end'`. One shape for both, so the Undo
+// entry replays exactly the message the drag streamed, just pointed the other way.
+function dragPatch(item, phase) {
+  const start = phase === 'start';
+  if (item.type === 'overlay') return { ...(start ? item.startRect : item.rect) };
+  if (item.type === 'text') {
+    const t = start ? item.startT : item.t;
+    return { x: t.x, y: t.y, w: t.w, size: t.size };
+  }
+  if (item.type === 'drawing') {
+    const dr = start ? item.startD : item.d;
+    return { strokes: dr.strokes, thickness: dr.thickness };
+  }
+  if (item.type === 'light' || item.type === 'token') {
+    const l = start ? item.startL : item.l;
+    return { x: l.x, y: l.y };
+  }
+  return start
+    ? { origin: { ...item.startOrigin }, end: { ...item.startEnd } }
+    : { origin: item.m.origin, end: item.m.end };
 }
 
 // Move each dragged element in place — no re-render, so the node under the
@@ -8010,11 +8251,14 @@ function pushFogUndo(sceneId) {
   if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
   fogUndo.push({ sceneId, data: dmFog.mask.data.slice() });
   if (fogUndo.length > FOG_UNDO_MAX) fogUndo.shift();
+  lastEditRail = 'fog'; // Cmd-Z means "the stroke I just painted" (ADR-0021, interim)
 }
 
 // Undo the last Fog stroke on the presented Scene: restore the snapshot, repaint,
 // and persist the restored mask so the Viewer re-syncs to it. Returns whether an
-// undo actually happened, so the key handler only swallows Ctrl-Z when it did.
+// undo actually happened, so the single keydown dispatcher (the Undo/Redo rail
+// above) knows whether to fall through. Still its own stack until a later slice
+// folds Fog into the Scene timeline (ADR-0021).
 function undoFog() {
   const presented = editingScene();
   const scene = presented?.scene;
@@ -8033,16 +8277,6 @@ function undoFog() {
   persistFog(scene.id, presented.campaign); // broadcast the restored mask to the Viewer
   return true;
 }
-
-// Ctrl/Cmd-Z undoes the last Fog stroke. Ignored while typing in a field, and it
-// only consumes the shortcut when an undo actually fired.
-window.addEventListener('keydown', (e) => {
-  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
-  if (e.key !== 'z' && e.key !== 'Z') return;
-  const t = e.target;
-  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if (undoFog()) e.preventDefault();
-});
 
 // A Fog stroke relayed from another DM window (the server never echoes our own):
 // replay it into our live mask so both windows stay in step.
@@ -8755,6 +8989,9 @@ stageEl.addEventListener('pointerdown', (e) => {
     light: { ...o },
     mode: grip ? 'radius' : 'move',
     patch: null,
+    // A marker move is the Light gesture on the Undo rail this slice; a radius
+    // drag is a resize and joins later.
+    undo: grip ? null : { label: `Move ${objectDisplayName(o)}`, before: [{ objectId: id, patch: { x: o.x, y: o.y } }] },
   };
   // No pointer capture: the select render above already rebuilt the canvas
   // node (capturing on the detached one throws), and the window listeners
@@ -8836,6 +9073,7 @@ function onLightUp() {
   if (lightDrag?.patch) {
     sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
   }
+  commitMoveUndo(lightDrag, pointMoveAfter(lightDrag)); // one drag, one step
   lightDrag = null;
   render();
 }
@@ -9002,6 +9240,23 @@ stageEl.addEventListener('pointerdown', (e) => {
     startRotation: pivot ? o.shape.rotation : 0,
     patch: null,
   };
+  // A body move is the Effect gesture on the Undo rail this slice (a resize,
+  // rotate or radius drag joins later): the pre-drag geometry is the pristine
+  // shape, in the same partial-`shape` form the move streams.
+  if (effectDrag.mode === 'move') {
+    effectDrag.undo = {
+      label: `Move ${objectDisplayName(o)}`,
+      before: [
+        {
+          objectId: id,
+          patch:
+            o.shape.type === 'polygon'
+              ? { shape: { points: o.shape.points } }
+              : { shape: { x: o.shape.x, y: o.shape.y } },
+        },
+      ],
+    };
+  }
   window.addEventListener('pointermove', onEffectDrag);
   window.addEventListener('pointerup', onEffectUp, { once: true });
 });
@@ -9114,6 +9369,7 @@ function onEffectUp() {
   if (effectDrag?.patch) {
     sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
   }
+  commitMoveUndo(effectDrag, pointMoveAfter(effectDrag)); // one drag, one step
   effectDrag = null;
   render();
 }
@@ -9326,6 +9582,8 @@ stageEl.addEventListener('pointerdown', (e) => {
     id,
     token: { ...o },
     patch: null,
+    // The pre-drag position, for the one Undo entry this whole gesture becomes.
+    undo: { label: `Move ${objectDisplayName(o)}`, before: [{ objectId: id, patch: { x: o.x, y: o.y } }] },
   };
   window.addEventListener('pointermove', onTokenDrag);
   window.addEventListener('pointerup', onTokenUp, { once: true });
@@ -9403,6 +9661,7 @@ function onTokenUp() {
   if (tokenDrag?.patch) {
     sync.send({ type: 'object/update', id: tokenDrag.sceneId, objectId: tokenDrag.id, patch: tokenDrag.patch });
   }
+  commitMoveUndo(tokenDrag, pointMoveAfter(tokenDrag)); // one drag, one step
   tokenDrag = null;
   render();
 }
@@ -9940,6 +10199,7 @@ function onWallEditUp() {
   if (!d) return;
   if (d.moved) {
     if (d.patch) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: d.patch });
+    commitMoveUndo(d, pointMoveAfter(d)); // one drag, one step (a Door body move)
     render();
     return;
   }
@@ -10171,6 +10431,13 @@ function beginDoorLinePress(e, door) {
     moved: false,
     live: null,
     patch: null,
+    // A Door is the one chain that moves as a unit, so its line drag is a move
+    // like any other and joins the Undo rail (a Wall's vertex edit reshapes
+    // rather than moves, and waits for a later slice).
+    undo: {
+      label: `Move ${objectDisplayName(door)}`,
+      before: [{ objectId: door.id, patch: { points: door.points } }],
+    },
   };
   window.addEventListener('pointermove', onWallEditMove);
   window.addEventListener('pointerup', onWallEditUp, { once: true });
