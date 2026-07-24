@@ -898,10 +898,10 @@ body {
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-trace) {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-edit):not(.is-effect-trace) {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-trace)
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-edit):not(.is-effect-trace)
   .camera:not(.is-locked) {
   cursor: move;
 }
