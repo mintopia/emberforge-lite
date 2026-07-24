@@ -12,7 +12,7 @@ import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
+import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
@@ -79,6 +79,7 @@ import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneV
 import { loadRememberedActive, saveRememberedActive, pruneRememberedActive } from './activeCampaignStore.js';
 
 const libraryEl = document.getElementById('library');
+const campaignBridgeEl = document.getElementById('campaign-bridge');
 const stageEl = document.getElementById('stage');
 const toolbarEl = document.getElementById('toolbar');
 const inspectorEl = document.getElementById('inspector');
@@ -242,17 +243,20 @@ function clearSelection() {
   selection.clear();
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = null;
 }
 function selectOnly(id) {
   selection.clear();
   selection.add(id);
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = id;
 }
 function toggleSelected(id) {
   if (!selection.delete(id)) selection.add(id);
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = id;
 }
 // The picked Objects in stack order — the working set every group action runs over.
 function selectedObjects() {
@@ -317,6 +321,9 @@ function pruneSelection() {
   // its id is top-level, so it's checked against the raw stack.
   const topLevel = new Set(sceneObjects(editingScene()?.scene).map((o) => o.id));
   if (selectedGroupId && !topLevel.has(selectedGroupId)) selectedGroupId = null;
+  // A vanished anchor can't originate a range — drop it so the next shift-click
+  // falls back to a plain pick instead of ranging from a dead id.
+  if (selectionAnchor && !live.has(selectionAnchor)) selectionAnchor = null;
 }
 // A Measurement shape id as its display name ('ruler' → 'Ruler') — shape ids
 // double as the measure tools' ids, so this serves both.
@@ -384,6 +391,12 @@ let activeTypeFilters = new Set();
 // Mutually exclusive with cameraSelected (the Camera isn't in the stack and
 // can't join a group).
 const selection = new Set();
+// The anchor for shift-range picks (ticket 03): the id of the last row picked by
+// a plain or cmd/ctrl click. A shift-click selects the contiguous run of Object
+// rows from this anchor to the clicked row (standard list-box range behaviour).
+// A range pick leaves the anchor put, so shifting the other end re-picks from the
+// same origin; null when nothing anchors a range yet.
+let selectionAnchor = null;
 // The internal copy/paste clipboard (ticket 03): the last copied payload, held
 // in memory only — no navigator.clipboard, lost on reload, shared across every
 // Scene this window edits. `lastPointer` tracks the cursor's screen point so a
@@ -2036,14 +2049,21 @@ function renderStage() {
 
   const editing = editingScene();
   if (!editing) {
-    stageEl.innerHTML = `
-      <div class="stage-card stage-card--empty">
-        <h1 class="stage-title">No Scene selected</h1>
-        <p class="hint">Create a Campaign and a Scene in the library, then pick one
-          to edit it. When it's ready, put it on air to send it to the Viewer.</p>
-      </div>`;
+    // Landing (no Campaign open, ADR-0018): the whole main panel becomes the home
+    // surface — welcome, the core loop for first-timers, New / Import, and Recent
+    // campaigns. The sidebar is hidden in this state (renderLibrary), so home is the
+    // only thing on screen.
+    if (!activeCampaign()) {
+      renderHome();
+      return;
+    }
+    // A Campaign is open but no Scene is on the stage: invite the next step in the
+    // Campaign's own terms — create its first Scene, or pick one that already exists.
+    delete stageEl.dataset.home;
+    stageEl.innerHTML = renderCampaignEmpty(activeCampaign());
     return;
   }
+  delete stageEl.dataset.home;
 
   const { scene, campaign } = editing;
   if (scene.background) {
@@ -2106,7 +2126,7 @@ function renderStage() {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
-        <h1 class="stage-title">Add a background</h1>
+        <h2 class="stage-title">Add a background</h2>
         <p class="hint">Drag an image here, or click to choose a file. Its pixel
           size sets this Scene's Scene Space.</p>
       </div>`;
@@ -2114,72 +2134,135 @@ function renderStage() {
 }
 
 // The sidebar shows only the Active Campaign (ADR-0018); every other Campaign is
-// reached through the app menu / the Landing Recent list, never a sidebar switcher.
-// With no Active Campaign (null → Landing) it renders the Landing panel instead.
+// reached through the app menu / the home Recent list, never a sidebar switcher.
+// With no Active Campaign (null → Landing) the sidebar is hidden entirely and the
+// home surface (renderStage → renderHome) carries New / Import / Recent instead —
+// so a blank app is one focused panel, not a near-empty rail beside a muted stage.
 function renderLibrary() {
   const active = activeCampaign();
+  document.querySelector('.app')?.classList.toggle('is-landing', !active);
+  // The open Campaign's name is the window/tab title (the sidebar no longer shows
+  // it) so the DM always knows what's open; Landing falls back to the app name.
+  document.title = active ? `${active.name} — EmberForge Lite` : 'EmberForge Lite — DM View';
+  renderCampaignBridge(active);
   if (!active) {
-    libraryEl.innerHTML = renderLanding();
+    libraryEl.innerHTML = '';
     return;
   }
   libraryEl.innerHTML = renderCampaign(active);
   wireDragAndDrop();
 }
 
-// The Landing panel (ADR-0018): the neutral state with no Campaign open. New /
-// Import reuse the existing header actions (the delegated handler clicks the header
-// buttons — the ADR-0016 menu-bridge idiom); the Recent list reopens an existing
-// Campaign by activating it. (Cross-launch "recently opened" ordering is a later
-// slice; for now this simply lists the library so every Campaign stays reachable
-// once the sidebar shows only the active one.)
-function renderLanding() {
-  const others = [...state.campaigns].sort((a, b) => a.name.localeCompare(b.name));
-  const recent = others.length
-    ? `<ul class="landing-recent" role="list">
-         ${others
-           .map(
-             (c) => `<li>
-             <button type="button" class="landing-recent-item" data-action="open-campaign" data-id="${c.id}">
-               <span class="landing-recent-name">${esc(c.name)}</span>
-               <span class="count">${c.scenes.length}</span>
+// The home surface (Landing, ADR-0018): the neutral state with no Campaign open,
+// rendered in the main panel with the sidebar hidden. First-timers get the core
+// loop spelled out; returning DMs get their Recent campaigns to reopen. New /
+// Import reuse the header actions via the menu-bridge idiom (ADR-0016); Open
+// reactivates a Campaign. The rebuild is skipped when the campaign list is
+// unchanged, so unrelated state echoes never replay the entrance or steal focus.
+function renderHome() {
+  const campaigns = [...state.campaigns].sort((a, b) => a.name.localeCompare(b.name));
+  const sig = campaigns.map((c) => `${c.id}:${c.name}:${c.scenes.length}`).join('|');
+  if (stageEl.querySelector('.home') && stageEl.dataset.home === sig) return;
+  stageEl.dataset.home = sig;
+
+  const firstRun = campaigns.length === 0;
+  // The core loop is a real sequence — Campaign → Scene+map → on air — so numbering
+  // it is earned, not decoration. Shown only first-run; returning DMs already know it.
+  const steps = firstRun
+    ? `<ol class="home-steps">
+         <li>
+           <span class="home-step-n">1</span>
+           <span class="home-step-t"><b>Create a campaign</b>Your scenes and maps live together in one place.</span>
+         </li>
+         <li>
+           <span class="home-step-n">2</span>
+           <span class="home-step-t"><b>Build a scene</b>Drop in a map, then add a grid, fog, and lighting.</span>
+         </li>
+         <li>
+           <span class="home-step-n">3</span>
+           <span class="home-step-t"><b>Put it on air</b>Open the Viewer on your TV — players see just your camera frame.</span>
+         </li>
+       </ol>`
+    : '';
+
+  const recent = campaigns.length
+    ? `<section class="home-recent">
+         <h2 class="home-subhead">Recent campaigns</h2>
+         <ul class="home-recent-list" role="list">
+           ${campaigns
+             .map((c) => {
+               const n = c.scenes.length;
+               return `<li>
+             <button type="button" class="home-recent-item" data-action="open-campaign" data-id="${c.id}">
+               <span class="home-recent-name">${esc(c.name)}</span>
+               <span class="home-recent-count">${n} ${n === 1 ? 'scene' : 'scenes'}</span>
+               <span class="home-recent-go" aria-hidden="true">›</span>
              </button>
-           </li>`,
-           )
-           .join('')}
-       </ul>`
-    : `<p class="empty">No campaigns yet.</p>`;
-  return `
-    <div class="landing">
-      <h3 class="landing-title">No campaign open</h3>
-      <p class="landing-hint">Create a new Campaign or open an existing one to start.</p>
-      <div class="landing-actions">
-        <button type="button" class="btn" data-action="new-campaign">+ New campaign</button>
-        <button type="button" class="btn btn--ghost" data-action="import-campaign">Import…</button>
+           </li>`;
+             })
+             .join('')}
+         </ul>
+       </section>`
+    : '';
+
+  stageEl.innerHTML = `
+    <div class="home">
+      <div class="home-inner">
+        <span class="home-glow" aria-hidden="true"></span>
+        <h2 class="home-title">Ready when you are</h2>
+        <p class="home-lede">Prep your maps in the DM View, then reveal exactly what
+          your players should see on the Viewer.</p>
+        ${steps}
+        <div class="home-actions">
+          <button type="button" class="btn btn--primary" data-action="new-campaign">+ New campaign</button>
+          <button type="button" class="btn btn--ghost" data-action="import-campaign">Import…</button>
+        </div>
+        ${recent}
       </div>
-      <h4 class="landing-subhead">Recent campaigns</h4>
-      ${recent}
     </div>`;
 }
 
+// The main-panel empty state while a Campaign is open but no Scene is on the stage.
+// With zero Scenes it invites the first one directly; with Scenes present it points
+// at the sidebar list. (The sidebar is visible here — there is a Campaign to show.)
+function renderCampaignEmpty(campaign) {
+  if (campaign.scenes.length === 0) {
+    return `
+      <div class="stage-card">
+        <h2 class="stage-title">${esc(campaign.name)} is ready</h2>
+        <p class="stage-sub">Add your first scene, then drop in a map to frame what
+          your players see.</p>
+        <button type="button" class="btn btn--primary" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
+      </div>`;
+  }
+  return `
+    <div class="stage-card stage-card--empty">
+      <h2 class="stage-title">Pick a scene</h2>
+      <p class="hint">Choose a scene from the sidebar to edit it. When it’s ready, put
+        it on air to send it to the Viewer.</p>
+    </div>`;
+}
+
+// The sidebar body is now just the open Campaign's Scene list — its name and
+// lifecycle actions (Export / Rename / Delete) moved to the desktop File menu.
 function renderCampaign(campaign) {
   const scenes = campaign.scenes.map((s) => renderScene(s, campaign)).join('');
   return `
-    <details class="campaign" open draggable="true" data-campaign="${campaign.id}">
-      <summary>
-        <span class="caret">▸</span>
-        <span class="campaign-name">${esc(campaign.name)}</span>
-        <span class="count">${campaign.scenes.length}</span>
-        <span class="row-actions">
-          <button class="btn btn--ghost btn--icon" data-action="campaign-export" data-id="${campaign.id}" title="Export campaign" aria-label="Export campaign ${esc(campaign.name)}">${ICON_DOWNLOAD}</button>
-          <button class="btn btn--ghost btn--icon" data-action="campaign-rename" data-id="${campaign.id}" title="Rename campaign" aria-label="Rename campaign">${ICON_EDIT}</button>
-          <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">${ICON_TRASH}</button>
-        </span>
-      </summary>
-      <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
-        ${scenes || '<p class="empty empty--scenes">No scenes yet.</p>'}
-        <button class="new-scene" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
-      </div>
-    </details>`;
+    <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
+      ${scenes || '<p class="empty empty--scenes">No scenes yet.</p>'}
+      <button class="new-scene" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
+    </div>`;
+}
+
+// The hidden per-Campaign controls the File menu drives (ADR-0016): Export /
+// Rename / Delete, keyed by the Active Campaign's id so the menu resolves them
+// from the DM's hash route and clicks the matching one. Empty in Landing.
+function renderCampaignBridge(campaign) {
+  campaignBridgeEl.innerHTML = campaign
+    ? `<button type="button" data-action="campaign-export" data-id="${campaign.id}"></button>
+       <button type="button" data-action="campaign-rename" data-id="${campaign.id}"></button>
+       <button type="button" data-action="campaign-delete" data-id="${campaign.id}"></button>`
+    : '';
 }
 
 function renderScene(scene, campaign) {
@@ -2566,8 +2649,8 @@ function objectListSection(scene, campaign) {
                 title="Add image" aria-label="Add an image to the Scene">${ICON_IMAGE}</button>
       </summary>
       ${typeFilterBarHtml()}
-      ${cameraRowHtml(scene)}
-      <div class="obj-list" data-obj-list role="group" aria-label="Objects, front to back">
+      <div class="obj-list" data-obj-list role="listbox" aria-multiselectable="true" aria-label="Objects, front to back">
+        ${cameraRowHtml(scene)}
         ${body}
       </div>
     </details>`;
@@ -2580,7 +2663,7 @@ function cameraRowHtml(scene) {
   const locked = cameraLockedNow();
   return `
     <div class="obj-row obj-row--camera${cameraHidden ? ' is-hidden' : ''}${cameraSelected ? ' is-selected' : ''}"
-         data-cam-select role="button" aria-pressed="${cameraSelected}" tabindex="0">
+         data-cam-select role="option" aria-selected="${cameraSelected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       <span class="obj-glyph" aria-hidden="true">${ICON_FRAME}</span>
       <span class="obj-name">Camera</span>
@@ -2632,7 +2715,7 @@ function groupRowHtml(g, scene, campaign) {
   const row = `
     <div class="obj-row obj-row--group${selected ? ' is-selected' : ''}${g.visible ? '' : ' is-hidden'}${g.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${g.id}" data-group-select="${g.id}"${collapsed ? ` data-group-drop="${g.id}"` : ''}
-         role="button" aria-pressed="${selected}" tabindex="0">
+         role="option" aria-selected="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${chevron}
       <span class="obj-glyph" aria-hidden="true">${ICON_FOLDER}</span>
@@ -2698,7 +2781,7 @@ function objectRowBody(o, scene, campaign, child) {
   return `
     <div class="obj-row${child ? ' obj-row--child' : ''}${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
         ${drag} data-obj-id="${o.id}" data-obj-select="${o.id}"
-         role="button" aria-pressed="${selected}" tabindex="0">
+         role="option" aria-selected="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${glyph}
       <span class="obj-name"><span class="obj-name-text" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span></span>
@@ -3366,8 +3449,6 @@ const ICON_COPY =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const ICON_TRASH =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-const ICON_DOWNLOAD =
-  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
@@ -3401,14 +3482,14 @@ const wallLinesShown = () => wallLines || isWallTool() || isDoorTool();
 // upload action on the object list now, not a persistent mode).
 const isSelectTool = () => activeTool === 'select';
 
-// The tool palette (DESIGN.md §Layout): a WAI-ARIA tablist docked across the top of
-// the stage. The active tool carries aria-selected and is the only one in the tab
-// order; Arrow/Home/End move between them (see the toolbar keydown handler).
+// The tool palette (DESIGN.md §Layout): mode toggles docked across the top of the
+// stage — NOT a WAI-ARIA tablist. Arrow/Home/End were repurposed to nudge the
+// selected Object (ticket 02), so a roving-tabindex tablist would promise arrow
+// navigation the bar deliberately doesn't provide. Plain toggle buttons keep every
+// tool Tab-reachable; aria-pressed carries the active state; letter keys switch.
 function toolButton(t) {
-  // Select is a real tab, so some tool is always active — the active one is the
-  // bar's single tab-order entry point.
-  return `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
-       data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
+  return `<button type="button" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
+       data-tool-tab="${t.id}" aria-pressed="${activeTool === t.id}"
        title="${t.label} (${t.key})" aria-label="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
 }
 
@@ -3422,7 +3503,7 @@ function toolbar() {
       return sep + toolButton(t);
     })
     .join('');
-  return `<div class="tool-bar" role="tablist" aria-label="Tools">${items}</div>`;
+  return `<div class="tool-bar" role="group" aria-label="Tools">${items}</div>`;
 }
 
 // The On-air state shown at the right of the docked toolbar: a live chip when the
@@ -3451,7 +3532,7 @@ function renderToolbar() {
 }
 
 // Switch the active tool. `focusTab` refocuses the newly-active toolbar button
-// after the re-render, so keyboard arrow-navigation keeps focus on the toolbar.
+// after the re-render, so keyboard activation keeps focus on the pressed tool.
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     commitTextEdit(); // switching tools commits an open inline Text edit
@@ -3511,9 +3592,9 @@ toolbarEl.addEventListener('click', (e) => {
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
 
-// Arrow/Home/End no longer navigate the toolbar (ticket 02: arrows nudge the
-// selected object instead). Tools remain clickable and keep their letter keys.
-toolbarEl.addEventListener('keydown', (_e) => {});
+// No toolbar arrow-key navigation: ticket 02 gave Arrow/Home/End to nudging the
+// selected Object instead. Tools are Tab-reachable toggle buttons (see toolButton)
+// activated by click, Enter/Space, or their letter keys.
 
 // Letter hotkeys switch tools (Figma/Excalidraw idiom), each tool's `key` in
 // TOOLS. Ignored while typing, while a modifier is held (so Ctrl-Z etc. are
@@ -4819,11 +4900,12 @@ inspectorEl.addEventListener('click', (e) => {
     selectGroupRow(groupRow.dataset.groupSelect);
     return;
   }
-  // A shift-click extends the multi-selection even when it lands on the name.
+  // Shift ranges from the anchor, cmd/ctrl toggles the one row — standard list
+  // multi-select, working even when the click lands on the name.
   const row = e.target.closest('[data-obj-select]');
   if (row) {
     commitTextEdit(); // picking something else ends an open inline Text edit
-    selectObjectRow(row.dataset.objSelect, e.shiftKey);
+    selectObjectRow(row.dataset.objSelect, { range: e.shiftKey, toggle: e.metaKey || e.ctrlKey });
   }
 });
 
@@ -4832,12 +4914,13 @@ inspectorEl.addEventListener('click', (e) => {
 // blurred field's change→send→echo) detaches the name and the browser drops
 // the click. On press the span is still live by definition. preventDefault
 // keeps the press from blurring a focused field first (beginObjectRename moves
-// focus itself); a Shift-press falls through to extend the selection on click.
+// focus itself); a Shift- or cmd/ctrl-press falls through to extend or toggle
+// the selection on click instead of renaming.
 inspectorEl.addEventListener('mousedown', (e) => {
   const span = e.target.closest('[data-obj-rename]');
   if (!span) return;
   e.preventDefault();
-  if (e.button !== 0 || e.shiftKey) return;
+  if (e.button !== 0 || e.shiftKey || e.metaKey || e.ctrlKey) return;
   beginObjectRename(span);
 });
 
@@ -4892,14 +4975,43 @@ function beginObjectRename(span) {
 // Selecting from the list lands on the neutral pointer with that Object picked
 // (tool and selection are mutually exclusive) — and it's the one way a locked
 // Object can still be selected (its canvas frame ignores the pointer).
-// Shift-click adds/removes the row from a multi-selection, like on the canvas.
-function selectObjectRow(id, additive = false) {
+// Modifiers mirror a standard list box: shift extends a contiguous range from
+// the anchor, cmd/ctrl toggles the one row in/out of the multi-selection, and a
+// plain click replaces the selection and re-anchors here. Shift wins when both
+// are held, matching Finder/Explorer.
+function selectObjectRow(id, { range = false, toggle = false } = {}) {
   const o = findAnyObject(id);
   if (!o) return;
   activeTool = 'select';
-  if (additive) toggleSelected(id);
-  else selectOnly(id);
+  // Shift ranges from the anchor; with no live anchor to range from, it falls
+  // through to a plain pick. Otherwise cmd/ctrl toggles the one row and a bare
+  // click replaces the selection.
+  if (!(range && selectRangeTo(id))) {
+    if (toggle) toggleSelected(id);
+    else selectOnly(id);
+  }
   render();
+}
+
+// Replace the selection with the contiguous run of Object rows from the anchor
+// to `id`, in the list's displayed order. Reads the rendered rows straight from
+// the DOM so the range tracks exactly what the DM sees — filtered, collapsed and
+// group-nested rows included — without re-deriving the row model. Returns false
+// (so the caller falls back to a plain pick) when there's no live anchor, the
+// anchor is the clicked row, or either row isn't currently on screen.
+function selectRangeTo(id) {
+  if (!selectionAnchor || selectionAnchor === id) return false;
+  const order = [...inspectorEl.querySelectorAll('[data-obj-list] [data-obj-select]')].map(
+    (el) => el.dataset.objSelect,
+  );
+  const run = rangeBetween(order, selectionAnchor, id);
+  if (!run.length) return false;
+  selection.clear();
+  cameraSelected = false;
+  selectedGroupId = null;
+  for (const rid of run) selection.add(rid);
+  // The anchor stays put so dragging the other end re-picks from the same origin.
+  return true;
 }
 
 // Selecting a Group from its list row grabs the Group as one unit (the OBS
@@ -4927,8 +5039,18 @@ function selectCamera() {
 // Select a row from the keyboard (Enter/Space), mirroring the click. Only when
 // the row itself is focused — a button inside it keeps its own Enter/Space.
 inspectorEl.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' && e.key !== ' ') return;
   const t = e.target;
+  // F2 renames the focused Object/Group row (the OS rename key), so inline rename
+  // isn't mouse-only. The row carries the rename span; the Camera has none.
+  if (e.key === 'F2') {
+    const span = t.querySelector?.('[data-obj-rename]');
+    if (span) {
+      e.preventDefault();
+      beginObjectRename(span);
+    }
+    return;
+  }
+  if (e.key !== 'Enter' && e.key !== ' ') return;
   if (t.matches?.('[data-cam-select]')) {
     e.preventDefault();
     selectCamera();
@@ -4937,7 +5059,7 @@ inspectorEl.addEventListener('keydown', (e) => {
     selectGroupRow(t.dataset.groupSelect);
   } else if (t.matches?.('[data-obj-select]')) {
     e.preventDefault();
-    selectObjectRow(t.dataset.objSelect, e.shiftKey);
+    selectObjectRow(t.dataset.objSelect, { range: e.shiftKey, toggle: e.metaKey || e.ctrlKey });
   }
 });
 
@@ -4992,6 +5114,22 @@ function suggestedExportName(name) {
 
 // One delegated click handler for the whole library. Buttons carry a
 // data-action; a click on a scene row (but not its buttons) presents it.
+// Create a Scene in a Campaign after naming it. Shared by the sidebar's New scene
+// row and the home / campaign-empty CTA so the one flow is never duplicated.
+async function promptNewScene(campaignId) {
+  if (!campaignId) return;
+  const name = await promptDialog({
+    title: 'New scene',
+    label: 'Scene name',
+    value: 'Untitled scene',
+    placeholder: 'Untitled scene',
+    confirmLabel: 'Create',
+  });
+  if (name) sync.send({ type: 'scene/create', campaignId, name });
+}
+
+// The sidebar's only actions now are the Scene list ones: open a Scene for
+// editing, and add a new Scene. Campaign lifecycle moved to the File menu (below).
 libraryEl.addEventListener('click', async (e) => {
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl || !libraryEl.contains(actionEl)) return;
@@ -5001,119 +5139,118 @@ libraryEl.addEventListener('click', async (e) => {
     case 'edit':
       openForEditing(id);
       break;
-    // Landing affordances (ADR-0018). New / Import reuse the header actions by
-    // clicking the header buttons — the same DOM controls the menu bridge drives
-    // (ADR-0016) — so their flows are never duplicated. Open reopens a Campaign by
-    // activating it, the one switch primitive every open routes through.
-    case 'new-campaign':
-      document.querySelector('.panel-head [data-action="new-campaign"]')?.click();
+    case 'new-scene':
+      promptNewScene(campaign);
       break;
-    case 'import-campaign':
-      document.querySelector('.panel-head [data-action="import-campaign"]')?.click();
-      break;
-    case 'open-campaign':
-      activateCampaign(id);
-      break;
-    case 'new-scene': {
-      const name = await promptDialog({
-        title: 'New scene',
-        label: 'Scene name',
-        value: 'Untitled scene',
-        placeholder: 'Untitled scene',
-        confirmLabel: 'Create',
-      });
-      if (name) sync.send({ type: 'scene/create', campaignId: campaign, name });
-      break;
-    }
-    case 'campaign-export': {
-      const c = state.campaigns.find((x) => x.id === id);
-
-      // Desktop shell (#74): a native Save As dialog instead of a browser
-      // download. The main process shows the dialog, fetches the same server zip,
-      // and writes it to the chosen path — so no blob/<a download> here. The
-      // suggested filename matches the server's naming; folder memory is main's.
-      if (window.emberforge?.isDesktop) {
-        const task = startProgress('Preparing export…', { icon: 'download' });
-        try {
-          task.indeterminate('Saving export…');
-          const result = await window.emberforge.saveCampaignExport({
-            campaignId: id,
-            suggestedName: suggestedExportName(c?.name),
-          });
-          // A cancelled Save As is not a failure — just dismiss the pill.
-          if (result?.canceled) task.dismiss();
-          else task.done();
-        } catch (err) {
-          console.error('Campaign export failed:', err);
-          task.fail('Export failed');
-        }
-        break;
-      }
-
-      // A plain browser download: fetch the zip the server built, then hand it to
-      // the browser via a throwaway <a download>. Read-only — nothing modal, no
-      // options (ticket 01). The server names the file; we fall back to the
-      // campaign name if the header is missing.
-      // "Preparing…" spins while the server bundles the zip (the wait before the
-      // response headers arrive); once bytes flow it switches to a real download
-      // read-out against Content-Length.
-      const task = startProgress('Preparing export…', { icon: 'download' });
-      try {
-        const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
-        if (!res.ok) {
-          console.error('Campaign export failed:', res.status);
-          task.fail('Export failed');
-          break;
-        }
-        // Stay on the spinner until the first byte-count arrives; a progress
-        // event promotes the pill to a real bar (and if the server sends no
-        // Content-Length, it just keeps spinning rather than sticking at 0%).
-        task.indeterminate('Downloading export…');
-        const blob = await downloadWithProgress(res, (f) => task.fraction(f));
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = downloadName(res.headers.get('Content-Disposition'), c?.name);
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-        task.done();
-      } catch (err) {
-        console.error('Campaign export failed:', err);
-        task.fail('Export failed');
-      }
-      break;
-    }
-    case 'campaign-rename': {
-      const c = state.campaigns.find((x) => x.id === id);
-      const name = await promptDialog({
-        title: 'Rename campaign',
-        label: 'Campaign name',
-        value: c?.name ?? '',
-      });
-      if (name) sync.send({ type: 'campaign/rename', id, name });
-      break;
-    }
-    case 'campaign-delete': {
-      const c = state.campaigns.find((x) => x.id === id);
-      if (
-        c &&
-        (await confirmDialog({
-          title: 'Delete campaign?',
-          body: `“${c.name}” and its ${c.scenes.length} scene(s) will be permanently deleted. This can’t be undone.`,
-        }))
-      )
-        sync.send({ type: 'campaign/delete', id });
-      break;
-    }
   }
 });
 
-// The row-action buttons sit inside a <summary>; a click there would otherwise
-// toggle the <details>. Let the delegated handler run, then suppress the toggle.
-libraryEl.addEventListener('click', (e) => {
-  if (e.target.closest('summary .row-actions')) e.preventDefault();
+// A Scene row is a <div role="option"> (it select-drags), so Enter/Space needs an
+// explicit bridge to open it — without this the sidebar's primary action is
+// mouse-only (WCAG 2.1.1). New Scene is a real <button> and keeps its own keys.
+libraryEl.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target.closest('[data-action="edit"]');
+  if (!row || !libraryEl.contains(row)) return;
+  e.preventDefault();
+  openForEditing(row.dataset.id);
+});
+
+// Export the Campaign to a versioned .zip (ADR-0015). Native Save As in the
+// desktop shell (#74); a throwaway <a download> in a plain browser.
+async function exportCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+
+  // Desktop shell (#74): a native Save As dialog instead of a browser download.
+  // The main process shows the dialog, fetches the same server zip, and writes it
+  // to the chosen path — so no blob/<a download> here. The suggested filename
+  // matches the server's naming; folder memory is main's.
+  if (window.emberforge?.isDesktop) {
+    const task = startProgress('Preparing export…', { icon: 'download' });
+    try {
+      task.indeterminate('Saving export…');
+      const result = await window.emberforge.saveCampaignExport({
+        campaignId: id,
+        suggestedName: suggestedExportName(c?.name),
+      });
+      // A cancelled Save As is not a failure — just dismiss the pill.
+      if (result?.canceled) task.dismiss();
+      else task.done();
+    } catch (err) {
+      console.error('Campaign export failed:', err);
+      task.fail('Export failed');
+    }
+    return;
+  }
+
+  // A plain browser download: fetch the zip the server built, then hand it to the
+  // browser via a throwaway <a download>. Read-only — nothing modal, no options
+  // (ticket 01). The server names the file; we fall back to the campaign name if
+  // the header is missing. "Preparing…" spins while the server bundles the zip
+  // (the wait before the response headers arrive); once bytes flow it switches to
+  // a real download read-out against Content-Length.
+  const task = startProgress('Preparing export…', { icon: 'download' });
+  try {
+    const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
+    if (!res.ok) {
+      console.error('Campaign export failed:', res.status);
+      task.fail('Export failed');
+      return;
+    }
+    // Stay on the spinner until the first byte-count arrives; a progress event
+    // promotes the pill to a real bar (and if the server sends no Content-Length,
+    // it just keeps spinning rather than sticking at 0%).
+    task.indeterminate('Downloading export…');
+    const blob = await downloadWithProgress(res, (f) => task.fraction(f));
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = downloadName(res.headers.get('Content-Disposition'), c?.name);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    task.done();
+  } catch (err) {
+    console.error('Campaign export failed:', err);
+    task.fail('Export failed');
+  }
+}
+
+// Rename the Campaign after prompting for a new name.
+async function renameCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+  const name = await promptDialog({
+    title: 'Rename campaign',
+    label: 'Campaign name',
+    value: c?.name ?? '',
+  });
+  if (name) sync.send({ type: 'campaign/rename', id, name });
+}
+
+// Delete the Campaign after a themed confirm — permanent, so it names the cost.
+async function deleteCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+  if (
+    c &&
+    (await confirmDialog({
+      title: 'Delete campaign?',
+      body: `“${c.name}” and its ${c.scenes.length} scene(s) will be permanently deleted. This can’t be undone.`,
+    }))
+  )
+    sync.send({ type: 'campaign/delete', id });
+}
+
+// The Campaign-lifecycle bridge (ADR-0016): the File menu triggers Export / Rename
+// / Delete by clicking the hidden #campaign-bridge button that carries the Active
+// Campaign's id (renderCampaignBridge). This delegated handler dispatches them.
+campaignBridgeEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+  if (action === 'campaign-export') exportCampaign(id);
+  else if (action === 'campaign-rename') renameCampaign(id);
+  else if (action === 'campaign-delete') deleteCampaign(id);
 });
 
 // The library-level per-Campaign collapse state is retired (ADR-0018): the sidebar
@@ -5449,6 +5586,26 @@ stageEl.addEventListener('click', (e) => {
   if (e.target.closest('[data-action="pick-bg"], [data-action="replace-bg"]')) filePicker.click();
   const live = e.target.closest('[data-action="go-live"]');
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
+  // Home / campaign-empty affordances live on the stage (the sidebar is hidden in
+  // Landing). New / Import click the hidden #menu-bridge controls — the same DOM
+  // controls the File menu drives (ADR-0016) — so their flows are never
+  // duplicated; Open reactivates a Campaign; New scene reuses the shared prompt.
+  const home = e.target.closest('[data-action]');
+  if (!home || !stageEl.contains(home)) return;
+  switch (home.dataset.action) {
+    case 'new-campaign':
+      document.querySelector('#menu-bridge [data-action="new-campaign"]')?.click();
+      break;
+    case 'import-campaign':
+      document.querySelector('#menu-bridge [data-action="import-campaign"]')?.click();
+      break;
+    case 'open-campaign':
+      activateCampaign(home.dataset.id);
+      break;
+    case 'new-scene':
+      promptNewScene(home.dataset.campaign);
+      break;
+  }
 });
 stageEl.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-action="pick-bg"]')) {

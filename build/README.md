@@ -1,21 +1,27 @@
 # build/ — packaging resources
 
 `electron-builder` treats this directory as `buildResources` (see
-`../electron-builder.yml`). It auto-detects icons here by fixed name, so real
-artwork drops in later with **zero config change** — just overwrite the files.
+`../electron-builder.yml`). It auto-detects icons here by fixed name, so the
+artwork drops in with **zero config change** — just the files below.
 
-## Icons (placeholders)
+## Icons
 
-The three icon files are **placeholders**: valid, decodable, solid ember-orange
-images synthesized programmatically, at the minimum dimensions electron-builder
-accepts. Replace each with real artwork of the same name and format:
+The three files are the EmberForge flame (the brand mark from the sibling
+`emberforge` project) composited on the app's own dark-stone theme with an ember
+forge glow — the same artwork at every size and format:
 
-| File        | Platform | Format / min size            |
-| ----------- | -------- | ---------------------------- |
-| `icon.png`  | Linux    | PNG, 512×512 (current)       |
-| `icon.ico`  | Windows  | ICO containing a 256×256 PNG |
-| `icon.icns` | macOS    | ICNS containing a 256×256 PNG|
+| File        | Platform | Format                         |
+| ----------- | -------- | ------------------------------ |
+| `icon.png`  | Linux    | PNG, 1024×1024                 |
+| `icon.ico`  | Windows  | ICO, 16→256 PNG entries        |
+| `icon.icns` | macOS    | ICNS, 16→1024 (retina) entries |
 
-To regenerate the placeholders from scratch, re-run the icon-synthesis snippet
-recorded in the #76 implementation (a small Node script that hand-writes a valid
-PNG, wraps it in a single-entry ICO, and wraps it in a single-entry ICNS).
+The runtime icon Electron loads for the window/dock lives at `electron/icon.png`
+(a copy of `icon.png`), because `buildResources` is not packaged into the app —
+`electron/**` is. `windows.js` (`APP_ICON`) points both BrowserWindows at it and
+`main.js` stamps it onto the macOS dock in dev.
+
+To regenerate all four from the source flame, re-run the generator recorded in
+the icon-refresh change: it composites `../../emberforge/logos/…-1024x1024.png`
+on the dark-stone plate, then emits the PNG (via `sharp`), the ICNS (via
+`iconutil`), and the ICO (a hand-written PNG-entry container).

@@ -18,12 +18,15 @@ needed. `reconcileEditing`'s fallback is scoped to the Active Campaign (its firs
 Scene, or null) rather than scanning the whole library.
 
 Closing a Campaign, or launching with nothing to resume, lands on a genuine empty
-**Landing** — `activeCampaignId = null`, no stage — showing in-app New / Open… /
-Import / Recent affordances. The same Landing serves the empty-library and
-just-deleted-my-last-Campaign cases, so it is one code path. The in-app New and
-Import controls stay (the menu bridge drives them by clicking the same DOM
-controls, per ADR-0016); only an all-Campaigns *switcher* is removed from the
-persistent UI.
+**Landing** — `activeCampaignId = null` — showing in-app New / Open… / Import /
+Recent affordances. In Landing the sidebar is hidden entirely and these
+affordances fill the main panel (a home surface: welcome, first-run walkthrough,
+New / Import, and a Recent list), rather than sitting in a near-empty rail beside
+a muted stage — a blank app is one focused panel. The same Landing serves the
+empty-library and just-deleted-my-last-Campaign cases, so it is one code path.
+The in-app New and Import controls stay (the menu bridge drives them by clicking
+the same DOM controls, per ADR-0016); only an all-Campaigns *switcher* is removed
+from the persistent UI.
 
 The core invariant: **the Presented Scene always belongs to the Active Campaign.**
 Leaving the Active Campaign by any means — Close, or switching to another via

@@ -106,11 +106,14 @@
   --surface: oklch(0.205 0.006 45);
   --surface-2: oklch(0.245 0.007 45);
   --surface-3: oklch(0.295 0.008 45);
+  /* A translucent panel surface for chips/bars floating over the map — the same
+     stone as --surface, held at 0.85 so a little map shows through. */
+  --surface-glass: oklch(0.205 0.006 45 / 0.85);
   --border: oklch(0.33 0.008 45);
   --border-strong: oklch(0.44 0.01 45);
-  --ink: oklch(0.965 0.004 60);
-  --ink-muted: oklch(0.8 0.006 60);
-  --ink-faint: oklch(0.66 0.007 60);
+  --ink: oklch(0.965 0.004 60); /* Primary text */
+  --ink-muted: oklch(0.8 0.006 60); /* Secondary & meta text — 5.4:1 on --surface, the floor for anything read */
+  --ink-faint: oklch(0.66 0.007 60); /* Decorative glyphs only (grips, carets, icons) — 2.3:1, never text */
 
   /* Ember — the brand: primary actions, selection, the Presented Scene */
   --ember: oklch(0.72 0.165 47);
@@ -184,6 +187,19 @@
   --z-topbar: 40;
   --z-toast: 70;
 
+  /* Elevation — in dark UI depth comes from a near-black shadow, deepening by
+     level: raised (the presented-map frame), floating (dropdowns, toasts, the
+     reconnect banner), and the top-layer modal. */
+  --shadow-1: 0 8px 30px oklch(0 0 0 / 0.5);
+  --shadow-2: 0 12px 32px oklch(0 0 0 / 0.5);
+  --shadow-3: 0 24px 64px oklch(0 0 0 / 0.6);
+
+  /* The one focus ring, everywhere (DESIGN.md): a 2px --bg gap punches the
+     control out of its background, then a 2px ember ring. Applied as box-shadow
+     so it never shifts layout; --ring-focus is the value, box-shadow the vehicle
+     (inset variants spell it out inline since the keyword can't live in the token). */
+  --ring-focus: 0 0 0 2px var(--bg), 0 0 0 4px var(--ember);
+
   font-family: "Hanken Grotesk", system-ui, sans-serif;
   font-size: var(--text-base);
   color-scheme: dark;
@@ -198,6 +214,14 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--ink);
+}
+
+/* Placeholders are read like any hint, so they meet the same 4.5:1 floor as body
+   text (--ink-muted), not the browser's faint default. opacity:1 defeats
+   Firefox's built-in placeholder dimming, which would otherwise sink it below AA. */
+::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
 }
 
 /* --- Shared components ------------------------------------------------------ */
@@ -226,9 +250,7 @@ body {
 
 .btn:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 .btn:active {
@@ -376,10 +398,16 @@ body {
 }
 
 .wordmark {
-  /* Cinzel: inscriptional roman caps — the one "engraved / forged" brand moment,
+  /* The page's single h1 (the app's identity). Reset the UA heading defaults so
+     it reads as the compact topbar wordmark it always was — never a document
+     heading's size or margin.
+     Cinzel: inscriptional roman caps — the one "engraved / forged" brand moment,
      used only here, never in UI labels. */
+  margin: 0;
   font-family: "Cinzel", "Hanken Grotesk", serif;
+  font-size: var(--text-base);
   font-weight: 700;
+  line-height: 1;
   letter-spacing: 0.04em;
   color: var(--ember-bright);
 }
@@ -443,6 +471,16 @@ body {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* Landing (no Campaign open, ADR-0018): the sidebar is hidden entirely and the home
+   surface fills the workspace. No re-open tab — there is no Campaign to fold away. */
+.app.is-landing {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app.is-landing .library,
+.app.is-landing .library-expand {
+  display: none;
+}
+
 @media (max-width: 1200px) {
   .app {
     grid-template-columns: minmax(200px, 240px) minmax(0, 1fr);
@@ -472,7 +510,7 @@ body {
   font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   font-weight: 700;
 }
 
@@ -484,7 +522,7 @@ body {
 
 .empty {
   padding: var(--sp-4);
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   font-size: var(--text-sm);
   line-height: 1.5;
 }
@@ -493,172 +531,236 @@ body {
   padding: var(--sp-1) 0 var(--sp-2);
 }
 
-/* --- Landing (no Active Campaign, ADR-0018) --------------------------------- */
+/* --- Home surface (Landing, no Active Campaign, ADR-0018) -------------------- */
 
-.landing {
+/* The whole main panel when no Campaign is open. `.stage-inner` centres it with
+   place-items:center; `.home` is a scroll container so a long Recent list can grow
+   past the viewport without clipping, while `.home-inner`'s auto margins keep a
+   short home vertically centred. */
+.home {
+  align-self: stretch;
+  justify-self: stretch;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
-  padding: var(--sp-4);
 }
 
-.landing-title {
+.home-inner {
+  position: relative;
+  margin: auto;
+  width: 100%;
+  max-width: 480px;
+  padding: var(--sp-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  animation: home-in 240ms var(--ease-out) both;
+}
+
+/* Signature: the forge is lit — a soft ember glow behind the welcome. Static (product
+   motion conveys state, never decorates); it is the one warm moment on the panel. */
+.home-glow {
+  position: absolute;
+  top: -80px;
+  left: 50%;
+  width: 420px;
+  height: 320px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: -1;
+  background: radial-gradient(
+    50% 50% at 50% 50%,
+    var(--ember-glow) 0%,
+    transparent 70%
+  );
+  opacity: 0.5;
+  filter: blur(6px);
+}
+
+.home-title {
+  margin: 0;
+  font-size: 26px;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.home-lede {
+  margin: 0;
+  max-width: 42ch;
+  color: var(--ink-muted);
   font-size: var(--text-md);
-  font-weight: 600;
-}
-
-.landing-hint {
-  color: var(--ink-faint);
-  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
-.landing-actions {
+/* The core loop as a numbered sequence (first-run only). */
+.home-steps {
+  list-style: none;
+  margin: var(--sp-1) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.home-steps li {
+  display: flex;
+  gap: var(--sp-3);
+  align-items: flex-start;
+}
+
+.home-step-n {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-full);
+  background: var(--ember-tint);
+  border: 1px solid var(--ember-dim);
+  color: var(--ember-bright);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.home-step-t {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.home-step-t b {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: var(--text-base);
+}
+
+.home-actions {
   display: flex;
   gap: var(--sp-2);
-  margin: var(--sp-1) 0 var(--sp-3);
+  margin-top: var(--sp-1);
 }
 
-.landing-subhead {
-  color: var(--ink-faint);
+.home-recent {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.home-subhead {
+  margin: 0;
+  color: var(--ink-muted);
   font-size: var(--text-xs);
-  font-weight: 600;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.08em;
 }
 
-.landing-recent {
+.home-recent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: var(--sp-1);
 }
 
-.landing-recent-item {
+.home-recent-item {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
   width: 100%;
-  padding: var(--sp-2);
-  border: none;
-  border-radius: var(--r-sm);
-  background: none;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: var(--surface);
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
 }
 
-.landing-recent-item:hover {
+.home-recent-item:hover {
   background: var(--surface-2);
+  border-color: var(--border);
 }
 
-.landing-recent-name {
+.home-recent-item:focus-visible {
+  outline: none;
+  border-color: transparent;
+  box-shadow: var(--ring-focus);
+}
+
+.home-recent-name {
   flex: 1;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 600;
-}
-
-/* --- Campaigns -------------------------------------------------------------- */
-
-.campaign {
-  margin-bottom: var(--sp-1);
-  border-radius: var(--r-md);
-}
-
-.campaign.dragging {
-  opacity: 0.5;
-}
-
-.campaign > summary {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-2);
-  border-radius: var(--r-sm);
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-
-.campaign > summary::-webkit-details-marker {
-  display: none;
-}
-
-.campaign > summary:hover {
-  background: var(--surface-2);
-}
-
-.campaign > summary .caret {
-  color: var(--ink-faint);
-  font-size: var(--text-xs);
-  transition: transform var(--dur) var(--ease-out);
-}
-
-.campaign[open] > summary .caret {
-  transform: rotate(90deg);
-}
-
-.campaign-name {
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.campaign .count {
-  margin-left: var(--sp-1);
-  color: var(--ink-faint);
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-
-/* Row actions reveal on hover to keep the resting panel calm. */
-.row-actions {
-  margin-left: auto;
-  display: inline-flex;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease-out);
-}
-
-.campaign > summary:hover .row-actions {
-  opacity: 1;
-}
-
-/* In a scene row the actions share a grid track, so fully collapse them when
-   idle (rather than just fading) — that hands their width back to the name. */
-.scene .row-actions {
-  display: none;
-  opacity: 1;
-}
-
-.scene:hover .row-actions,
-.scene:focus-within .row-actions {
-  display: inline-flex;
-}
-
-/* Campaign row actions reveal on keyboard focus too, not just hover. */
-.campaign > summary:focus-within .row-actions {
-  opacity: 1;
-}
-
-.row-actions .btn--icon:hover {
   color: var(--ink);
 }
 
-.row-actions [data-action$="delete"]:hover {
-  color: var(--danger);
+.home-recent-count {
+  flex: none;
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+}
+
+.home-recent-go {
+  flex: none;
+  color: var(--ink-muted);
+  font-size: var(--text-md);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.home-recent-item:hover .home-recent-go {
+  color: var(--ember-bright);
+  transform: translateX(2px);
+}
+
+@keyframes home-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-inner {
+    animation: none;
+  }
+  .home-recent-item:hover .home-recent-go {
+    transform: none;
+  }
 }
 
 /* --- Scenes ----------------------------------------------------------------- */
 
+/* The sidebar body is the open Campaign's Scene list (its name + lifecycle actions
+   moved to the File menu). It sits directly in the scrolling rail now, so no left
+   indent for a campaign header that no longer exists. */
 .scene-list {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: var(--sp-1) 0 var(--sp-2) var(--sp-4);
+  padding: var(--sp-1) 0 var(--sp-2);
 }
 
 .scene {
@@ -678,9 +780,7 @@ body {
 
 .scene:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 .scene[aria-selected="true"] {
@@ -750,7 +850,7 @@ body {
   border: 1px dashed var(--border-strong);
   border-radius: var(--r-md);
   background: transparent;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   font: inherit;
   font-size: var(--text-sm);
   cursor: pointer;
@@ -881,9 +981,7 @@ body {
 
 .toolbar-dock .tool:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 /* A hairline between tool groups (select | fog | measure | ping). */
@@ -924,7 +1022,7 @@ body {
      The map image keeps its own rounded corners below. */
   overflow: clip;
   overflow-clip-margin: 64px;
-  box-shadow: 0 8px 30px oklch(0 0 0 / 0.5);
+  box-shadow: var(--shadow-1);
   outline: 1px solid var(--border);
   /* The DM's pan/zoom is a transform written here from JS. Centre origin so the
      un-zoomed Scene sits fit-to-view. Deliberately NO `will-change: transform`
@@ -1074,7 +1172,7 @@ body {
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--border);
   border-radius: var(--r-full);
-  background: oklch(0.205 0.006 45 / 0.82);
+  background: var(--surface-glass);
   backdrop-filter: blur(8px);
 }
 
@@ -1230,7 +1328,7 @@ body {
   place-items: center;
   padding: 0;
   border-radius: 50%;
-  background: oklch(0.205 0.006 45 / 0.85);
+  background: var(--surface-glass);
   border: calc(1px / var(--zoom, 1)) solid var(--border-strong);
   color: var(--ember-bright);
   pointer-events: none;
@@ -1403,7 +1501,7 @@ body {
   font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   font-weight: 700;
 }
 
@@ -1453,9 +1551,7 @@ body {
 }
 .color-swatch:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 /* Segmented control — the canonical enum picker; the selected segment glows in
@@ -1511,9 +1607,7 @@ body {
 
 .seg:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 /* Range with a mono readout (cell size, offsets). */
@@ -1606,9 +1700,7 @@ select.text-font {
 }
 
 .switch input:focus-visible + .switch-track {
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 /* The trailing gesture reminder: demoted below the controls with a hairline and
@@ -1667,9 +1759,7 @@ select.text-font {
 
 .obj-row:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 .obj-row.dragging {
@@ -1698,7 +1788,9 @@ select.text-font {
    a hairline below to read as "pinned, not part of the pile". Clicking it selects
    the Camera, like any Object row. */
 .obj-row--camera {
-  margin: 0 var(--sp-2);
+  /* Now the first row inside the .obj-list listbox, so the list's own side
+     padding provides the inset — no extra horizontal margin (it would double it). */
+  margin: 0;
   border-radius: 0;
   border-bottom: 1px solid var(--border);
 }
@@ -1782,7 +1874,7 @@ select.text-font {
   min-width: 0;
   padding: 3px 0;
   border-radius: var(--r-sm);
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   transition:
     color var(--dur-fast) var(--ease-out),
     background var(--dur-fast) var(--ease-out);
@@ -1803,9 +1895,7 @@ select.text-font {
 }
 .obj-type-filter:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 
 .obj-thumb {
@@ -2201,6 +2291,11 @@ body.viewer {
 .measure--dm circle,
 .measure--dm rect {
   stroke: var(--dm);
+  /* Dashed = DM-only, so the private/shared split reads without depending on the
+     violet-vs-azure hue alone (a shared Measurement stays solid = live to players).
+     Zoom-divided like the stroke width so the dash holds on screen at any zoom;
+     the Viewer only ever shows shared Measurements, so this never reaches players. */
+  stroke-dasharray: calc(7 / var(--zoom, 1)) calc(5 / var(--zoom, 1));
 }
 
 .measure--shared {
@@ -2442,7 +2537,7 @@ body.viewer {
 }
 
 .chip--light:not(.is-on) {
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   background: transparent;
   border: 1px dashed var(--border-strong);
 }
@@ -2750,7 +2845,7 @@ body.viewer {
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: oklch(0.205 0.006 45 / 0.85);
+  background: var(--surface-glass);
   border: calc(1px / var(--zoom, 1)) solid var(--door);
   color: var(--door);
   pointer-events: none;
@@ -2970,7 +3065,7 @@ body.viewer {
   border-radius: var(--r-lg);
   background: var(--surface);
   color: var(--ink);
-  box-shadow: var(--shadow-3, 0 24px 64px oklch(0 0 0 / 0.6));
+  box-shadow: var(--shadow-3);
 }
 
 .modal[open] {
@@ -3064,7 +3159,7 @@ body.viewer {
   background: oklch(0.245 0.03 85 / 0.96);
   color: var(--ink);
   font-size: var(--text-sm);
-  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
+  box-shadow: var(--shadow-2);
 }
 
 .conn-banner[hidden] {
@@ -3091,7 +3186,7 @@ body.viewer {
   background: var(--surface-3, var(--surface));
   color: var(--ink);
   font-size: var(--text-sm);
-  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
+  box-shadow: var(--shadow-2);
   transition:
     opacity var(--dur-fast) var(--ease-out),
     transform var(--dur-fast) var(--ease-out);
@@ -3224,9 +3319,7 @@ body.viewer {
 }
 .stage-badge--go:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 /* On air: the live indicator, same size as the button. */
 .stage-badge--live {
@@ -3272,7 +3365,7 @@ body.viewer {
   font-variant-numeric: tabular-nums;
 }
 .sb-unit {
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 .sb-zoom {
   gap: 2px;
@@ -3301,9 +3394,7 @@ body.viewer {
 }
 .sb-btn:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
 }
 #zoom-pct {
   min-width: 46px;
@@ -3392,7 +3483,7 @@ body.viewer {
 }
 .scene-head-dim {
   font-size: var(--text-xs);
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 .scene-head-bg {
   display: flex;
@@ -3618,7 +3709,7 @@ body.viewer {
 .hsl-ch {
   font-size: var(--text-xs);
   font-weight: 700;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 .hsl-val {
   text-align: right;
@@ -3699,9 +3790,7 @@ body.viewer {
 }
 .insp-tab:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px var(--bg),
-    0 0 0 4px var(--ember);
+  box-shadow: var(--ring-focus);
   border-radius: var(--r-sm);
 }
 
@@ -3862,7 +3951,7 @@ body.viewer {
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);
-  box-shadow: var(--shadow-3, 0 12px 32px oklch(0 0 0 / 0.5));
+  box-shadow: var(--shadow-2);
 }
 
 /* --- Measurement selection (Select tool) ------------------------------------ */

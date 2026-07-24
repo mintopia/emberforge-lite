@@ -8,10 +8,10 @@
 // (#72/#74/#75), and the server lifecycle in lifecycle.js. This file is just the
 // app-event wiring that stitches them together.
 
-import { app, screen } from 'electron';
+import { app, nativeImage, screen } from 'electron';
 
 import { bootServer, serverUrl, createShutdown } from './lifecycle.js';
-import { createDmWindow, focusDmWindow } from './windows.js';
+import { createDmWindow, focusDmWindow, APP_ICON } from './windows.js';
 import { installViewerInterception } from './viewer.js';
 import { installAppMenu } from './app-menu.js';
 import { installDialogHandlers } from './dialogs-wiring.js';
@@ -43,6 +43,12 @@ if (process.env[SMOKE_ENV]) {
   });
 
   app.whenReady().then(async () => {
+    // The dock icon on macOS: in a packaged .app the OS uses the bundle's icns,
+    // but an unpackaged run (npm run electron) shows Electron's default. Stamp
+    // our flame over it so dev matches the shipped app. No-op off macOS (no
+    // app.dock).
+    app.dock?.setIcon(nativeImage.createFromPath(APP_ICON));
+
     serverHandle = await bootServer({ electronApp: app });
 
     // One shared desktop settings store: the Viewer's last-used monitor (#72),

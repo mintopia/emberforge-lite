@@ -1,5 +1,6 @@
 {
   "name": "emberforge-lite",
+  "productName": "EmberForge Lite",
   "version": "0.1.0",
   "description": "A local, account-free virtual tabletop for in-person tabletop RPGs.",
   "private": true,

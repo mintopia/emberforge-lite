@@ -44,22 +44,23 @@ function clickImportCampaign(webContents) {
   );
 }
 
-// Export the campaign the DM currently has open. Export is a per-row control
-// keyed by campaign id, so the menu resolves the current campaign from the DM's
-// hash route and clicks that row's Export button. It reads location.hash from the
-// renderer and parses it here with the shared hashRoute parser (not a
+// Trigger a per-Campaign action (export / rename / delete) on the Campaign the DM
+// currently has open. These are hidden #menu-bridge controls keyed by campaign id
+// (public/app.js renderCampaignBridge), so the menu resolves the current campaign
+// from the DM's hash route and clicks the matching button. It reads location.hash
+// from the renderer and parses it with the shared hashRoute parser (not a
 // full-route-only regex), so a Scene-less Campaign route (#/campaign/<id>) still
-// resolves the campaign to export (issue #89). Returns whether a button was
-// found, so the caller can tell the DM when nothing is open to export.
-async function clickExportCampaign(webContents) {
+// resolves the campaign (issue #89). Returns whether a button was found, so the
+// caller can tell the DM when nothing is open to act on.
+async function clickCampaignAction(webContents, action) {
   const hash = await webContents.executeJavaScript(`String(location.hash || '')`, true);
   const route = parseHash(hash);
   if (!route) return false;
   return webContents.executeJavaScript(
     `(() => {
-      const btn = document.querySelector('[data-action="campaign-export"][data-id="' + ${JSON.stringify(
-        route.campaignId,
-      )} + '"]');
+      const btn = document.querySelector('[data-action="' + ${JSON.stringify(
+        action,
+      )} + '"][data-id="' + ${JSON.stringify(route.campaignId)} + '"]');
       if (!btn) return false;
       btn.click();
       return true;
@@ -107,20 +108,27 @@ async function promptOpenReleasesPage(dmWindow, { type, title, message, detail, 
 // Recent Campaigns list tracks what the DM opens. Returns a `rebuild()` the
 // caller can invoke if it needs to force a refresh.
 export function installAppMenu({ dmWindow, store, subscribeCommit, settings, viewerUrl, screen }) {
+  // Run a per-Campaign File-menu action (export / rename / delete) against the open
+  // Campaign, or tell the DM to open one first. `verb` names the action in that
+  // message. The renderer owns each flow (its dialog, its sync message); the menu
+  // just clicks the hidden bridge button a mouse click would.
+  async function runCampaignAction(action, verb) {
+    const acted = await clickCampaignAction(dmWindow.webContents, action);
+    if (!acted) {
+      dialog.showMessageBox(dmWindow, {
+        type: 'info',
+        message: 'Open a campaign first',
+        detail: `Open a campaign, then ${verb} to act on it.`,
+      });
+    }
+  }
+
   const commands = {
     newCampaign: () => clickNewCampaign(dmWindow.webContents),
     importCampaign: () => clickImportCampaign(dmWindow.webContents),
-    exportCampaign: async () => {
-      const exported = await clickExportCampaign(dmWindow.webContents);
-      if (!exported) {
-        // Nothing open to export — tell the DM rather than silently no-op.
-        dialog.showMessageBox(dmWindow, {
-          type: 'info',
-          message: 'Open a campaign first',
-          detail: 'Select a scene in a campaign, then Export to save that campaign.',
-        });
-      }
-    },
+    exportCampaign: () => runCampaignAction('campaign-export', 'Export'),
+    renameCampaign: () => runCampaignAction('campaign-rename', 'Rename'),
+    deleteCampaign: () => runCampaignAction('campaign-delete', 'Delete'),
     openViewer: () => openViewer({ viewerUrl, screen, settings }),
     moveViewerDisplay: () => moveViewer({ screen, settings }),
     toggleViewerFullscreen: () => toggleViewerFullscreen(),

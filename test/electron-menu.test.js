@@ -16,6 +16,8 @@ function spyCommands() {
     'newCampaign',
     'exportCampaign',
     'importCampaign',
+    'renameCampaign',
+    'deleteCampaign',
     'openViewer',
     'moveViewerDisplay',
     'toggleViewerFullscreen',
@@ -277,4 +279,36 @@ test('Close Campaign is a File-menu item that fires its command', () => {
   assert.ok(close, 'a Close Campaign item exists under File');
   close.click();
   assert.deepEqual(calls, [{ name: 'closeCampaign', args: [] }]);
+});
+
+// --- Rename / Delete Campaign: the campaign-lifecycle actions moved off the
+// sidebar into the File menu, beside Export. -------------------------------------
+
+test('Rename / Delete Campaign are File-menu items that fire their commands', () => {
+  const { commands, calls } = spyCommands();
+  const template = buildMenuTemplate({ platform: 'linux', commands });
+  const file = template.find((m) => m.label === '&File');
+
+  const rename = findItem(file.submenu, 'Rename Campaign…');
+  assert.ok(rename, 'a Rename Campaign… item exists under File');
+  rename.click();
+
+  const del = findItem(file.submenu, 'Delete Campaign…');
+  assert.ok(del, 'a Delete Campaign… item exists under File');
+  del.click();
+
+  assert.deepEqual(
+    calls.map((c) => c.name),
+    ['renameCampaign', 'deleteCampaign'],
+  );
+});
+
+test('Delete Campaign… sits below Export/Import in the File menu (destructive, last)', () => {
+  const template = buildMenuTemplate({ platform: 'linux', commands: {} });
+  const file = template.find((m) => m.label === '&File');
+  const labels = file.submenu.map((i) => i.label);
+  const exportIdx = labels.indexOf('Export Campaign…');
+  const deleteIdx = labels.indexOf('Delete Campaign…');
+  assert.ok(exportIdx >= 0 && deleteIdx >= 0, 'both items exist');
+  assert.ok(deleteIdx > exportIdx, 'Delete sits below Export');
 });

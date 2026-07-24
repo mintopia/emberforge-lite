@@ -13,6 +13,7 @@ import {
   objectBounds,
   groupBounds,
   marqueeHits,
+  rangeBetween,
 } from '../public/selection.js';
 
 const close = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b}`);
@@ -94,6 +95,29 @@ test('a Text bounds are its wrap box with the derived (auto-fit) height', () => 
   const spun = objectBounds({ ...t, rotation: 90 });
   close(spun.w, 50);
   close(spun.h, 300);
+});
+
+// --- rangeBetween (shift-click range) ----------------------------------------
+
+test('rangeBetween returns the inclusive run between anchor and target', () => {
+  const order = ['a', 'b', 'c', 'd', 'e'];
+  assert.deepEqual(rangeBetween(order, 'b', 'd'), ['b', 'c', 'd']);
+});
+
+test('rangeBetween is direction-agnostic — ranging up spans the same rows', () => {
+  const order = ['a', 'b', 'c', 'd', 'e'];
+  assert.deepEqual(rangeBetween(order, 'd', 'b'), ['b', 'c', 'd']);
+});
+
+test('rangeBetween on the same endpoint is just that one row', () => {
+  assert.deepEqual(rangeBetween(['a', 'b', 'c'], 'b', 'b'), ['b']);
+});
+
+test('rangeBetween yields [] when an endpoint is off the list — caller plain-picks', () => {
+  assert.deepEqual(rangeBetween(['a', 'b', 'c'], 'z', 'b'), []);
+  assert.deepEqual(rangeBetween(['a', 'b', 'c'], 'b', 'z'), []);
+  assert.deepEqual(rangeBetween([], 'a', 'b'), []);
+  assert.deepEqual(rangeBetween(undefined, 'a', 'b'), []);
 });
 
 // --- marqueeHits -------------------------------------------------------------

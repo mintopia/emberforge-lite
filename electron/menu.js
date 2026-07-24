@@ -8,8 +8,9 @@
 // to a name means #74 can repoint `exportCampaign` / `importCampaign` at native
 // dialogs by swapping those callbacks, with no change here. The command names:
 //
-//   newCampaign, exportCampaign, importCampaign  — bridge to the web app's
-//       header/row controls (main.js drives the DOM via the DM webContents).
+//   newCampaign, exportCampaign, importCampaign, renameCampaign, deleteCampaign
+//       — bridge to the web app's hidden #menu-bridge controls (main.js drives the
+//       DOM via the DM webContents); export/rename/delete act on the open Campaign.
 //   openViewer, moveViewerDisplay, toggleViewerFullscreen, closeViewer — the
 //       native Viewer actions from windows.js / viewer.js (#72).
 //   openRecent(id) — navigate the DM window to a recent campaign; the only
@@ -103,6 +104,12 @@ export function buildMenuTemplate({
     { type: 'separator' },
     { label: 'Export Campaign…', accelerator: 'CmdOrCtrl+E', click: () => commands.exportCampaign() },
     { label: 'Import Campaign…', accelerator: 'CmdOrCtrl+I', click: () => commands.importCampaign() },
+    { type: 'separator' },
+    // Rename / Delete act on the open Campaign (the sidebar no longer carries these
+    // controls); they bridge to the same hidden DOM buttons Export does. Delete is
+    // destructive, so it sits last, apart from the rest.
+    { label: 'Rename Campaign…', click: () => commands.renameCampaign() },
+    { label: 'Delete Campaign…', click: () => commands.deleteCampaign() },
   ];
   if (!isMac) {
     fileSubmenu.push({ type: 'separator' }, { role: 'quit' });

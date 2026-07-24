@@ -22,6 +22,12 @@ import { SECURE_WEB_PREFERENCES } from './web-preferences.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PRELOAD = join(__dirname, 'preload.js');
 
+// The window/taskbar icon. Ships inside the app (electron/**), so it resolves in
+// dev and in the packaged build alike. macOS ignores the BrowserWindow icon (it
+// uses the .app bundle's icns), so this drives Windows and Linux; the dock icon
+// is set separately in main.js. Kept beside the runtime PNG the dock uses.
+export const APP_ICON = join(__dirname, 'icon.png');
+
 // The settings key the DM window's bounds persist under (#73). Its own key,
 // distinct from #72's viewer.lastDisplay.
 const DM_BOUNDS_KEY = 'dmWindow.bounds';
@@ -84,6 +90,7 @@ export function createDmWindow(url, { settings = null, screen = null } = {}) {
     y: restored.y,
     width: restored.width,
     height: restored.height,
+    icon: APP_ICON,
     show: false, // reveal once painted, so there's no white flash on load
     webPreferences: {
       ...SECURE_WEB_PREFERENCES,
@@ -155,6 +162,7 @@ export function createViewerWindow({ url, display = null } = {}) {
   const options = {
     width: VIEWER_DEFAULT_WIDTH,
     height: VIEWER_DEFAULT_HEIGHT,
+    icon: APP_ICON,
     show: false,
     frame: !fullscreen, // chrome-free on the chosen monitor; framed when windowed
     webPreferences: {

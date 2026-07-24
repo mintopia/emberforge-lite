@@ -9,7 +9,7 @@
   </head>
   <body class="dm">
     <header class="topbar">
-      <span class="wordmark">EmberForge&nbsp;<span class="lite">Lite</span></span>
+      <h1 class="wordmark">EmberForge&nbsp;<span class="lite">Lite</span></h1>
       <span class="vr"></span>
       <span class="present-status" id="present-status" role="status" aria-live="polite">
         <span class="muted">Nothing presented</span>
@@ -21,28 +21,27 @@
       <button class="btn btn--primary" id="open-viewer">Open Viewer</button>
     </header>
 
+    <!-- Hidden canonical controls for the menu → web-action bridge (ADR-0016). The
+         desktop File menu AND the Landing home surface both trigger these by
+         clicking them; keeping them here (always in the DOM, ahead of the app so a
+         bare `[data-action]` query resolves the bridge, not a home button)
+         decouples the bridge from the visible chrome — the sidebar now shows only
+         the open Campaign's Scenes, and campaign lifecycle actions live in the
+         File menu. The per-Campaign Export / Rename / Delete controls are rendered
+         into #campaign-bridge from state so the menu can find them by id. -->
+    <div id="menu-bridge" hidden>
+      <button type="button" data-action="new-campaign" aria-hidden="true" tabindex="-1"></button>
+      <button type="button" data-action="import-campaign" aria-hidden="true" tabindex="-1"></button>
+      <span id="campaign-bridge"><!-- rendered from state --></span>
+    </div>
+
     <div class="app">
-      <!-- Library: Campaigns and the Scenes they own. -->
+      <!-- Library: the open Campaign's Scenes. Campaign lifecycle (New, Open,
+           Import, Export, Rename, Delete) lives in the desktop File menu. -->
       <aside class="library">
         <div class="panel-head">
-          <h2>Campaigns</h2>
+          <h2>Scenes</h2>
           <span class="panel-head-actions">
-            <button
-              class="btn btn--ghost btn--icon"
-              data-action="new-campaign"
-              title="New campaign"
-              aria-label="New campaign"
-            >
-              +
-            </button>
-            <button
-              class="btn btn--ghost btn--icon"
-              data-action="import-campaign"
-              title="Import campaign"
-              aria-label="Import campaign"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-            </button>
             <button
               class="btn btn--ghost btn--icon"
               id="library-collapse"

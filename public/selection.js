@@ -107,6 +107,20 @@ export function groupBounds(objects) {
   return box ? { x: box.x, y: box.y, w: box.x1 - box.x, h: box.y1 - box.y } : null;
 }
 
+// The inclusive run of ids between two endpoints in a displayed order — the set
+// a shift-click picks in a list box (ticket 03). `order` is the ids as shown
+// (front to back); `anchor` is where the range originates and `target` is the
+// clicked row. Returns [] when either endpoint isn't in the order, so a stale
+// anchor or an off-screen row falls back to a plain pick. Direction-agnostic:
+// dragging the range up or down spans the same rows.
+export function rangeBetween(order, anchor, target) {
+  const from = (order ?? []).indexOf(anchor);
+  const to = (order ?? []).indexOf(target);
+  if (from === -1 || to === -1) return [];
+  const [lo, hi] = from < to ? [from, to] : [to, from];
+  return order.slice(lo, hi + 1);
+}
+
 // The ids a marquee rect selects, in stack order: every visible, unlocked
 // Object whose real shape intersects the rect. Fog is a layer, not an Object;
 // locked Objects are only reachable via their list row (ticket 03); hidden ones
