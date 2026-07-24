@@ -185,6 +185,31 @@ function locateObject(objects, id) {
   return null;
 }
 
+// Whether a normalized Object came out empty — a shape with no substance, which
+// would sit in the stack invisible and unpickable. Each type has its own idea of
+// "nothing", and `object/add` applies these per type as it builds; the two
+// commands that take a whole descriptor on trust (`paste` and `restore`) check
+// the finished Object against all of them here.
+function normalizesToNothing(object) {
+  switch (object.type) {
+    case 'overlay':
+      return !isNonEmptyString(object.file);
+    case 'measurement':
+      return measurementPixels(object) <= 0;
+    case 'text':
+      return object.text.trim() === '';
+    case 'drawing':
+      return object.strokes.length === 0;
+    case 'wall':
+    case 'door':
+      return object.points.length === 0;
+    case 'effect':
+      return effectShapePixels(object) <= 0;
+    default:
+      return false;
+  }
+}
+
 // Drop every id in `movingIds` out of the stack in one pass — from its
 // top-level slot and from every Group's children alike — returning a new array
 // with the survivors in place (a re-normalised Group when a member left). The
@@ -818,13 +843,66 @@ export class Store {
         const object = normalizeObject({ ...pasteDesc, id, locked: false });
         // Refuse a shape that normalized to nothing — the same emptiness gates
         // object/add enforces per type, so a paste can't wedge an unpickable Object.
-        if (object.type === 'overlay' && !isNonEmptyString(object.file)) return null;
-        if (object.type === 'measurement' && measurementPixels(object) <= 0) return null;
-        if (object.type === 'text' && object.text.trim() === '') return null;
-        if (object.type === 'drawing' && object.strokes.length === 0) return null;
-        if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
-        if (object.type === 'effect' && effectShapePixels(object) <= 0) return null;
+        if (normalizesToNothing(object)) return null;
         const nextObjects = [...objects, object];
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'object/restore': {
+        // Put a removed Object back *exactly* as it was — the inverse a delete
+        // needs once deleting is undoable (issue #104, ADR-0021). Neither of the
+        // two commands that create an Object can do it: `object/add` mints a
+        // fresh id, re-derives an overlay's placement and applies each type's
+        // birth defaults, and `object/paste` forces unlocked, lands on top, and
+        // re-mints a Group's children. Id churn is the real damage — every older
+        // entry in the client's Undo History names the ids it edited, so a
+        // restore that renames them quietly kills the rest of the stack.
+        //
+        // So a restore trusts the descriptor whole (one pass through the shared
+        // normalizeObject gate, no defaults layered on): its id, its children's
+        // ids, its lock, every axis, at the index it came from. The reducer stays
+        // pure and history-free — this is an ordinary message that happens to be
+        // the one an Undo sends.
+        const desc = message.object;
+        if (!desc || typeof desc !== 'object') return null;
+        if (!OBJECT_TYPES.includes(desc.type)) return null; // an unknown type is nothing
+        if (isFogLayer(desc) || desc.id === FOG_LAYER_ID) return null; // Fog is a layer, never restored
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const objects = found.scene.objects ?? [];
+        const object = normalizeObject(desc);
+        // The same emptiness gate paste enforces, so an Undo can't wedge an
+        // invisible, unpickable Object into the stack.
+        if (normalizesToNothing(object)) return null;
+        // Sweep away any live copy of what we're restoring — the Object itself
+        // and, for a Group, each of its members. That is what lets a single
+        // restore undo an *ungroup*: the members are sitting loose at the top
+        // level, and they leave it as the Group they belong to comes back.
+        const sweeping = new Set([object.id, ...(object.children ?? []).map((c) => c.id)]);
+        const rest = liftObjects(objects, sweeping);
+        const toGroupId = message.toGroupId ?? null;
+        if (toGroupId === null) {
+          // A stale index (the Object stack shifted under the Undo History) clamps rather
+          // than refusing: getting the Object back matters more than its slot.
+          const at = Math.max(0, Math.min(rest.length, message.toIndex | 0));
+          const nextObjects = rest.slice();
+          nextObjects.splice(at, 0, object);
+          const scenes = found.campaign.scenes.slice();
+          scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+          return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+        }
+        // Restoring a member back inside its Group (deleting one member leaves
+        // the Group standing, so undo has to reach in). One level only: a Group
+        // never nests inside a Group.
+        if (object.type === 'group') return null;
+        const gi = rest.findIndex((o) => o.id === toGroupId && o.type === 'group');
+        if (gi === -1) return null;
+        const children = (rest[gi].children ?? []).slice();
+        children.splice(Math.max(0, Math.min(children.length, message.toIndex | 0)), 0, object);
+        const nextObjects = rest.slice();
+        nextObjects[gi] = normalizeObject({ ...rest[gi], children });
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };

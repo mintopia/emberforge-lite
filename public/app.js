@@ -101,6 +101,7 @@ import {
   undoHotkey,
   isTextEntry,
 } from './undo.js';
+import { inverseFor, createdEntry, mergeEntries, isCreate, coalesceKey } from './object-undo.js';
 
 const libraryEl = document.getElementById('library');
 const campaignBridgeEl = document.getElementById('campaign-bridge');
@@ -661,6 +662,11 @@ const sync = connectSync({
     // the client stack is only valid while we are its sole author (ADR-0021).
     undoHistory.prune(allSceneIds());
     undoStaleness.prune(allSceneIds());
+    // An add / paste / group can only be inverted once the echo says what the
+    // server minted, so it is answered here, against the fresh snapshot — and
+    // before the staleness check, so the entry it records is already under the
+    // guard's protection.
+    resolvePendingCreates();
     dropStaleUndoHistory();
     // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
     // the fresh snapshot before rendering (ADR-0018 §3.8).
@@ -785,6 +791,10 @@ function reapplyOptimistic(s) {
 // the gesture's own release render covers it.
 const relaySend = sync.send;
 sync.send = (message) => {
+  // Record before anything else touches the message: the inverse is derived
+  // against the Scene as it stands *now*, and the optimistic layer below is
+  // already the edit half-applied.
+  recordObjectEdit(message);
   if (recordOptimistic(message)) scheduleStateRender();
   if (isSceneEdit(message)) {
     // A change we sent is, by definition, our own. Note the moment so the
@@ -850,6 +860,188 @@ function pushUndoEntry(sceneId, entry) {
   pushEditMenuState();
 }
 
+// --- the generic recorder (issue #104) ---------------------------------------
+// Every Object edit rides the rail, and almost none of them needs bespoke
+// wiring: the inverse is derivable from the message plus the Scene as it stood
+// before it (object-undo.js). So one hook on the outbound path records the lot —
+// add, delete, resize, rotate, update, reorder, group, ungroup, paste and the
+// three state axes — instead of fifty edit sites each remembering to.
+
+// How long a stream of same-shaped updates keeps folding into one entry. A drag
+// or a slider sends every frame (~16ms apart), so this merges a gesture whole
+// while leaving two deliberate edits a comfortable beat apart as two steps.
+const UNDO_COALESCE_MS = 600;
+
+// The entry still open to being extended by the next frame of the same gesture,
+// or null. It is already on the stack — extending mutates it in place, so the
+// gesture stays one step no matter how many frames it streams.
+let openUndoEntry = null; // { sceneId, key, entry, messages, at }
+
+// Creates waiting on an echo. `object/add` and `object/group` are answered by
+// the server (it mints the id), so their inverse can't be built at send time —
+// we snapshot the stack, send, and resolve once the echo says what appeared.
+let pendingCreates = [];
+
+// How long a create waits for its echo before we give up on recording it. A
+// create the server refused never echoes at all, and holding its snapshot for
+// ever would leak the whole pre-edit stack.
+const UNDO_CREATE_TTL_MS = 3000;
+
+// Turn derived message lists into the opaque commands the stack stores. The
+// closure reads `messages` live, which is what lets a coalescing gesture rewrite
+// its own redo side without the stack ever knowing an entry changed.
+function commandEntry(messages) {
+  const play = (side) => () => {
+    for (const m of messages[side]) sync.send(m);
+  };
+  return { label: messages.label, undo: play('undo'), redo: play('redo') };
+}
+
+// Whether a gesture in flight commits its own single entry when the pointer
+// comes up (#103's move drags). Those stream `object/update` at frame rate and
+// record once on release, so the generic recorder must keep its hands off them
+// or one drag would land on the stack twice.
+function gestureRecordsItself() {
+  return Boolean(objDrag?.undo || tokenDrag?.undo || lightDrag?.undo || effectDrag?.undo || wallEdit?.undo);
+}
+
+// Nothing more folds into the edit that was open: the next one starts its own
+// step. Called wherever "the action the DM was in the middle of" has ended.
+function closeOpenUndoEntry() {
+  openUndoEntry = null;
+  undoBurst = null;
+}
+
+// Every press starts a new step. Without this, "a gesture is in flight" could
+// hold open an entry the *previous* gesture left behind and weld two separate
+// edits into one Cmd-Z. Capture phase, so it lands before any handler decides
+// what the press means.
+window.addEventListener('pointerdown', closeOpenUndoEntry, true);
+
+// The one hook: called for every outbound message, before it is relayed, so the
+// Scene it reads is still the pre-edit one.
+function recordObjectEdit(message) {
+  // A replay is not a new edit — it is the stack walking itself.
+  if (undoReplaying) return;
+  if (typeof message?.type !== 'string' || !message.type.startsWith('object/')) return;
+  const sceneId = message.id;
+  // Only the Scene the DM has open: the stack is per-Scene, and an edit aimed
+  // anywhere else has no Undo History to join.
+  if (!sceneId || sceneId !== editingSceneId) return;
+  const objects = findScene(sceneId)?.scene?.objects;
+  if (!objects) return;
+
+  if (isCreate(message)) {
+    pendingCreates.push({ sceneId, message, before: objects, at: Date.now() });
+    return;
+  }
+  // A move drag's own frames belong to the gesture that will commit them.
+  if (gestureRecordsItself() && message.type === 'object/update') return;
+
+  const derived = inverseFor({ message, objects, displayName: objectDisplayName });
+  if (!derived) return;
+  recordEntry(sceneId, derived, coalesceKey(message), message.type);
+}
+
+// One DM action can be many messages, in two different ways, and both have to
+// come back as a single Cmd-Z:
+//
+//   a *stream* — one Object, one field, sent every frame while a slider or a
+//   resize drag moves. Folds by keeping the original undo side (where the
+//   gesture began) and taking the newest redo side.
+//
+//   a *burst* — many Objects, one message type, sent in a single synchronous
+//   loop: deleting a multi-selection, sharing six Objects at once, nudging a
+//   pick. Folds by concatenating, with undo unwinding newest-first.
+//
+// The burst window is the tick itself rather than a duration — a loop over a
+// selection cannot be interrupted by a second DM action, so "same turn" is
+// exactly the right boundary and needs no clock.
+let undoBurst = null; // { sceneId, type, entry, messages, count } for this tick
+
+function recordEntry(sceneId, derived, key, type) {
+  const now = Date.now();
+  if (
+    key &&
+    openUndoEntry &&
+    openUndoEntry.key === key &&
+    openUndoEntry.sceneId === sceneId &&
+    // A pointer gesture holds its entry open however long the DM rests
+    // mid-drag; the timer is for streams with no gesture behind them (a slider,
+    // a held arrow key), where "stopped for a beat" really is the end of it.
+    (now - openUndoEntry.at <= UNDO_COALESCE_MS || pointerGestureInFlight())
+  ) {
+    openUndoEntry.messages.redo = derived.redo;
+    openUndoEntry.messages.label = derived.label;
+    openUndoEntry.entry.label = derived.label;
+    openUndoEntry.at = now;
+    pushEditMenuState(); // the label can move with the gesture (Resize → Rotate)
+    return;
+  }
+  if (undoBurst && undoBurst.sceneId === sceneId && undoBurst.type === type) {
+    undoBurst.messages.undo = [...derived.undo, ...undoBurst.messages.undo];
+    undoBurst.messages.redo = [...undoBurst.messages.redo, ...derived.redo];
+    undoBurst.count += 1;
+    undoBurst.messages.label = `${undoBurst.verb} ${undoBurst.count} Objects`;
+    undoBurst.entry.label = undoBurst.messages.label;
+    openUndoEntry = null;
+    pushEditMenuState();
+    return;
+  }
+  const messages = { label: derived.label, undo: derived.undo, redo: derived.redo };
+  const entry = commandEntry(messages);
+  pushUndoEntry(sceneId, entry);
+  // Only a coalescable message leaves an entry open; a delete or a toggle is
+  // finished the moment it is made.
+  openUndoEntry = key ? { sceneId, key, entry, messages, at: now } : null;
+  // Anything sent later in this same turn joins it as one step. The tick closes
+  // itself, so a burst can never swallow the DM's next, separate action.
+  undoBurst = { sceneId, type, entry, messages, count: 1, verb: derived.verb };
+  queueMicrotask(() => {
+    undoBurst = null;
+  });
+}
+
+// Answer the creates still waiting, now that a fresh snapshot has landed. Each
+// claims the top-level Object that appeared and wasn't claimed by an earlier one
+// in the same batch — a paste of three sends three messages against one echo —
+// and the batch folds into the single step the DM will expect.
+function resolvePendingCreates() {
+  if (!pendingCreates.length) return;
+  // Every Scene with something waiting, not just the one at the head. A create
+  // the server refused never answers, and letting it sit at the front would
+  // block recording in whatever Scene the DM has opened since.
+  for (const sceneId of new Set(pendingCreates.map((p) => p.sceneId))) {
+    const after = findScene(sceneId)?.scene?.objects;
+    if (!after) continue;
+    const claimed = new Set();
+    const entries = [];
+    for (const p of pendingCreates) {
+      if (p.sceneId !== sceneId) continue;
+      const entry = createdEntry({
+        message: p.message,
+        before: p.before,
+        after,
+        sceneId,
+        displayName: objectDisplayName,
+        claimed,
+      });
+      if (!entry) continue;
+      entries.push(entry);
+      claimed.add(entry.id);
+      p.done = true;
+    }
+    if (!entries.length) continue;
+    const merged = mergeEntries(entries, `${entries[0].verb} ${entries.length} Objects`);
+    closeOpenUndoEntry(); // a create ends whatever was still open to folding
+    pushUndoEntry(sceneId, commandEntry({ label: merged.label, undo: merged.undo, redo: merged.redo }));
+  }
+  // A create whose echo hasn't landed yet waits for the next one; one the server
+  // refused never answers at all, so it is dropped once it goes stale.
+  const now = Date.now();
+  pendingCreates = pendingCreates.filter((p) => !p.done && now - p.at < UNDO_CREATE_TTL_MS);
+}
+
 // Walk the edited Scene's Undo History back one step (or forward, for redo).
 // Returns whether anything happened, so the key dispatcher only swallows the
 // shortcut when it did. The command sends through sync.send, so the optimistic
@@ -865,6 +1057,12 @@ function redoScene() {
 
 function replayStep(entry, direction) {
   if (!entry) return false;
+  // Walking the stack ends any edit still open to coalescing. The open entry is
+  // a *reference* into the stack, and a step has just moved entries between its
+  // two sides — extending one now would rewrite a step the DM has walked past,
+  // and (worse) fold a fresh edit into an entry sitting on the redo side, where
+  // the clearRedo that same edit triggers would then throw it away.
+  closeOpenUndoEntry();
   undoReplaying = true;
   try {
     entry[direction]();
@@ -3476,10 +3674,10 @@ inspectorEl.addEventListener('click', (e) => {
 
 // The Group panel's two Group-only actions (ADR-0011): Ungroup dissolves the
 // Group in place (members splice back into the stack), Delete drops the Group
-// and every member after a modal confirm — the destructive counterpart, gated
-// like every other multi-delete. Both clear the Group pick so the panel steps
-// aside. The three override toggles reuse the row's eye/share/lock handlers.
-inspectorEl.addEventListener('click', async (e) => {
+// and every member — immediately, with no confirm, because both are undoable
+// now (issue #104). Both clear the Group pick so the panel steps aside. The
+// three override toggles reuse the row's eye/share/lock handlers.
+inspectorEl.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-group-action]');
   if (!btn) return;
   const id = btn.dataset.id;
@@ -3490,16 +3688,12 @@ inspectorEl.addEventListener('click', async (e) => {
     sendObject({ type: 'object/ungroup', objectId: id });
     return;
   }
-  // Delete: confirm the whole slot goes — the Group and its members — before it
-  // does, since there's no undo for this (the fog-only undo rule).
-  const n = (g.children ?? []).length;
-  const ok = await confirmDialog({
-    title: `Delete “${objectDisplayName(g)}”?`,
-    body: `This removes the group and its ${n} ${n === 1 ? 'member' : 'members'}. This can’t be undone.`,
-    confirmLabel: 'Delete group',
-  });
-  if (!ok) return;
-  if (findObject(id)?.type !== 'group') return; // an echo may have dissolved it while the modal was up
+  // Delete: immediate, no confirm. Deleting a Group is undoable now (issue #104,
+  // ADR-0021) — Cmd-Z brings the Group and every member back in one step, ids
+  // intact — so it behaves exactly like deleting a single Object, which never
+  // asked either. A confirm on a reversible action is the ceremony the product
+  // exists to avoid; the Scene and Campaign deletes, which really are permanent,
+  // keep theirs.
   selectedGroupId = null;
   sendObject({ type: 'object/remove', objectId: id });
 });

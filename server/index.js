@@ -269,15 +269,6 @@ export function createServer({
     else pendingState = null;
   }
 
-  // Look up the on-disk file an object/remove message will orphan: its campaign
-  // and filename, read from the current state before the descriptor is dropped.
-  // Only image-backed Objects (overlays) carry a file; the rest return null.
-  function objectFileFor(message) {
-    const located = locateSceneInState(store.getState(), message.id);
-    const object = located?.scene.objects?.find((o) => o.id === message.objectId);
-    return object?.file ? { campaignId: located.campaign.id, file: object.file } : null;
-  }
-
   function handleRequest(req, res) {
     const url = req.url ?? '/';
     if (url.startsWith('/api/')) return handleApi(req, res);
@@ -1134,11 +1125,6 @@ export function createServer({
         }
       }
 
-      // Removing an image-backed Object retires its file — capture the filename
-      // from the pre-change state, since the apply below drops the descriptor.
-      const objectToPurge =
-        message.type === 'object/remove' && assets ? objectFileFor(message) : null;
-
       const nextState = store.apply(message);
       if (!nextState) return;
 
@@ -1157,10 +1143,13 @@ export function createServer({
       // leaves its rendering unchanged.
       commit(nextState);
 
-      // The descriptor is gone from state now; delete the file it named.
-      if (objectToPurge) {
-        await assets.remove(objectToPurge.campaignId, message.id, objectToPurge.file);
-      }
+      // Deleting an image-backed Object used to retire its file here. It can't
+      // any more: a delete is undoable (issue #104, ADR-0021), and Undo restores
+      // the descriptor — pointing at a file we would have just unlinked, leaving
+      // a broken Overlay that no further Undo could repair. The bytes have to
+      // outlive the removal, so the file stays until the whole Campaign folder is
+      // retired. The cost is orphaned images inside a Scene the DM edits for a
+      // long session; the alternative is an Undo that silently doesn't work.
     });
   });
 

@@ -71,6 +71,36 @@ partially resurrects the "tracked exploration history" 0013 turned down, and
 qualifies the "Explored is permanent and monotonic" invariant to "permanent, except
 Undo can retract a reveal it caused" (CONTEXT.md). ADR-0013 is amended accordingly.
 
+**Amendment (issue #104): one new message, `object/restore`.** Extending the rail
+from a move to *every* Object edit found the "existing message vocabulary" claim
+above too strong. Undoing a delete has to put an Object back **exactly** — same
+id, same slot, same lock, and for a Group the same child ids — and neither
+creating command can: `object/add` mints a fresh id, re-derives an overlay's
+placement and applies each type's birth defaults, while `object/paste` forces
+unlocked, lands on top of the stack, and re-mints a Group's children. The damage
+is not cosmetic. Every entry in the stack names the ids it edited, so a restore
+that renames them silently kills every *older* entry that touches those ids — undo
+a Group delete, keep pressing Cmd-Z, and steps that edited its members become
+no-ops with no feedback. The client-side alternative (rewriting the ids held by
+every remaining entry) would force the stack to inspect the commands it
+deliberately treats as opaque, which is the one property that lets a Fog snapshot
+ride the same rail.
+
+So the vocabulary gains `object/restore`: a descriptor trusted whole, at a given
+index, optionally into a Group. It changes nothing about the decision above — the
+reducer stays pure and history-free, and Undo is still "send an ordinary message",
+so the Viewer still follows for free. What it costs is the literal claim of "no
+new server contract"; what it buys is an Undo that is exact and an Undo History
+that stays valid to its full depth.
+
+**Consequence: a deleted Object's image outlives it.** Removing an image-backed
+Object used to retire its file from disk in the same breath. It can no longer:
+Undo restores the descriptor, and unlinking would leave a permanently broken
+Overlay that no further Undo could repair. The bytes now survive until the whole
+Campaign folder is retired. The cost is orphaned images inside a Scene the DM
+edits for a long session — accepted, because the alternative is an Undo that
+appears to work and doesn't.
+
 **Menu and hotkeys.** An **Edit** menu carries **Undo** / **Redo** with dynamic
 labels ("Undo Move Token") and a greyed-out disabled state when there is nothing to
 undo/redo, fed by a small web→native bridge that pushes the top-of-stack action name
