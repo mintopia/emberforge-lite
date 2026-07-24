@@ -1522,6 +1522,78 @@ body {
   color: var(--ember-bright);
 }
 
+/* --- Effect Regions (ADR-0019) --------------------------------------------- */
+
+/* An Effect Region's painted glow: a Scene-Space-stretched canvas at the
+   Effect's own stack slot (live z-order — above/below Fog matters). Painted at
+   true strength with normal compositing (NOT the lighting multiply), so the DM
+   sees exactly what players see; a reduced-resolution buffer the browser's
+   bilinear upscale softens, exactly the wash a feathered region wants. */
+.effect-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  border-radius: inherit;
+}
+/* The row signal language, on the map: a DM-only region renders semi-opaque on
+   the DM stage ("yours, not theirs", DESIGN.md); a hidden one ghosts. Hidden
+   wins over DM-only (the :not), so a ghost never brightens. */
+.effect-layer.is-dm-only:not(.is-hidden) {
+  opacity: 0.55;
+}
+.effect-layer.is-hidden {
+  opacity: 0.35;
+}
+
+/* Effect edit chrome: the invisible circular hit surface that picks and moves a
+   region, plus the selected one's rim resize grip. Grabbable only under Select
+   or the Effect tool (other tools must not eat map gestures); a locked region's
+   hit is inert — its list row is the way back to it, like a locked overlay. */
+.effect-chrome {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.effect-hit {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 50%;
+  pointer-events: none;
+  cursor: grab;
+  touch-action: none;
+}
+.is-select .effect-hit,
+.is-effect-edit .effect-hit {
+  pointer-events: auto;
+}
+.effect-hit.is-locked {
+  pointer-events: none;
+}
+/* The selected region's rim: a dashed ember ring, the light-ring language. */
+.effect-hit.is-selected {
+  border: calc(1.5px / var(--zoom, 1)) dashed var(--ember);
+  box-shadow: 0 0 0 calc(2px / var(--zoom, 1)) var(--ember-tint);
+}
+.effect-radius-grip {
+  position: absolute;
+  width: calc(12px / var(--zoom, 1));
+  height: calc(12px / var(--zoom, 1));
+  background: var(--ember-bright);
+  border: calc(2px / var(--zoom, 1)) solid var(--bg);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+/* Placing an Effect: the whole map is the target (press-drag centre → radius). */
+.scene-canvas.is-effect-edit {
+  cursor: crosshair;
+}
+
 /* The selection header's Shared/DM-only chip is a real toggle (the row
    button's twin), so it needs button resets and a press affordance. */
 .sel-share {

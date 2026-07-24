@@ -28,8 +28,8 @@ function fogRow() {
 
 test('FILTERABLE_TYPES lists every filterable object type exactly once', () => {
   assert.ok(Array.isArray(FILTERABLE_TYPES));
-  // All nine object types, Token and Group included (ADR-0013 / ticket 05).
-  const expected = ['overlay', 'text', 'drawing', 'measurement', 'light', 'wall', 'door', 'token', 'group'];
+  // All ten object types, Effect (ADR-0019), Token and Group included.
+  const expected = ['overlay', 'text', 'drawing', 'measurement', 'light', 'effect', 'wall', 'door', 'token', 'group'];
   assert.deepEqual([...FILTERABLE_TYPES].sort(), [...expected].sort());
 });
 

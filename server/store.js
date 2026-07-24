@@ -19,6 +19,7 @@ import { defaultOverlay } from '../public/overlays.js';
 import { measurementPixels } from '../public/measure.js';
 import { fogMaskSize } from '../public/fog.js';
 import { defaultLighting, normalizeLighting, normalizeLight } from '../public/light.js';
+import { effectShapePixels } from '../public/effect.js';
 import {
   normalizeObject,
   isFogLayer,
@@ -702,6 +703,22 @@ export class Store {
             shared: desc.shared !== false,
           });
           at = objects.length;
+        } else if (desc.type === 'effect') {
+          // An Effect Region is a shape-clipped atmosphere Object (ADR-0019).
+          // Born Shared like a Light — it is stagecraft aimed at the players'
+          // screen, so one placed DM-only by default would read as broken —
+          // unless the message opts out. A zero-size region is nothing, refused
+          // here like a shapeless Wall. Its z-slot is LIVE (above/below Fog
+          // matters), but a freshly placed one just lands on top; the DM
+          // re-orders it into the cake.
+          object = normalizeObject({
+            ...desc,
+            id: this.#newId(),
+            type: 'effect',
+            shared: desc.shared !== false,
+          });
+          if (effectShapePixels(object) <= 0) return null;
+          at = objects.length;
         } else if (desc.type === 'wall') {
           // A Wall is a point chain in Scene Space (ADR-0010). The
           // normalizeWall gate drops junk points and empties a chain below
@@ -806,6 +823,7 @@ export class Store {
         if (object.type === 'text' && object.text.trim() === '') return null;
         if (object.type === 'drawing' && object.strokes.length === 0) return null;
         if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
+        if (object.type === 'effect' && effectShapePixels(object) <= 0) return null;
         const nextObjects = [...objects, object];
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
@@ -899,6 +917,22 @@ export class Store {
           // same patch (ticket 05).
           if (Array.isArray(patch.points)) merged.points = patch.points;
           if (typeof patch.open === 'boolean') merged.open = patch.open;
+        } else if (current.type === 'effect') {
+          // The region's Scene-Space geometry (a circle's centre and radius,
+          // sent as a whole-or-partial `shape` patch — a move sends {x,y}, a
+          // resize {r}) merges onto the current shape; the edge feather, the
+          // colour and the density/speed knobs ride the same patch (ADR-0019).
+          // Each is type-checked here, value-checked by the normalizeObject gate
+          // below (a junk colour/kind or out-of-range knob falls back there).
+          if (patch.shape && typeof patch.shape === 'object') {
+            merged.shape = { ...current.shape, ...patch.shape };
+          }
+          for (const k of ['feather', 'density', 'speed']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          for (const k of ['color', 'kind']) {
+            if (typeof patch[k] === 'string') merged[k] = patch[k];
+          }
         } else if (current.type === 'token') {
           // Position (a chip drag), the 1–2 char label, the chip colour, and
           // the darkvision Vision — each type-checked here, value-checked by
@@ -934,6 +968,10 @@ export class Store {
         // collapse a Wall into nothing (the client deletes it instead). A
         // Door's gate is the same shape — fewer than its two points empties.
         if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
+        // The same emptiness gate as object/add: a patch (say, radius set to 0)
+        // must not collapse the region into an unpickable Object — the client
+        // deletes it instead.
+        if (object.type === 'effect' && effectShapePixels(object) <= 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
         const nextObjects = located.apply(object);
         const scenes = found.campaign.scenes.slice();

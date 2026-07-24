@@ -27,6 +27,7 @@ import { normalizeMeasurement } from './measure.js';
 import { normalizeText } from './text.js';
 import { normalizeDrawing } from './drawing.js';
 import { normalizeLight, normalizeLighting } from './light.js';
+import { normalizeEffect } from './effect.js';
 import { normalizeWall } from './wall.js';
 import { normalizeDoor } from './door.js';
 import { normalizeToken } from './token.js';
@@ -96,6 +97,15 @@ const GEOMETRY = {
       animation: g.animation,
       speed: g.speed,
     };
+  },
+  // An Effect Region is a shape-clipped, edge-feathered atmosphere Object
+  // (ADR-0019). It carries the common Shared axis (born Shared at placement,
+  // like a Light) and a pure-data geometry slice — no asset `.file`, so it
+  // round-trips through campaign export/import for free. `shape` is the
+  // Scene-Space region it fills (circle now; rect/polygon later).
+  effect(o) {
+    const g = normalizeEffect(o);
+    return { kind: g.kind, shape: g.shape, feather: g.feather, color: g.color, density: g.density, speed: g.speed };
   },
   wall(o) {
     const g = normalizeWall(o);

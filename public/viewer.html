@@ -34,6 +34,7 @@
       import { normalizePing, pingSvg, PING_TTL_MS } from "./ping.js";
       import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
       import { illuminationDataURL, darkvisionDesatDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
+      import { effectDataURL } from "./effect-canvas.js";
       import { blockingSegments } from "./wall.js";
       import { flattenResolved } from "./objects.js";
       import { lightEmitters } from "./token.js";
@@ -340,6 +341,15 @@
                 // The same smoothed paths the DM View paints (the shared
                 // core), so the players see exactly the DM's strokes.
                 return drawingSvg(o);
+              }
+              if (o.type === "effect") {
+                // The same feathered glow the DM View paints (the shared
+                // effect-canvas core), encoded as a Scene-Space <image> so it
+                // inherits the Camera crop for free (ADR-0019). Only visible +
+                // Shared reaches here (the guard above); painting at its live
+                // z-slot means Fog below it swallows it, above it floats over.
+                const url = effectDataURL({ effect: o, background: p.scene.background, onViewer: true });
+                return `<image href="${url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
               }
               return "";
           };
