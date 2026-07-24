@@ -35,6 +35,7 @@
       import { partitionForLighting, lightingIdle, lightEmits, lightAnimates } from "./light.js";
       import { illuminationDataURL, darkvisionDesatDataURL, LIGHT_VIEWER_STYLE } from "./light-canvas.js";
       import { effectDataURL } from "./effect-canvas.js";
+      import { effectShows, effectAnimates } from "./effect.js";
       import { blockingSegments } from "./wall.js";
       import { flattenResolved } from "./objects.js";
       import { lightEmitters } from "./token.js";
@@ -194,6 +195,24 @@
       // The last frame the animation loop painted, to seed a rebuilt light
       // image without regressing to the base frame.
       let loopLightUrl = null;
+      // Per-Effect still-frame data URLs, memoised on the region's look (an
+      // unrelated echo storm reuses the string, so nothing re-encodes) — the
+      // static frame assigned when the effect loop isn't running (reduced
+      // motion, or a still kind). Keyed by effect id.
+      const effectStaticCache = new Map();
+      // The last animated frame the effect loop painted per region, to seed a
+      // rebuilt <image> without regressing to its base frame (the loopLightUrl
+      // rule, per effect).
+      const loopEffectUrls = new Map();
+      function effectStaticUrl(scene, o) {
+        const key = JSON.stringify([o.kind, o.shape, o.feather, o.color, o.density, o.speed, scene.background.w, scene.background.h]);
+        const hit = effectStaticCache.get(o.id);
+        if (hit && hit.key === key) return hit.url;
+        const url = effectDataURL({ effect: o, background: scene.background, onViewer: true, t: null });
+        if (effectStaticCache.size > 64) effectStaticCache.clear(); // scenes come and go; never hoard
+        effectStaticCache.set(o.id, { key, url });
+        return url;
+      }
 
       // The background is drawn from the Presented Scene's Tile Pyramid, cropped
       // to the Camera rect (ADR-0017): only the Tiles the Camera actually frames,
@@ -343,13 +362,17 @@
                 return drawingSvg(o);
               }
               if (o.type === "effect") {
-                // The same feathered glow the DM View paints (the shared
+                // The same arcane shimmer the DM View paints (the shared
                 // effect-canvas core), encoded as a Scene-Space <image> so it
                 // inherits the Camera crop for free (ADR-0019). Only visible +
                 // Shared reaches here (the guard above); painting at its live
                 // z-slot means Fog below it swallows it, above it floats over.
-                const url = effectDataURL({ effect: o, background: p.scene.background, onViewer: true });
-                return `<image href="${url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
+                // The href is VOLATILE — empty in the shape, assigned after the
+                // shape settles and re-driven every frame by the local effect
+                // loop (ensureEffectLoop), so an animation frame never tears the
+                // SVG down (the light/fog idiom). The particle motion lives in
+                // the data URL, so a moving region changes only this href.
+                return `<image data-effect-id="${esc(o.id)}" href="" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`;
               }
               return "";
           };
@@ -365,6 +388,10 @@
           // hidden/DM-only Group correctly silences its members here.
           const stack = flattenResolved(p.scene.objects ?? []);
           const { lit, unlit, aboveFog } = partitionForLighting(stack);
+          // The shared Effect Regions on this Scene (ADR-0019): their <image>
+          // hrefs are volatile (empty in the shape), warmed and assigned after
+          // the shape settles and re-driven by the local effect loop.
+          const effectsShown = stack.filter((o) => o.type === "effect" && effectShows(o, { onViewer: true }));
           // Solve vision before the lighting paints: the fog reuses this
           // visMask and the paint below needs the exemption it derives.
           const visMask = solveVision(p.scene);
@@ -451,11 +478,22 @@
           const fogSvg = fogUrl
             ? `<image id="viewer-fog" href="" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" />`
             : "";
+          // The Effect Regions' still frames (memoised on each region's look):
+          // decoded up front so the first assignment paints complete, and used
+          // as-is whenever the effect loop isn't the one driving them (reduced
+          // motion, or a rebuild seed). The loop re-encodes animated frames
+          // itself; this is the base frame under it.
+          const effectStatic = effectsShown.map((o) => [o, effectStaticUrl(p.scene, o)]);
           // Hold the swap until every image layer is decoded (see decodeImages)
           // — the old frame stays up, never a blank one. A newer render that
           // finished first wins; this one quietly stands down.
           const seq = ++renderSeq;
-          await decodeImages([idle ? null : lightUrl.url, dvRegions.length && !idle ? desatUrl.url : null, fogUrl]);
+          await decodeImages([
+            idle ? null : lightUrl.url,
+            dvRegions.length && !idle ? desatUrl.url : null,
+            fogUrl,
+            ...effectStatic.map(([, url]) => url),
+          ]);
           if (seq !== renderSeq) return;
           // Rebuild the stage only when its SHAPE changed (an Object moved,
           // the Camera cut, a layer appeared). A pure light/fog update keeps
@@ -517,6 +555,22 @@
           if (desatEl && desatEl.getAttribute("href") !== desatUrl.url) desatEl.setAttribute("href", desatUrl.url);
           const fogEl = document.getElementById("viewer-fog");
           if (fogEl && fogUrl && fogEl.getAttribute("href") !== fogUrl) fogEl.setAttribute("href", fogUrl);
+          // Assign the Effect Regions' hrefs in place (the volatile-layer rule):
+          // while the effect loop runs it owns each animated region's href, so a
+          // state render only seeds a just-rebuilt (empty-href) image with the
+          // loop's last frame — never popping the shimmer back to its base. A
+          // still region (reduced motion, a paused loop) takes the memoised base
+          // frame directly. Sync the loop first so ownership is current.
+          ensureEffectLoop();
+          for (const [o, url] of effectStatic) {
+            const el = stageEl.querySelector(`[data-effect-id="${CSS.escape(o.id)}"]`);
+            if (!el) continue;
+            if (effectTimer != null && effectAnimates(o)) {
+              if (!el.getAttribute("href")) el.setAttribute("href", loopEffectUrls.get(o.id) ?? url);
+            } else if (el.getAttribute("href") !== url) {
+              el.setAttribute("href", url);
+            }
+          }
           if (p.scene.fog) syncFogMask(p.scene, p.campaign);
         } else if (p) {
           // Presented but not yet given a background.
@@ -527,6 +581,7 @@
           stageShape = null;
         }
         ensureLightLoop();
+        ensureEffectLoop();
       }
 
       // The Viewer's animation clock: alive only while the presented Scene has
@@ -580,6 +635,60 @@
           await decodeImages([url]);
           loopLightUrl = url;
           if (document.getElementById("viewer-light") === img) img.setAttribute("href", url);
+        }, 42);
+      }
+
+      // The Viewer's Effect shimmer clock (ADR-0019 / #99): a second local loop,
+      // alive only while the presented Scene shows an animated Effect Region and
+      // the room hasn't asked for reduced motion (then each region holds its
+      // still field — the required fallback). Re-encodes every animated region's
+      // data URL per tick and swaps it in place on the region's <image>, so the
+      // shimmer runs on this screen's own clock, never synced from the DM. ~24fps
+      // like the light loop: smooth for drifting dust, and the re-encode stays
+      // cheap. Independent of the light loop — an Effect paints its own layer,
+      // not the illumination buffer, and shows whether or not lighting is on.
+      let effectTimer = null;
+      // The shared, animated Effect Regions on a Scene — the loop's reason to
+      // run (its count) and the set it re-encodes each tick.
+      function shownAnimatedEffects(scene) {
+        return flattenResolved(scene.objects ?? []).filter(
+          (o) => o.type === "effect" && effectShows(o, { onViewer: true }) && effectAnimates(o),
+        );
+      }
+      function ensureEffectLoop() {
+        const p = presented(currentState);
+        const animate = p?.scene.background && !reducedMotion?.matches && shownAnimatedEffects(p.scene).length > 0;
+        if (!animate) {
+          if (effectTimer) {
+            clearInterval(effectTimer);
+            effectTimer = null;
+          }
+          return;
+        }
+        if (effectTimer) return;
+        effectTimer = setInterval(async () => {
+          const pn = presented(currentState);
+          if (!pn?.scene.background) {
+            clearInterval(effectTimer);
+            effectTimer = null;
+            return;
+          }
+          const t = performance.now() / 1000;
+          const shown = shownAnimatedEffects(pn.scene);
+          // Encode this frame for every region, then decode off-DOM before the
+          // swap (the render() rule) — a cold data URL can blank the layer for a
+          // frame, which on the shared screen reads as a flicker.
+          const frames = [];
+          for (const o of shown) {
+            const el = stageEl.querySelector(`[data-effect-id="${CSS.escape(o.id)}"]`);
+            if (!el) continue;
+            frames.push([el, o.id, effectDataURL({ effect: o, background: pn.scene.background, onViewer: true, t })]);
+          }
+          await decodeImages(frames.map((f) => f[2]));
+          for (const [el, id, url] of frames) {
+            loopEffectUrls.set(id, url);
+            if (stageEl.querySelector(`[data-effect-id="${CSS.escape(id)}"]`) === el) el.setAttribute("href", url);
+          }
         }, 42);
       }
 
