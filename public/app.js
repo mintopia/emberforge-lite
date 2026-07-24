@@ -62,6 +62,7 @@ import {
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
+import { toolbarItems, variantMenuKey } from './toolbarVariants.js';
 import { parseHash, formatHash, routeTargetScene } from './hashRoute.js';
 import {
   resolveActive,
@@ -363,6 +364,12 @@ let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the pa
 // rest are the Fog / Measure / Ping map gestures. Opening a Scene lands on Select
 // (see openForEditing).
 let activeTool = 'select';
+// The open toolbar variant-dropdown (issue #97, ADR-0020), or null when none is
+// up: `{ group, focusId }` — which tool family's dropdown is open, and the id of
+// the variant its keyboard focus currently rests on. View-local, like activeTool;
+// reset whenever the toolbar is hidden or a variant is chosen. The swatch-popover
+// idiom, applied to the toolbar.
+let openToolMenu = null;
 // The Camera row's eye: hide the DM-stage frame while composing (view-local — the
 // Viewer's crop is untouched; this is DM chrome, not Scene state).
 let cameraHidden = false;
@@ -3462,6 +3469,24 @@ const ICON_COPY =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const ICON_TRASH =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
+// The disclosure caret on a variant-dropdown tool-button (issue #97): a small
+// chevron beside the family's current-variant icon that opens the dropdown.
+const ICON_CHEVRON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+// Tool groups that render as a single variant-dropdown button rather than a run
+// of sibling buttons (ADR-0020). Keyed by group id; `label` names the family for
+// the button and dropdown's accessible names. Measurement is the first adopter
+// (its shapes — ruler/cone/circle/square); Effect Regions add their groups here
+// to reuse the same control. Adding an entry is all it takes to collapse a group.
+const TOOL_FAMILIES = {
+  measure: { label: 'Measurement' },
+};
+// A family's current (last-picked) variant id, read when the bar is built. For
+// Measurement it's the shape the next Measurement takes (mirrored on every tool
+// switch, see setActiveTool), so the button and the drawn shape never disagree.
+const familyCurrent = () => ({ measure: measureTool.shape });
+// The variants of a family group, in bar order — the dropdown's item list.
+const familyVariants = (group) => TOOLS.filter((t) => t.group === group);
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
@@ -3506,17 +3531,52 @@ function toolButton(t) {
        title="${t.label} (${t.key})" aria-label="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
 }
 
+// A variant-dropdown tool-button (issue #97, ADR-0020): the family's current
+// variant as the main tool button (it flows through the normal activation path —
+// `data-tool-tab` is the current variant's id, so click and hotkeys work
+// unchanged) plus a caret that opens a dropdown of every variant. The main button
+// lights when any variant of the family is active; the caret carries the
+// aria-haspopup/aria-expanded. The dropdown is a role="menu" of menuitemradio
+// items, the current one aria-checked. Only rendered when the family's menu is
+// open, so a closed family is one plain-looking split button.
+function familyButton(item) {
+  const { group, variants, current } = item;
+  const family = TOOL_FAMILIES[group];
+  const active = variants.some((v) => v.id === activeTool);
+  const open = openToolMenu?.group === group;
+  const main = `<button type="button" class="tool tool-family-main${active ? ' is-on' : ''}" data-group="${group}"
+       data-tool-tab="${current.id}" aria-pressed="${active}"
+       title="${current.label} (${current.key})" aria-label="${family.label}: ${current.label} (${current.key})"><span class="tool-icon" aria-hidden="true">${current.icon}</span></button>`;
+  const caret = `<button type="button" class="tool tool-caret${open ? ' is-open' : ''}" data-tool-menu="${group}"
+       aria-haspopup="menu" aria-expanded="${open}"
+       title="${family.label} variants" aria-label="${family.label} variants"><span class="tool-icon" aria-hidden="true">${ICON_CHEVRON}</span></button>`;
+  const menu = open
+    ? `<div class="tool-menu" role="menu" aria-label="${family.label}">${variants
+        .map(
+          (v) =>
+            `<button type="button" class="tool-menu-item${v.id === current.id ? ' is-on' : ''}" role="menuitemradio"
+             aria-checked="${v.id === current.id}" data-tool-tab="${v.id}" tabindex="${v.id === openToolMenu.focusId ? '0' : '-1'}"
+             title="${v.label} (${v.key})"><span class="tool-icon" aria-hidden="true">${v.icon}</span><span class="tool-menu-label">${v.label}</span></button>`,
+        )
+        .join('')}</div>`
+    : '';
+  return `<div class="tool-family" data-tool-family="${group}">${main}${caret}${menu}</div>`;
+}
+
 // The centre tool cluster: every tool except Config (which is pinned to the far
-// right of the bar). A hairline separates the groups (select | fog | measure | text | ping).
+// right of the bar). Variant families (Measurement) collapse to one dropdown
+// button via toolbarItems; the rest stay plain toggle buttons. A hairline
+// separates the groups (select | fog | measure | text | ping).
 function toolbar() {
   const tools = TOOLS.filter((t) => t.id !== 'config');
-  const items = tools
-    .map((t, i) => {
-      const sep = i > 0 && tools[i - 1].group !== t.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
-      return sep + toolButton(t);
+  const items = toolbarItems(tools, Object.keys(TOOL_FAMILIES), familyCurrent());
+  const html = items
+    .map((item, i) => {
+      const sep = i > 0 && items[i - 1].group !== item.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
+      return sep + (item.kind === 'family' ? familyButton(item) : toolButton(item.tool));
     })
     .join('');
-  return `<div class="tool-bar" role="group" aria-label="Tools">${items}</div>`;
+  return `<div class="tool-bar" role="group" aria-label="Tools">${html}</div>`;
 }
 
 // The On-air state shown at the right of the docked toolbar: a live chip when the
@@ -3536,12 +3596,21 @@ function stageBadge(scene) {
 function renderToolbar() {
   const editing = editingScene();
   toolbarEl.hidden = !editing;
+  // A hidden toolbar can hold no open dropdown — drop it so a re-shown bar starts
+  // closed (the swatch-popover reset rule).
+  if (!editing) openToolMenu = null;
   // Go Live and the tool cluster sit together at the far left; Config is pinned to
   // the far right.
   const config = TOOLS.find((t) => t.id === 'config');
   toolbarEl.innerHTML = editing
     ? `${stageBadge(editing.scene)}<span class="tool-sep" aria-hidden="true"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
     : '';
+  // The bar rebuilds its innerHTML every frame, so an open dropdown loses DOM
+  // focus on each render. Restore it deterministically onto the tracked variant —
+  // the focusTab idiom setActiveTool uses — so keyboard focus survives re-renders.
+  if (openToolMenu) {
+    toolbarEl.querySelector(`.tool-menu [data-tool-tab="${openToolMenu.focusId}"]`)?.focus();
+  }
 }
 
 // The forge catches: a one-shot ember→azure spark when a Scene goes on air. Going
@@ -3589,6 +3658,7 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     doorDraw = null; // an in-progress door drag cancels too (ticket 05)
     doorHover = null;
     doorConvert = null; // the conversion highlight dies with the tool (ticket 06)
+    openToolMenu = null; // any tool switch closes an open variant dropdown (issue #97)
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
@@ -3618,25 +3688,127 @@ function setActiveTool(tool, { focusTab = false } = {}) {
   if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
 }
 
-// Toolbar interaction: click a tool to switch it (or Put-on-air to present);
-// Arrow/Home/End navigate the tablist with focus following. Registered once on the
-// docked toolbar, whose contents re-render each frame.
+// Open a variant family's dropdown (issue #97): focus lands on the current
+// variant so keyboard arrows step from where the button is. renderToolbar does
+// the focusing once the menu is in the DOM.
+function openToolMenuFor(group) {
+  const cur = familyCurrent()[group];
+  const variants = familyVariants(group);
+  const focusId = variants.some((v) => v.id === cur) ? cur : variants[0]?.id;
+  openToolMenu = { group, focusId };
+  renderToolbar();
+}
+
+// Close an open variant dropdown and rebuild the bar. `refocusGroup` returns
+// focus to that family's caret trigger (the WAI-ARIA "focus goes back to the
+// button" rule) — passed by the caret-toggle and Escape paths; omitted where the
+// closing click/pick already moves focus elsewhere.
+function closeToolMenu({ refocusGroup = null } = {}) {
+  openToolMenu = null;
+  renderToolbar();
+  if (refocusGroup) toolbarEl.querySelector(`[data-tool-menu="${refocusGroup}"]`)?.focus();
+}
+
+// Toolbar interaction: click a tool to switch it (or Put-on-air to present); a
+// family caret toggles its variant dropdown, and a dropdown item activates its
+// variant. Registered once on the docked toolbar, whose contents re-render each
+// frame.
 toolbarEl.addEventListener('click', (e) => {
+  // A variant-dropdown caret toggles its family's menu; every other click closes
+  // an open menu first, so the dropdown never lingers behind a tool switch.
+  const caret = e.target.closest('[data-tool-menu]');
+  if (caret) {
+    const group = caret.dataset.toolMenu;
+    if (openToolMenu?.group === group) {
+      closeToolMenu({ refocusGroup: group }); // keep focus on the caret
+    } else {
+      openToolMenuFor(group);
+    }
+    return;
+  }
   const tab = e.target.closest('[data-tool-tab]');
   if (tab) {
-    // Clicking the active tool puts it away — back to the implicit Select pointer.
     const id = tab.dataset.toolTab;
-    setActiveTool(id === activeTool ? 'select' : id); // arrow keys handle keyboard focus
+    // A dropdown item always activates its variant; the main/plain tool button
+    // keeps the click-the-active-tool-to-put-it-away toggle.
+    const inMenu = !!e.target.closest('.tool-menu');
+    const family = tab.closest('[data-tool-family]')?.dataset.toolFamily; // read before rebuild
+    if (openToolMenu) closeToolMenu(); // ensure the dropdown is gone even if the tool doesn't change
+    setActiveTool(inMenu ? id : id === activeTool ? 'select' : id); // arrow keys handle keyboard focus
     // A no-op click (the lit Select tab again) skips the re-render, so focus
     // would stay parked on the tab — where it swallows the Space pan modifier
     // (Space clicks a focused button instead of arming the pan). Pointer
     // clicks drop focus; keyboard activation (detail 0) keeps the tablist's.
     if (e.detail) tab.blur();
+    else if (inMenu && family) {
+      // Keyboard pick from the dropdown: return focus to the family's main button
+      // (the freshly-activated variant), not the now-gone menu item.
+      toolbarEl.querySelector(`[data-tool-family="${family}"] .tool-family-main`)?.focus();
+    }
     return;
   }
   const live = e.target.closest('[data-action="go-live"]');
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
+
+// Variant-dropdown keyboard navigation (issue #97, ADR-0020): a vertical menu.
+// Down/Up (or Home/End) move focus and wrap; Enter/Space fall through to the
+// native button click (which the click handler turns into activation + close, so
+// buttons activate themselves); Escape/Tab dismiss. Down/Up on a closed family's
+// caret opens its menu. All confined to the docked toolbar's own focus.
+toolbarEl.addEventListener('keydown', (e) => {
+  if (!openToolMenu) {
+    const caret = e.target.closest('[data-tool-menu]');
+    if (caret && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      openToolMenuFor(caret.dataset.toolMenu);
+    }
+    return;
+  }
+  const variants = familyVariants(openToolMenu.group);
+  const idx = variants.findIndex((v) => v.id === openToolMenu.focusId);
+  const { index, action } = variantMenuKey(e.key, idx < 0 ? 0 : idx, variants.length);
+  if (action === 'move') {
+    e.preventDefault();
+    openToolMenu = { group: openToolMenu.group, focusId: variants[index]?.id };
+    renderToolbar();
+  } else if (action === 'close') {
+    const group = openToolMenu.group;
+    if (e.key === 'Escape') {
+      // Captured-style, like the swatch popover: the Esc that closes the dropdown
+      // must not also drop the map selection. Focus returns to the caret trigger.
+      e.preventDefault();
+      e.stopPropagation();
+      closeToolMenu({ refocusGroup: group });
+    } else {
+      closeToolMenu(); // Tab: close and let focus move on
+    }
+  }
+});
+
+// The dropdown dismisses on a click anywhere outside its family (a caret toggle
+// or an item pick above already handled themselves) — the swatch-popover rule.
+document.addEventListener('click', (e) => {
+  if (!openToolMenu) return;
+  if (e.target.closest('.tool-family')) return;
+  closeToolMenu();
+});
+
+// A press on the map also dismisses an open dropdown — but its click never
+// reaches the handler above, because a draw/paint gesture preventDefaults it. So
+// close on the pointerdown, at the capture phase (before the stage's own gesture
+// handlers), and swallow that first press: a click-away onto the map only closes
+// the menu, it doesn't also start drawing with the variant underneath.
+stageEl.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (!openToolMenu) return;
+    closeToolMenu();
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
 
 // No toolbar arrow-key navigation: ticket 02 gave Arrow/Home/End to nudging the
 // selected Object instead. Tools are Tab-reachable toggle buttons (see toolButton)
