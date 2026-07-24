@@ -36,9 +36,14 @@ export const EFFECT_KINDS = ['arcane'];
 // (effectAnimates) and when a Scene costs zero per-frame work. A still kind
 // (none yet) would simply be absent here and paint its placeholder glow.
 export const EFFECT_ANIMATED_KINDS = ['arcane'];
-// The shape varieties. Circle is wired now; rect/polygon extend the normaliser
-// and the renderer later (#101 / #100).
-export const EFFECT_SHAPE_TYPES = ['circle'];
+// The shape varieties. Circle and polygon are wired; rect extends the
+// normaliser and the renderer later (#101).
+export const EFFECT_SHAPE_TYPES = ['circle', 'polygon'];
+
+// The smallest polygon that encloses an area — fewer points is a line or a dot,
+// nothing to fill — so the gate empties a chain below it, like a closed Wall
+// (WALL_MIN_CLOSED). The emptiness gate then refuses a shapeless region.
+export const POLYGON_MIN_POINTS = 3;
 
 export const DEFAULT_EFFECT_KIND = 'arcane';
 export const DEFAULT_EFFECT_COLOR = '#7c4dff'; // an arcane violet
@@ -69,12 +74,33 @@ function hex(value, fallback) {
   return typeof value === 'string' && HEX_COLOR.test(value) ? value.toLowerCase() : fallback;
 }
 
-// Coerce an Effect's `shape` into a valid stored region. Circle is the only
-// shape this slice paints; an unknown or missing type coerces to a circle so a
-// stray message can never yield a region the renderer can't clip to. rect and
-// polygon add their own branches here later (#101 / #100), keying on `type`.
+function round(x) {
+  return Math.round(x * 100) / 100;
+}
+
+function isPoint(p) {
+  return p != null && Number.isFinite(p.x) && Number.isFinite(p.y);
+}
+
+// Coerce an Effect's `shape` into a valid stored region, discriminated by
+// `type`. **circle** (`x, y, r`) and **polygon** (a Scene-Space point chain)
+// are wired; an unknown or missing type coerces to a circle so a stray message
+// can never yield a region the renderer can't clip to. rect adds its own branch
+// here later (#101).
 function normalizeShape(s) {
   const o = s && typeof s === 'object' ? s : {};
+  if (o.type === 'polygon') {
+    // A Scene-Space point chain, traced like a closed Wall (ADR-0019). Junk
+    // points drop — never zero-filled, a phantom corner at the origin would
+    // warp the region — coordinates round to 0.01 px to keep the JSON lean (the
+    // Wall/Drawing convention), and a chain below its 3-point floor empties
+    // outright so the emptiness gate refuses a lineless polygon.
+    let points = (Array.isArray(o.points) ? o.points : [])
+      .filter(isPoint)
+      .map((p) => ({ x: round(p.x), y: round(p.y) }));
+    if (points.length < POLYGON_MIN_POINTS) points = [];
+    return { type: 'polygon', points };
+  }
   return { type: 'circle', x: num(o.x, 0), y: num(o.y, 0), r: Math.max(0, num(o.r, 0)) };
 }
 
@@ -95,12 +121,137 @@ export function normalizeEffect(e) {
 }
 
 // The characteristic Scene-Space size of an Effect's region — a circle's
-// radius — the number the emptiness gate reads (a zero-size region is nothing,
-// refused at add/update like a shapeless Wall). rect/polygon report their own
-// size here later.
+// radius, or a polygon's larger bounds dimension — the number the emptiness
+// gate reads (a zero-size region is nothing, refused at add/update like a
+// shapeless Wall). rect reports its own size here later (#101).
 export function effectShapePixels(effect) {
   const e = normalizeEffect(effect);
+  if (e.shape.type === 'polygon') {
+    const b = effectPolygonBounds(e.shape.points);
+    return Math.max(b.w, b.h);
+  }
   return e.shape.r;
+}
+
+// --- polygon geometry (#100) -------------------------------------------------
+//
+// The freeform polygon is the load-bearing Effect shape (ADR-0019): its own
+// bounds, its own point-containment and its own feathered-clip envelope, all
+// pure so the renderer's mask and the tests read the same maths (Seam A). A
+// polygon is traced click-by-click like a closed Wall and painted feathered
+// *inside* the chain on both surfaces.
+
+// The Scene-Space box a polygon covers — what its selection outline and hit
+// surface wrap, and the frame the renderer maps its glow and particles into. An
+// empty chain is a zero box at the origin (the wallBounds convention).
+export function effectPolygonBounds(points) {
+  const pts = (Array.isArray(points) ? points : []).filter(isPoint);
+  if (!pts.length) return { x: 0, y: 0, w: 0, h: 0 };
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+
+// The Scene-Space box any Effect region covers — a circle's radius square or a
+// polygon's chain bounds — the one gate the DM View's hit surface and selection
+// outline read, so both shapes pick and frame the same way.
+export function effectBounds(effect) {
+  const e = normalizeEffect(effect);
+  if (e.shape.type === 'polygon') return effectPolygonBounds(e.shape.points);
+  const { x, y, r } = e.shape;
+  return { x: x - r, y: y - r, w: r * 2, h: r * 2 };
+}
+
+// Even-odd ray cast: is `p` inside the polygon? The boundary itself reads as
+// inside enough — the feather band straddles the edge, so a hair of error there
+// is invisible. A chain below the enclosing floor never contains anything.
+export function pointInPolygon(p, points) {
+  const pts = (Array.isArray(points) ? points : []).filter(isPoint);
+  if (pts.length < POLYGON_MIN_POINTS) return false;
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[i];
+    const b = pts[j];
+    const crosses = a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x;
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
+// Distance from `p` to the nearest point ON the segment `a`–`b` (the projection
+// clamped to the ends) — the polygon feather ruler measures to the edge itself,
+// not its infinite line, so a corner fades from the corner.
+function distToSegment(p, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)) : 0;
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+// Distance from `p` to the polygon's nearest edge (the closing edge included) —
+// the pointwise input to the feathered clip. Infinity for a chain with no
+// edges, so a degenerate polygon simply never fades anything in.
+export function polygonEdgeDistance(p, points) {
+  const pts = (Array.isArray(points) ? points : []).filter(isPoint);
+  if (pts.length < 2) return Infinity;
+  let best = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const d = distToSegment(p, pts[i], pts[(i + 1) % pts.length]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+// The feather band width in Scene-Space pixels for a polygon: the feather
+// fraction of half the shape's shorter side, floored at MIN_EFFECT_FEATHER so
+// the edge always fades (never a hard clip, ADR-0019). A fraction of the
+// shorter side keeps "feather is a fraction of the shape" honest — feather 1 can
+// fully fade even a thin sliver of a region — the same contract a circle's
+// radius gives.
+export function effectPolygonFeatherPx(effect) {
+  const e = normalizeEffect(effect);
+  const b = effectPolygonBounds(e.shape.points);
+  return Math.max(MIN_EFFECT_FEATHER, e.feather) * (Math.min(b.w, b.h) / 2);
+}
+
+// The feather envelope for a point ALREADY known to sit inside the polygon: 1
+// across the plateau, then a linear fade over the last `band` px to the edge.
+// The per-point core the renderer's mask and effectPolygonAlpha both call, so a
+// Scene-Space point and a reduced-buffer pixel fade by the identical maths
+// (Seam A) — never a hard clip (the caller floors `band`, ADR-0019). Kept apart
+// from effectPolygonAlpha so the per-pixel mask loop can hoist `band` and the
+// containment test out once instead of re-deriving them for every pixel.
+export function polygonInsideAlpha(p, points, band) {
+  if (!(band > 0)) return 1;
+  const d = polygonEdgeDistance(p, points);
+  return d >= band ? 1 : Math.max(0, d / band);
+}
+
+// The feathered-clip alpha at Scene-Space point `p` for a polygon Effect: 0
+// outside the traced polygon, 1 well inside it, and a linear fade across the
+// feather band just inside every edge — the polygon's answer to the circle's
+// radial gradient (effectGlowStops). The composed envelope the tests pin; the
+// renderer paints the same clip from the same polygonInsideAlpha core.
+export function effectPolygonAlpha(effect, p) {
+  const e = normalizeEffect(effect);
+  if (e.shape.type !== 'polygon') return 0;
+  if (!pointInPolygon(p, e.shape.points)) return 0;
+  return polygonInsideAlpha(p, e.shape.points, effectPolygonFeatherPx(e));
+}
+
+// Shift an Effect's whole region by (dx, dy) in Scene Space — the body-move
+// drag. A circle moves its centre; a polygon moves every vertex (rounded to the
+// stored 0.01 px). Returns a fresh normalized shape, so a move never mutates the
+// dragged Object in place.
+export function translateEffectShape(shape, dx, dy) {
+  const s = normalizeShape(shape);
+  if (s.type === 'polygon') {
+    return { type: 'polygon', points: s.points.map((p) => ({ x: round(p.x + dx), y: round(p.y + dy) })) };
+  }
+  return { type: 'circle', x: s.x + dx, y: s.y + dy, r: s.r };
 }
 
 // Does this Effect render right now? Hidden shows nowhere; a DM-only Effect

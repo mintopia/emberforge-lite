@@ -15,9 +15,16 @@ import {
   effectGlowStops,
   effectAnimates,
   arcaneField,
+  effectBounds,
+  effectPolygonBounds,
+  effectPolygonFeatherPx,
+  effectPolygonAlpha,
+  pointInPolygon,
+  translateEffectShape,
   EFFECT_KINDS,
   EFFECT_SHAPE_TYPES,
   EFFECT_ANIMATED_KINDS,
+  POLYGON_MIN_POINTS,
   DEFAULT_EFFECT_KIND,
   DEFAULT_EFFECT_COLOR,
   DEFAULT_EFFECT_FEATHER,
@@ -70,8 +77,9 @@ test('a well-formed circle survives the gate; uppercase hex lowers', () => {
 });
 
 test('an unknown or missing shape type falls back to a circle', () => {
-  // rect/polygon land in #101 / #100; until then the gate coerces to circle so
-  // a stray message can never yield a shape the renderer can't paint.
+  // rect lands in #101; until then the gate coerces it to circle so a stray
+  // message can never yield a shape the renderer can't paint. polygon (#100) is
+  // now a real shape and keeps its type — see the polygon block below.
   assert.equal(normalizeEffect({ shape: { type: 'rect', x: 1, y: 2, r: 3 } }).shape.type, 'circle');
   assert.equal(normalizeEffect({ shape: 'nope' }).shape.type, 'circle');
   assert.equal(normalizeEffect({}).shape.type, 'circle');
@@ -80,7 +88,100 @@ test('an unknown or missing shape type falls back to a circle', () => {
 test('EFFECT_KINDS and EFFECT_SHAPE_TYPES are the published sets', () => {
   assert.ok(EFFECT_KINDS.includes('arcane'));
   assert.ok(EFFECT_SHAPE_TYPES.includes('circle'));
+  assert.ok(EFFECT_SHAPE_TYPES.includes('polygon'));
   for (const k of EFFECT_KINDS) assert.equal(normalizeEffect({ kind: k }).kind, k);
+});
+
+// --- polygon shape (#100) ----------------------------------------------------
+
+test('a well-formed polygon survives the gate; junk points drop, coords round', () => {
+  const e = normalizeEffect({
+    shape: {
+      type: 'polygon',
+      points: [
+        { x: 10.005, y: 20 },
+        { x: 100, y: 20 },
+        { x: 100, y: 90 },
+        { x: 'nope', y: 5 }, // junk → dropped, never zero-filled
+      ],
+    },
+  });
+  assert.equal(e.shape.type, 'polygon');
+  assert.deepEqual(e.shape.points, [
+    { x: 10.01, y: 20 }, // rounded to 0.01 px, the Wall/Drawing convention
+    { x: 100, y: 20 },
+    { x: 100, y: 90 },
+  ]);
+});
+
+test('a polygon below the 3-point floor empties — a lineless region is nothing', () => {
+  assert.equal(POLYGON_MIN_POINTS, 3);
+  assert.deepEqual(
+    normalizeEffect({ shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }] } }).shape.points,
+    [],
+  );
+});
+
+test('effectShapePixels reports a polygon bounds size; an empty chain is nothing', () => {
+  const poly = { shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 30 }] } };
+  assert.equal(effectShapePixels(poly), 40, 'the larger bbox dimension gates emptiness');
+  assert.equal(effectShapePixels({ shape: { type: 'polygon', points: [] } }), 0);
+});
+
+test('effectPolygonBounds wraps the chain; effectBounds unifies circle + polygon', () => {
+  const pts = [{ x: 10, y: 20 }, { x: 110, y: 20 }, { x: 60, y: 120 }];
+  assert.deepEqual(effectPolygonBounds(pts), { x: 10, y: 20, w: 100, h: 100 });
+  assert.deepEqual(effectBounds({ shape: { type: 'circle', x: 50, y: 50, r: 20 } }), { x: 30, y: 30, w: 40, h: 40 });
+  assert.deepEqual(effectBounds({ shape: { type: 'polygon', points: pts } }), { x: 10, y: 20, w: 100, h: 100 });
+});
+
+test('pointInPolygon: inside true, outside false, a lineless chain never contains', () => {
+  const sq = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }];
+  assert.equal(pointInPolygon({ x: 5, y: 5 }, sq), true);
+  assert.equal(pointInPolygon({ x: 15, y: 5 }, sq), false);
+  assert.equal(pointInPolygon({ x: 5, y: 5 }, [{ x: 0, y: 0 }, { x: 10, y: 0 }]), false);
+});
+
+test('the polygon feathered clip: full inside, fading to nothing across the edge band', () => {
+  // A 100×100 square region with a broad feather.
+  const e = normalizeEffect({
+    shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }] },
+    feather: 0.5,
+  });
+  // Outside the polygon paints nothing.
+  assert.equal(effectPolygonAlpha(e, { x: -5, y: 50 }), 0);
+  // The interior, well past the band, is full.
+  assert.equal(effectPolygonAlpha(e, { x: 50, y: 50 }), 1);
+  // The band width is feather × half the shorter side (0.5 × 50 = 25 px).
+  const band = effectPolygonFeatherPx(e);
+  assert.equal(Math.round(band), 25);
+  // Right at an edge the fade bottoms out toward nothing…
+  assert.ok(effectPolygonAlpha(e, { x: 0.5, y: 50 }) < 0.1, 'the edge fades to almost nothing');
+  // …and a point mid-band reads partial — a soft gradient, never a hard clip.
+  const mid = effectPolygonAlpha(e, { x: band / 2, y: 50 });
+  assert.ok(mid > 0 && mid < 1, 'a point mid-band fades partially');
+});
+
+test('feather 0 is never a hard clip for a polygon either — a floored fade band', () => {
+  const e = normalizeEffect({
+    shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 200 }, { x: 0, y: 200 }] },
+    feather: 0,
+  });
+  assert.ok(effectPolygonFeatherPx(e) > 0, 'the fade band never collapses to zero (ADR-0019)');
+  assert.ok(effectPolygonAlpha(e, { x: 0.2, y: 100 }) < 1, 'a point on the edge still fades below full');
+});
+
+test('translateEffectShape shifts a circle centre and a polygon chain', () => {
+  assert.deepEqual(translateEffectShape({ type: 'circle', x: 10, y: 20, r: 5 }, 3, -4), {
+    type: 'circle',
+    x: 13,
+    y: 16,
+    r: 5,
+  });
+  assert.deepEqual(
+    translateEffectShape({ type: 'polygon', points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }] }, 5, 5),
+    { type: 'polygon', points: [{ x: 5, y: 5 }, { x: 15, y: 5 }, { x: 15, y: 15 }] },
+  );
 });
 
 // --- effectShapePixels (the emptiness gate) ---------------------------------

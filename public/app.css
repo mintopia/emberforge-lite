@@ -898,10 +898,10 @@ body {
 .stage-inner.is-pan-ready {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit) {
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-trace) {
   cursor: grab;
 }
-.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit)
+.scene-canvas:not(.is-overlay-edit):not(.is-fog-edit):not(.is-measure-edit):not(.is-ping-edit):not(.is-text-edit):not(.is-draw-edit):not(.is-wall-edit):not(.is-door-edit):not(.is-effect-trace)
   .camera:not(.is-locked) {
   cursor: move;
 }
@@ -1571,6 +1571,11 @@ body {
 .effect-hit.is-locked {
   pointer-events: none;
 }
+/* A polygon region's hit is its bounding box, not a disc — square it and its
+   selection outline (the base .effect-hit is a circle for the circle variant). */
+.effect-hit.is-poly {
+  border-radius: calc(4px / var(--zoom, 1));
+}
 /* The selected region's rim: a dashed ember ring, the light-ring language. */
 .effect-hit.is-selected {
   border: calc(1.5px / var(--zoom, 1)) dashed var(--ember);
@@ -1589,9 +1594,61 @@ body {
   touch-action: none;
 }
 
-/* Placing an Effect: the whole map is the target (press-drag centre → radius). */
-.scene-canvas.is-effect-edit {
+/* Placing an Effect: the whole map is the target (press-drag centre → radius,
+   or click-by-click for the polygon variant, #100). */
+.scene-canvas.is-effect-edit,
+.scene-canvas.is-effect-trace {
   cursor: crosshair;
+}
+.scene-canvas.is-effect-trace {
+  touch-action: none;
+}
+.scene-canvas.is-effect-trace .camera {
+  pointer-events: none;
+}
+
+/* The polygon Effect trace preview (#100): a translucent draft fill of the
+   region the trace will enclose (inline-tinted to the tool's colour), its
+   outline and rubber band dashed in ember, and a dot per placed vertex — the
+   start dot larger, once the region can close it is the close-the-region target.
+   The layer never eats pointer events (clicks are the gesture). Mirrors the
+   wall-preview trace chrome. */
+.effect-trace-preview {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.effect-draft {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.effect-draft-fill {
+  fill-opacity: 0.18;
+  stroke: none;
+}
+.effect-draft-line {
+  fill: none;
+  stroke: var(--ember-bright);
+  vector-effect: non-scaling-stroke;
+  stroke-width: calc(2.5 / var(--zoom, 1));
+  stroke-dasharray: 6 4;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.effect-draft-vertex {
+  position: absolute;
+  width: calc(8px / var(--zoom, 1));
+  height: calc(8px / var(--zoom, 1));
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--ember-bright);
+  border: calc(1px / var(--zoom, 1)) solid var(--bg);
+}
+.effect-draft-vertex.is-start {
+  width: calc(13px / var(--zoom, 1));
+  height: calc(13px / var(--zoom, 1));
 }
 
 /* The selection header's Shared/DM-only chip is a real toggle (the row

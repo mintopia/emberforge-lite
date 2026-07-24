@@ -2293,6 +2293,31 @@ test('object/update moves, resizes and retunes an Effect through the gate; a no-
   assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { feather: 1 } }), null);
 });
 
+test('a polygon Effect persists, gates emptiness, and moves through the update gate (#100)', () => {
+  const store = storeWithBackground();
+  // A traced polygon lands as its own Object, born Shared like a circle Effect.
+  const tri = [{ x: 100, y: 100 }, { x: 300, y: 120 }, { x: 200, y: 320 }];
+  const state = addEffect(store, 'id2', { shape: { type: 'polygon', points: tri } });
+  const poly = objectsOf(state)[0];
+  assert.equal(poly.type, 'effect');
+  assert.equal(poly.shared, true);
+  assert.equal(poly.shape.type, 'polygon');
+  assert.deepEqual(poly.shape.points, tri);
+
+  // A chain below the 3-point floor is nothing — refused like a shapeless Wall.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }] } }), null);
+
+  // A move replaces the whole point chain (the shape patch merges wholesale).
+  const shifted = tri.map((p) => ({ x: p.x + 40, y: p.y - 10 }));
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: poly.id,
+    patch: { shape: { points: shifted } },
+  });
+  assert.deepEqual(objectsOf(moved)[0].shape.points, shifted);
+});
+
 test('the common axes and list plumbing treat an Effect like any Object', () => {
   const store = storeWithBackground();
   const id = objectsOf(addEffect(store, 'id2'))[0].id;

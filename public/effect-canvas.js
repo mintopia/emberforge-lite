@@ -18,7 +18,17 @@
 // STRENGTH on both surfaces — above the lighting multiply, so the DM sees
 // exactly what players see.
 
-import { normalizeEffect, effectShows, effectGlowStops, effectAnimates, arcaneField } from './effect.js';
+import {
+  normalizeEffect,
+  effectShows,
+  effectGlowStops,
+  effectAnimates,
+  arcaneField,
+  effectPolygonBounds,
+  effectPolygonFeatherPx,
+  polygonInsideAlpha,
+  pointInPolygon,
+} from './effect.js';
 import { hexToRgb } from './light.js';
 import { lightBufferSize } from './light-canvas.js';
 
@@ -50,8 +60,13 @@ export function paintEffect(canvas, { effect, background, onViewer = false, t = 
   const e = normalizeEffect(effect);
   const sx = buf.w / (background?.w || 1);
   const sy = buf.h / (background?.h || 1);
-  // Circle is the only shape this slice wires; rect/polygon paint their own clip
-  // here later (#101 / #100), reusing the same glow + particle passes.
+  // The two wired shapes clip differently but share the glow + particle passes:
+  // a circle by a radial gradient, a polygon by a feathered edge mask. rect
+  // joins the switch later (#101).
+  if (e.shape.type === 'polygon') {
+    paintPolygon(ctx, e, buf, sx, sy, t);
+    return;
+  }
   const { x, y, r } = e.shape;
   const radius = r * sx;
   if (!(radius > 0)) return;
@@ -59,6 +74,107 @@ export function paintEffect(canvas, { effect, background, onViewer = false, t = 
   const cy = y * sy;
   if (effectAnimates(e)) paintArcane(ctx, e, cx, cy, radius, t);
   else paintGlow(ctx, e, cx, cy, radius);
+}
+
+// Paint a polygon Effect: a flat runic wash filling the traced chain, the arcane
+// particles scattered across its bounds, then a feathered polygon mask clipped
+// over the lot (destination-in) so the edge fades to nothing — never a hard clip
+// (ADR-0019). Where a circle's radial gradient does the edge feather in one pass,
+// a polygon can't, so the feather lives in the mask; the wash is flat and the
+// particles ride their own local clock like the circle's shimmer. The particle
+// field is sampled with its *radial* feather off (feather 0) — the mask owns the
+// edge fade for a polygon, so the disk-shaped envelope would only double-dim it.
+function paintPolygon(ctx, e, buf, sx, sy, t) {
+  const b = effectPolygonBounds(e.shape.points);
+  if (!(b.w > 0 && b.h > 0)) return; // a lineless / zero-area chain paints nothing
+  const c = hexToRgb(e.color);
+  const animated = effectAnimates(e);
+  const field = animated ? arcaneField({ ...e, feather: 0 }, t) : null;
+  // The breathing swell rides the runic glow's centre alpha; a still kind is the
+  // flat placeholder wash.
+  const washAlpha = (field ? field.glowStops[0].alpha : effectGlowStops(e)[0].alpha);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = `rgba(${c.r}, ${c.g}, ${c.b}, ${washAlpha})`;
+  ctx.fillRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
+  if (field) {
+    // Particles author in unit coordinates centred on the region; map them onto
+    // the bounds by the larger half-extent (isotropic, so glints stay round —
+    // the mask trims whatever overshoots the shorter side). sx === sy (the
+    // buffer preserves aspect), so one scale serves both axes.
+    const cx = (b.x + b.w / 2) * sx;
+    const cy = (b.y + b.h / 2) * sy;
+    const s = (Math.max(b.w, b.h) / 2) * sx;
+    const sprite = dotSprite(e.color);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const blit = (p) => {
+      if (!(p.alpha > 0)) return;
+      const rad = p.size * s;
+      if (!(rad > 0)) return;
+      ctx.globalAlpha = Math.min(1, p.alpha);
+      ctx.drawImage(sprite, cx + p.x * s - rad, cy + p.y * s - rad, rad * 2, rad * 2);
+    };
+    for (const p of field.dust) blit(p);
+    for (const p of field.glints) blit(p);
+    ctx.restore();
+  }
+  // Clip to the feathered polygon: keep the painted wash + particles only where
+  // the mask has body, scaled by its feather alpha at the edges.
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(polygonMask(e, buf, sx, sy), 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+// A feathered polygon alpha mask sized to the reduced buffer: white, its alpha
+// the effectPolygonAlpha envelope (1 inside, a linear fade across the edge band,
+// 0 outside). Built per-pixel over the polygon's bounding box only — everything
+// beyond it stays transparent for free — and cached by shape signature, because
+// the mask is static while the shimmer animates: a still region rebuilds it once,
+// and only a move/reshape (or a buffer resize) invalidates it. The signature
+// folds in the feather and buffer size, so a feather tweak or a Scene swap
+// rebuilds correctly.
+const maskCache = new Map();
+function maskSignature(e, buf) {
+  const pts = e.shape.points.map((p) => `${p.x},${p.y}`).join(';');
+  return `${buf.w}x${buf.h}|${e.feather}|${pts}`;
+}
+function polygonMask(e, buf, sx, sy) {
+  const sig = maskSignature(e, buf);
+  const hit = maskCache.get(sig);
+  if (hit) return hit;
+  if (maskCache.size > 12) maskCache.clear(); // regions are few; never hoard masks
+  const canvas = document.createElement('canvas');
+  canvas.width = buf.w;
+  canvas.height = buf.h;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(buf.w, buf.h);
+  const data = img.data;
+  const pts = e.shape.points;
+  const band = effectPolygonFeatherPx(e);
+  const b = effectPolygonBounds(pts);
+  // Scan the bounding box in buffer pixels; map each back to Scene Space to read
+  // the envelope. Clamp to the buffer so an off-map region never runs past it.
+  const bx0 = Math.max(0, Math.floor(b.x * sx));
+  const by0 = Math.max(0, Math.floor(b.y * sy));
+  const bx1 = Math.min(buf.w - 1, Math.ceil((b.x + b.w) * sx));
+  const by1 = Math.min(buf.h - 1, Math.ceil((b.y + b.h) * sy));
+  for (let by = by0; by <= by1; by++) {
+    for (let bx = bx0; bx <= bx1; bx++) {
+      const p = { x: bx / sx, y: by / sy };
+      if (!pointInPolygon(p, pts)) continue;
+      // The same feather envelope effectPolygonAlpha exposes and the tests pin —
+      // shared per-point maths, with `band` hoisted out of the loop (Seam A).
+      const a = polygonInsideAlpha(p, pts, band);
+      const idx = (by * buf.w + bx) * 4;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = Math.round(a * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  maskCache.set(sig, canvas);
+  return canvas;
 }
 
 // A still kind's placeholder: the feathered radial glow, filling the region and
