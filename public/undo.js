@@ -9,14 +9,15 @@
 //
 // An entry is a pair of **commands** — `{ label, undo, redo }` — and the stack
 // treats undo/redo as opaque: it stores them and hands them back, it never calls
-// them. app.js decides what a command is (today, a closure that re-sends an
-// `object/update`); keeping them opaque is what lets a Fog-mask snapshot ride the
-// same rail in a later slice without reshaping the stack. `label` is the action
-// name the Edit menu appends ("Move Token" → "Undo Move Token").
+// them. app.js decides what a command is — a closure that re-sends a message, or
+// (issue #106) one that restores the cells a Fog stroke painted and PUTs the mask.
+// Keeping them opaque is what lets those two kinds share one interleaved
+// timeline. `label` is the action name the Edit menu appends ("Move Token" →
+// "Undo Move Token").
 
-// The per-Scene cap. Deep enough to walk back a whole prep sequence, bounded so a
-// long session can't grow without limit — the same order of magnitude as the Fog
-// stroke history it will absorb.
+// The per-Scene cap, shared by every kind of entry — a Fog stroke included, since
+// #106 folded the standalone Fog stack in. Deep enough to walk back a whole prep
+// sequence, bounded so a long session can't grow without limit.
 export const UNDO_MAX = 50;
 
 // How long after one of our own sends an echo still counts as ours. A message
@@ -27,11 +28,15 @@ export const UNDO_MAX = 50;
 // stack thrown away because our own echo was late).
 export const LOCAL_EDIT_QUIET_MS = 1500;
 
-// Which messages edit the Scene document — ADR-0021's "In" list, plus the two
-// that change it without being undoable themselves (a Fog stroke, still on its
-// own rail; a background swap, deliberately out of scope). Two callers need the
-// same answer: a new edit clears the redo stack, and a change we sent ourselves
-// must not read as another window's.
+// Which messages edit the Scene document — ADR-0021's "In" list, plus a
+// background swap, which changes it while being deliberately out of scope. Two
+// callers need the same answer: a new edit clears the redo stack, and a change we
+// sent ourselves must not read as another window's.
+//
+// `fog/stroke` counts, even though it is not the message a Fog step replays: a
+// stroke streams these while it paints and only records its step on release
+// (issue #106), so this is what abandons a held redo branch the moment the brush
+// touches the map rather than a beat later.
 //
 // Deliberately NOT here: the Camera (`scene/set-camera`, `set-camera-lock`) is
 // navigation, `scene/set-tiles` is a derived cache, and every library-structural
@@ -121,9 +126,9 @@ export function createUndoHistory({ max = UNDO_MAX } = {}) {
     },
 
     // Abandon the branch Redo was holding, without recording anything. A new edit
-    // clears the redo stack even when the edit itself isn't on the rail yet — a
-    // Fog stroke, or a kind of edit a later slice will record — because redoing
-    // over the top of it would replay a step that no longer makes sense.
+    // clears the redo stack even before its own step is recorded — a Fog stroke
+    // records on release, mid-stroke there is nothing to push yet — because
+    // redoing over the top of it would replay a step that no longer makes sense.
     clearRedo(sceneId) {
       const s = slot(sceneId);
       if (s) s.undone.length = 0;

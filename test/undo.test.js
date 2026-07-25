@@ -90,9 +90,9 @@ test('a new edit after an undo clears the redo stack', () => {
 });
 
 test('clearRedo abandons the branch without recording anything', () => {
-  // An edit that isn't on the rail yet (a Fog stroke, or a kind a later slice
-  // records) still has to invalidate Redo: replaying over the top of it would
-  // walk forward into a step that no longer makes sense.
+  // An edit whose own step isn't recorded yet (a Fog stroke, mid-stroke) still
+  // has to invalidate Redo: replaying over the top of it would walk forward into
+  // a step that no longer makes sense.
   const h = createUndoHistory();
   h.push('s1', entry('a'));
   h.undo('s1');
@@ -289,7 +289,13 @@ test('the signature covers what Undo covers and ignores what it does not', () =>
 
   assert.equal(sceneEditSignature({ ...scene, name: 'Cellar' }), base, 'a rename is not an edit Undo covers');
   assert.equal(sceneEditSignature({ ...scene, camera: { x: 9, y: 9, w: 1, h: 1 } }), base, 'the Camera is navigation');
-  assert.equal(sceneEditSignature({ ...scene, fog: { file: 'g.png', rev: 4 } }), base, 'Fog has its own rail for now');
+  // The Fog descriptor stays out even now that a stroke is on the rail (#106).
+  // The mask has writers the guard can't attribute — our own PUT after a stroke,
+  // the Explored a Token's Vision stamps (ADR-0013) — and none of them goes
+  // through sync.send, so a moving fog.rev would read as another window's edit and
+  // throw the stack away. A foreign stroke doesn't invalidate a Fog step anyway: it
+  // restores the cells it painted, not the whole mask.
+  assert.equal(sceneEditSignature({ ...scene, fog: { file: 'g.png', rev: 4 } }), base, 'the Fog mask is not a signature');
 
   assert.notEqual(sceneEditSignature({ ...scene, objects: [{ id: 'o1', type: 'token', x: 5, y: 2 }] }), base);
   assert.notEqual(sceneEditSignature({ ...scene, grid: { size: 60 } }), base);
