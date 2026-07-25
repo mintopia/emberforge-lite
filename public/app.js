@@ -29,6 +29,7 @@ import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selectio
 import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
+import { maskDiff, applyMaskDiff, fogStrokeLabel } from './fog-undo.js';
 import { visibilityBuffer } from './vision-canvas.js';
 import { AMBIENT_LIT_THRESHOLD, darkvisionRegions } from './vision.js';
 import {
@@ -633,19 +634,14 @@ function rememberActive() {
 }
 
 let fogDrag = null; // in-flight brush stroke, or null when idle
-// Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
-// before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
-// change; capped so a long prep session can't grow it without bound.
-let fogUndo = []; // [{ sceneId, data: Uint8Array }] newest last
-const FOG_UNDO_MAX = 40;
 
 // --- the Undo History (issue #103, ADR-0021) ---------------------------------
 // The DM's own edits to the Scene being edited, per Scene, in memory only — the
 // same DM-View-local class as editingSceneId (ADR-0012). Undo/Redo apply by
-// re-sending ordinary messages, so the server reducer stays history-free and the
+// re-sending ordinary messages (or, for a Fog stroke, by restoring the cells it
+// painted and PUTting the mask), so the server reducer stays history-free and the
 // change reaches the Viewer for free. `undoStaleness` answers the one question
 // the client stack can't assume: did somebody else change this Scene under us?
-// (The Fog stroke stack above is still separate; a later slice folds it in.)
 const undoHistory = createUndoHistory();
 const undoStaleness = createStalenessGuard();
 
@@ -836,28 +832,22 @@ function scheduleStateRender() {
 // --- Undo / Redo -------------------------------------------------------------
 // The rail every undoable edit hangs off (ADR-0021). An edit records ONE entry
 // per gesture — a pair of commands plus the action name the Edit menu shows —
-// and Undo/Redo apply an entry by calling its command, which re-sends an
-// ordinary message. Nothing here knows what a command does; that keeps the stack
-// open to a Fog-mask snapshot in a later slice.
+// and Undo/Redo apply an entry by calling its command. Nothing here knows what a
+// command does: a message entry re-sends an ordinary message, a Fog entry
+// restores the cells its stroke painted (issue #106), and because the stack
+// treats both as opaque they sit on one interleaved timeline in the order the DM
+// made them.
 
 // True while an Undo or Redo is replaying its own commands. Their sends are the
 // one kind that must NOT count as a new edit — a redo that cleared the redo
 // stack on its way through would leave nothing to walk forward to.
 let undoReplaying = false;
 
-// Which rail the DM's most recent edit landed on. Fog still keeps its own
-// per-stroke stack until a later slice folds it into this timeline (ADR-0021),
-// and with two stacks the dispatcher has to know which one "the last thing I
-// did" is on — otherwise Cmd-Z right after a Fog stroke would walk back an
-// older Object move instead. Interim scaffolding; it goes when Fog joins.
-let lastEditRail = null; // 'scene' | 'fog' | null
-
 // Record a completed edit against the Scene it happened on, and refresh the
 // native Edit menu. Every producer goes through here rather than touching the
 // stack, so the menu can never drift from the Undo History.
 function pushUndoEntry(sceneId, entry) {
   undoHistory.push(sceneId, entry);
-  lastEditRail = 'scene';
   pushEditMenuState();
 }
 
@@ -1140,6 +1130,15 @@ function dropStaleUndoHistory() {
     pointerGestureInFlight(), // our own drag is still painting — nothing to judge yet
   );
   if (!stale) return;
+  dropUndoHistoryForScene(sceneId);
+}
+
+// Abandon one Scene's Undo History: the stack, the baseline it was judged
+// against, and the menu that was showing its top. Every "the history no longer
+// describes this Scene" path ends here — another window edited it, or its Fog
+// mask was reshaped under it by a background swap.
+function dropUndoHistoryForScene(sceneId) {
+  if (!undoHistory.hasHistory(sceneId)) return;
   undoHistory.clear(sceneId);
   undoStaleness.forget(sceneId);
   pushEditMenuState();
@@ -1168,21 +1167,14 @@ function pushEditMenuState() {
   window.emberforge?.setEditMenuState?.(menuState);
 }
 
-// Undo one step of whatever the DM last did. Redo is the Scene stack's alone:
-// Fog's interim stack has no forward direction (giving Fog a Redo is exactly
-// what folding it in buys, in a later slice).
-function undoStep() {
-  return lastEditRail === 'fog' ? undoFog() || undoScene() : undoScene() || undoFog();
-}
-
 // The Edit menu's Undo / Redo items drive these from the main process, the same
 // renderer-owned-flow bridge Close Campaign uses (app-menu.js). The in-page
 // dispatcher below owns the actual keypress. The menu's enabled state is read
-// from the Scene stack alone, so a click can only ever arrive when there is a
-// Scene step to take — but it goes through the same door as the hotkey so the
-// two can never mean different things.
+// from the same stack, so a click can only ever arrive when there is a step to
+// take — but it goes through the same door as the hotkey so the two can never
+// mean different things.
 window.emberforgeUndo = () => {
-  undoStep();
+  undoScene();
 };
 window.emberforgeRedo = () => {
   redoScene();
@@ -1190,13 +1182,15 @@ window.emberforgeRedo = () => {
 
 // The ONE owner of Cmd-Z / Cmd-Shift-Z / Ctrl-Y. Undo used to be Fog's alone,
 // with its own keydown listener; consolidating it here means the shortcut can
-// never have two competing handlers as more edit kinds join the stack. A
-// keypress inside something that types is the field's own text undo and is left
-// well alone, and the shortcut is only consumed when something actually happened.
+// never have two competing handlers as more edit kinds join the stack — and now
+// that Fog is on that stack too, there is a single history to walk rather than a
+// choice of rails. A keypress inside something that types is the field's own text
+// undo and is left well alone, and the shortcut is only consumed when something
+// actually happened.
 window.addEventListener('keydown', (e) => {
   const action = undoHotkey(e);
   if (!action || isTextEntry(e.target)) return;
-  const acted = action === 'redo' ? redoScene() : undoStep();
+  const acted = action === 'redo' ? redoScene() : undoScene();
   if (acted) e.preventDefault();
 });
 
@@ -8307,8 +8301,20 @@ function dmEffectTick() {
 }
 
 function ensureDmFog(scene, campaign) {
-  // Fog undo history belongs to one Scene; drop it when the presented Scene changes.
-  if (dmFog.sceneId !== scene.id) fogUndo = [];
+  // A Scene change clears nothing any more: a stroke's undo step lives in the
+  // shared per-Scene Undo History (issue #106), which deliberately survives
+  // switching Scenes and back, and it restores cells by index — so the mask this
+  // reloads from the PNG is a perfectly good target for it.
+  //
+  // A *reshaped* mask is the one exception. The Fog resolution follows the Scene
+  // Space, so this Scene's background has been swapped under us — an edit
+  // deliberately outside Undo (ADR-0021), and one that voids every Fog step in
+  // this Scene's history: they name cells in a mask that no longer exists. Rather
+  // than leave the DM pressing Cmd-Z through steps that quietly do nothing, the
+  // Scene's history goes, the same as when another window edits it.
+  if (dmFog.sceneId === scene.id && dmFog.mask && (dmFog.mask.w !== scene.fog.w || dmFog.mask.h !== scene.fog.h)) {
+    dropUndoHistoryForScene(scene.id);
+  }
   const fresh =
     dmFog.sceneId !== scene.id ||
     !dmFog.mask ||
@@ -8455,8 +8461,18 @@ stageEl.addEventListener('pointerdown', (e) => {
   if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
     return; // only the map surface paints
   }
-  fogDrag = { sceneId: scene.id, scene: scene.background, campaign: presented.campaign, rect, last: null };
-  pushFogUndo(scene.id); // snapshot the pre-stroke mask so Ctrl-Z can undo this stroke
+  fogDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    campaign: presented.campaign,
+    rect,
+    last: null,
+    // The stroke's undo step (issue #106): the mask as it stands before the first
+    // stamp, and the brush the Edit menu will name. The entry itself is recorded
+    // on release, when the whole stroke is one step's worth of change.
+    before: captureFogMask(scene.id),
+    mode: fogBrush.mode,
+  };
   e.preventDefault();
   canvas.setPointerCapture?.(e.pointerId);
   paintFogAt(e.clientX, e.clientY);
@@ -8474,6 +8490,7 @@ function onFogUp() {
     flushFogStamps(); // send the tail before we tear down
     const drag = fogDrag;
     fogDrag = null;
+    commitFogStroke(drag); // the whole stroke, as one step on the Undo History
     persistFog(drag.sceneId, drag.campaign); // save the finished stroke's authoritative mask
   }
   render(); // rebuild the stage cleanly now the stroke is done
@@ -8493,37 +8510,59 @@ async function persistFog(sceneId, campaign) {
   });
 }
 
-// Snapshot the current mask before a stroke mutates it. Only meaningful once the
-// mask is loaded for the presented Scene; capped so history stays bounded.
-function pushFogUndo(sceneId) {
-  if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
-  fogUndo.push({ sceneId, data: dmFog.mask.data.slice() });
-  if (fogUndo.length > FOG_UNDO_MAX) fogUndo.shift();
-  lastEditRail = 'fog'; // Cmd-Z means "the stroke I just painted" (ADR-0021, interim)
+// --- Fog on the Undo History (issue #106, ADR-0021) --------------------------
+// A stroke is the one edit with no message to invert, so its entry is a *snapshot
+// command*: the cells the stroke moved, restored on Undo and re-applied on Redo,
+// each PUT so the Viewer re-syncs (fog-undo.js explains why the record is the
+// changed cells and not two whole masks). The stack stores it exactly as it
+// stores a message replay, so a stroke, an Object move and a Grid tweak walk back
+// in the order the DM made them — and Fog gains a Redo it never had.
+
+// A copy of the live mask to compare a change against, or null when there is no
+// mask for this Scene to snapshot.
+function captureFogMask(sceneId) {
+  if (!dmFog.mask || dmFog.sceneId !== sceneId) return null;
+  return { w: dmFog.mask.w, h: dmFog.mask.h, data: dmFog.mask.data.slice() };
 }
 
-// Undo the last Fog stroke on the presented Scene: restore the snapshot, repaint,
-// and persist the restored mask so the Viewer re-syncs to it. Returns whether an
-// undo actually happened, so the single keydown dispatcher (the Undo/Redo rail
-// above) knows whether to fall through. Still its own stack until a later slice
-// folds Fog into the Scene timeline (ADR-0021).
-function undoFog() {
-  const presented = editingScene();
-  const scene = presented?.scene;
-  if (!scene?.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return false;
-  let entry = null;
-  while (fogUndo.length) {
-    const candidate = fogUndo.pop();
-    if (candidate.sceneId === scene.id && candidate.data.length === dmFog.mask.data.length) {
-      entry = candidate;
-      break;
-    }
-  }
-  if (!entry) return false;
-  dmFog.mask.data.set(entry.data);
+// Write one direction of a recorded change back into the live mask, show it, and
+// PUT it. The PUT bumps fog.rev and the server broadcasts, so every other window —
+// the Viewer above all — re-fetches the restored mask; we keep our own live one.
+// Does nothing when there is no mask of that shape to write to: the only way to
+// get here is a Cmd-Z landing in the moment between opening a Scene and its mask
+// finishing its load, since a reshaped mask takes the whole history with it
+// (ensureDmFog).
+function restoreFogCells(sceneId, campaign, diff, direction) {
+  if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
+  if (!applyMaskDiff(dmFog.mask, diff, direction)) return;
   paintDmFogCanvas();
-  persistFog(scene.id, presented.campaign); // broadcast the restored mask to the Viewer
-  return true;
+  persistFog(sceneId, campaign);
+}
+
+// The pair of commands that undo and redo a change already made to the live mask,
+// `before` being the snapshot taken ahead of it — or null when the mask didn't
+// actually move, which is a press that painted nothing and deserves no step.
+function fogSnapshotCommands(sceneId, campaign, before) {
+  if (!before || !dmFog.mask || dmFog.sceneId !== sceneId) return null;
+  const diff = maskDiff(before, dmFog.mask);
+  if (!diff) return null;
+  const restore = (direction) => () => restoreFogCells(sceneId, campaign, diff, direction);
+  return { undo: restore('undo'), redo: restore('redo') };
+}
+
+// Record a finished stroke as one step. Called on pointerup, not per frame: the
+// whole stroke is one gesture and one Cmd-Z, the same bargain a drag makes.
+//
+// The step covers whatever moved in the mask while the brush was down, which with
+// Player Vision on can include Explored a Token's Vision stamped mid-stroke
+// (paintDmFogCanvas stamps as it repaints). Undoing the stroke retracts that
+// sliver too — the direction ADR-0021 already takes for a vision-affecting edit,
+// and what issue #107 makes uniform; the repaint on the way back re-stamps
+// anything the party can still see.
+function commitFogStroke(drag) {
+  const commands = fogSnapshotCommands(drag.sceneId, drag.campaign, drag.before);
+  if (!commands) return;
+  pushUndoEntry(drag.sceneId, { label: fogStrokeLabel(drag.mode), ...commands });
 }
 
 // A Fog stroke relayed from another DM window (the server never echoes our own):

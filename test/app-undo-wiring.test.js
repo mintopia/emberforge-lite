@@ -47,24 +47,22 @@ test('exactly one keydown handler owns Cmd-Z, and it routes through undoHotkey',
   assert.doesNotMatch(src, /e\.key !== 'z'/, 'the old Fog-undo keydown guard is gone');
 });
 
+test('there is one stack, and the dispatcher goes straight to it', () => {
+  // #103 left Fog on its own stack with an interim delegation, so the dispatcher
+  // had to pick a rail. #106 folded Fog in: there is nothing left to pick between.
+  const idx = src.indexOf('const action = undoHotkey(e)');
+  const body = src.slice(idx, idx + 400);
+  assert.match(body, /action === 'redo' \? redoScene\(\) : undoScene\(\)/, 'one stack, both directions');
+  assert.match(src, /window\.emberforgeUndo = \(\) => \{\s*undoScene\(\);/);
+  assert.match(src, /window\.emberforgeRedo = \(\) => \{\s*redoScene\(\);/);
+});
+
 test('the dispatcher leaves text fields alone and only swallows the key when it acted', () => {
   const idx = src.indexOf('const action = undoHotkey(e)');
   const body = src.slice(idx, idx + 500);
   assert.match(body, /isTextEntry\(e\.target\)/, 'Cmd-Z in a rename box is text undo');
   assert.match(body, /e\.preventDefault\(\)/);
   assert.match(body, /if \(acted\)/, 'the shortcut is only consumed when something happened');
-});
-
-test('Undo walks back whichever rail the DM last edited, Fog included', () => {
-  // Fog keeps its own stack until a later slice folds it in, so the dispatcher
-  // has to know which one "the last thing I did" is on — Cmd-Z straight after a
-  // stroke must undo the stroke, not an older Object move.
-  const body = fn('undoStep');
-  assert.match(body, /lastEditRail === 'fog' \? undoFog\(\) \|\| undoScene\(\) : undoScene\(\) \|\| undoFog\(\)/);
-  assert.match(fn('pushUndoEntry'), /lastEditRail = 'scene'/);
-  assert.match(fn('pushFogUndo'), /lastEditRail = 'fog'/);
-  // Redo is the Scene stack's alone — the Fog stack has no forward direction.
-  assert.match(src, /window\.emberforgeRedo = \(\) => \{\s*redoScene\(\);/);
 });
 
 // --- applying a step ----------------------------------------------------------
@@ -172,8 +170,12 @@ test('an external-window change clears that Scene’s stack, on any Scene', () =
   assert.match(body, /undoStaleness\.observe\(\s*sceneId,/, 'the guard is keyed by Scene');
   assert.match(body, /\(\) => sceneEditSignature\(/, 'the signature is built lazily');
   assert.match(body, /pointerGestureInFlight\(\)/, 'our own drag never pays to build one');
-  assert.match(body, /undoHistory\.clear\(sceneId\)/);
-  assert.match(body, /undoStaleness\.forget\(sceneId\)/);
+  // The drop itself is shared with the other "this history no longer describes
+  // this Scene" path (a reshaped Fog mask, #106) — asserted whole below.
+  assert.match(body, /dropUndoHistoryForScene\(sceneId\)/);
+  const drop = fn('dropUndoHistoryForScene');
+  assert.match(drop, /undoHistory\.clear\(sceneId\)/);
+  assert.match(drop, /undoStaleness\.forget\(sceneId\)/);
 });
 
 // --- the Edit-menu bridge -----------------------------------------------------
@@ -381,6 +383,94 @@ test('a slider drag is one step even when the DM rests on the thumb', () => {
     'the flag follows the pointer, not the stream',
   );
   assert.match(src, /for \(const end of \['pointerup', 'pointercancel'\]\)/, 'and it is cleared on release');
+});
+
+// --- Fog folded into the one stack (issue #106) --------------------------------
+// A stroke has no message to invert, so its entry is a snapshot command: the
+// cells it painted, restored on Undo and re-applied on Redo, each PUT so the
+// Viewer re-syncs. The old standalone Fog stack — and #103's interim delegation
+// to it — are gone, which is what makes the timeline a single interleaved one and
+// what gives Fog a Redo it never had.
+
+test('app.js takes the snapshot record from the pure core', () => {
+  assert.match(src, /from\s*'\.\/fog-undo\.js'/, 'the Fog snapshot core is imported');
+  for (const fnName of ['maskDiff', 'applyMaskDiff', 'fogStrokeLabel']) {
+    assert.match(src, new RegExp(`\\b${fnName}\\(`), `${fnName} is used, not reimplemented`);
+  }
+});
+
+test('the old standalone Fog undo path is gone, with nothing left to double-fire', () => {
+  for (const gone of ['fogUndo', 'pushFogUndo', 'undoFog', 'FOG_UNDO_MAX', 'lastEditRail', 'undoStep']) {
+    assert.doesNotMatch(src, new RegExp(`\\b${gone}\\b`), `${gone} belonged to the interim two-stack world`);
+  }
+  // And Fog no longer keeps a private cap or a private lifetime rule: switching
+  // Scenes must not drop a Scene's Fog history, because the shared stack keeps it.
+  assert.doesNotMatch(fn('ensureDmFog'), /= \[\]/, 'a Scene change no longer clears a Fog stack');
+});
+
+test('a reshaped Fog mask takes the Scene’s history with it', () => {
+  // The Fog resolution follows the Scene Space, so a mask that changes shape
+  // means the background was swapped — an edit outside Undo (ADR-0021) that
+  // voids every Fog step in that Scene, since they name cells of a mask that has
+  // gone. Left alone, Cmd-Z would walk through steps that quietly do nothing.
+  const body = fn('ensureDmFog');
+  assert.match(body, /dmFog\.mask\.w !== scene\.fog\.w \|\| dmFog\.mask\.h !== scene\.fog\.h/);
+  assert.match(body, /dropUndoHistoryForScene\(scene\.id\)/);
+  // One door for "this history no longer describes this Scene", shared with the
+  // external-window guard, so the two can't drift.
+  const drop = fn('dropUndoHistoryForScene');
+  assert.match(drop, /undoHistory\.clear\(sceneId\)/);
+  assert.match(drop, /undoStaleness\.forget\(sceneId\)/);
+  assert.match(drop, /pushEditMenuState\(\)/);
+  assert.match(fn('dropStaleUndoHistory'), /dropUndoHistoryForScene\(sceneId\)/);
+});
+
+test('a stroke snapshots the pre-stroke mask on press and records one entry on release', () => {
+  const down = src.slice(src.indexOf("if (!isFogTool() || isPanGesture(e)) return;"));
+  const press = down.slice(0, down.indexOf('function onFogMove'));
+  assert.match(press, /before: captureFogMask\(scene\.id\)/, 'the pre-stroke mask is captured at pointerdown');
+  assert.match(press, /mode: fogBrush\.mode/, 'and the brush the label names');
+
+  const up = fn('onFogUp');
+  assert.match(up, /commitFogStroke\(drag\)/, 'the entry lands once, on release');
+  // The streaming path records nothing — a stroke is one Cmd-Z, not one per frame.
+  for (const name of ['paintFogAt', 'flushFogStamps', 'scheduleFogSend']) {
+    assert.doesNotMatch(fn(name), /pushUndoEntry|commitFogStroke/, `${name} streams, it does not record`);
+  }
+});
+
+test('a stroke that changed no cell records nothing', () => {
+  assert.match(fn('commitFogStroke'), /if \(!commands\) return/, 'no diff, no step');
+  assert.match(fn('fogSnapshotCommands'), /maskDiff\(before, dmFog\.mask\)/);
+});
+
+test('the entry rides the shared rail — same push, same cap, same per-Scene lifetime', () => {
+  const body = fn('commitFogStroke');
+  assert.match(body, /pushUndoEntry\(drag\.sceneId, \{/, 'the one door onto the stack');
+  assert.match(body, /label: fogStrokeLabel\(drag\.mode\)/, 'the Edit menu names the brush');
+  assert.doesNotMatch(src, /fogHistory|createUndoHistory\(\)[\s\S]{0,80}createUndoHistory\(\)/, 'one stack, not two');
+});
+
+test('undo and redo restore the mask and persist it, so the Viewer re-syncs', () => {
+  const body = fn('restoreFogCells');
+  assert.match(body, /dmFog\.sceneId !== sceneId/, 'never write a mask belonging to another Scene');
+  assert.match(body, /applyMaskDiff\(dmFog\.mask, diff, direction\)/, 'the direction decides which cells are written');
+  assert.match(body, /paintDmFogCanvas\(\)/, 'the DM sees it immediately');
+  assert.match(body, /persistFog\(sceneId, campaign\)/, 'the PUT bumps fog.rev and the Viewer re-fetches');
+  // Both directions are the same command with the side flipped — a Redo that
+  // re-derived the post-stroke mask instead could drift from the state it claims.
+  const commands = fn('fogSnapshotCommands');
+  assert.match(commands, /restore\('undo'\)/);
+  assert.match(commands, /restore\('redo'\)/);
+});
+
+test('a Fog snapshot is an ordinary entry, so it interleaves with the rest', () => {
+  // The stack stores opaque commands (undo.js), and nothing about a Fog entry is
+  // special-cased on the way in or out: it is pushed through the same
+  // pushUndoEntry and replayed through the same replayStep as a message entry.
+  assert.doesNotMatch(fn('replayStep'), /fog/i, 'replay knows nothing about Fog');
+  assert.doesNotMatch(fn('undoScene'), /fog/i);
+  assert.doesNotMatch(fn('redoScene'), /fog/i);
 });
 
 test('the Scene settings on the rail are exactly the three ADR-0021 names', () => {

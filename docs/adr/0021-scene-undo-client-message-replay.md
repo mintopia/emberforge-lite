@@ -101,6 +101,33 @@ Campaign folder is retired. The cost is orphaned images inside a Scene the DM
 edits for a long session — accepted, because the alternative is an Undo that
 appears to work and doesn't.
 
+**Amendment (issue #106): a Fog step carries the cells it painted, not two whole
+masks.** Folding Fog in makes the stack's second entry kind concrete — a
+*snapshot command*, since a stroke is a raster edit with no message to invert —
+and the literal reading above ("undoing a Fog stroke is a mask PUT", restoring
+"the pre-stroke mask") would be a copy of the mask on each side of the entry.
+It isn't: the entry records the cells the stroke moved and the byte each held
+before and after, and Undo/Redo write that back into the live mask and PUT the
+result. Same PUT, same free ride to the Viewer; a smaller record, for two
+reasons. *Size* — a mask is up to 1024px on its longest side (ADR-0003), so two
+copies per step, fifty steps per Scene, for every Scene edited in a session, is
+hundreds of megabytes of dead history. *Correctness* — the mask has a second
+writer: while Player Vision is on, Vision stamps Explored into the same mask
+continuously (ADR-0013), outside the Undo History. Restoring a whole mask would
+silently roll back everything that landed after the stroke, including another DM
+window's own strokes; restoring only the cells that moved while the brush was
+down leaves the rest of the mask alone. (Within that window the two writers do
+overlap: Explored stamped *during* a stroke lands in the stroke's step and is
+retracted with it — the direction this ADR already takes for a vision-affecting
+edit, made uniform by issue #107.) For the same reason the Fog descriptor stays
+out of the staleness signature that guards the stack: a moving `fog.rev` is
+usually our own PUT or an Explored stamp, neither of which goes through the
+message path the guard measures recency on, and a foreign stroke no longer
+invalidates a Fog step anyway. What *does* void one is the mask changing shape —
+the Fog resolution follows the Scene Space, so a background swap (itself outside
+Undo) leaves every Fog step naming cells of a mask that has gone; that Scene's
+history is dropped, exactly as it is when another window edits it.
+
 **Menu and hotkeys.** An **Edit** menu carries **Undo** / **Redo** with dynamic
 labels ("Undo Move Token") and a greyed-out disabled state when there is nothing to
 undo/redo, fed by a small web→native bridge that pushes the top-of-stack action name
