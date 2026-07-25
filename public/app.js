@@ -102,6 +102,7 @@ import {
   isTextEntry,
 } from './undo.js';
 import { inverseFor, createdEntry, mergeEntries, isCreate, coalesceKey } from './object-undo.js';
+import { sceneSettingInverse, sceneCoalesceKey, isSceneSetting } from './scene-undo.js';
 
 const libraryEl = document.getElementById('library');
 const campaignBridgeEl = document.getElementById('campaign-bridge');
@@ -794,7 +795,7 @@ sync.send = (message) => {
   // Record before anything else touches the message: the inverse is derived
   // against the Scene as it stands *now*, and the optimistic layer below is
   // already the edit half-applied.
-  recordObjectEdit(message);
+  recordEdit(message);
   if (recordOptimistic(message)) scheduleStateRender();
   if (isSceneEdit(message)) {
     // A change we sent is, by definition, our own. Note the moment so the
@@ -860,12 +861,14 @@ function pushUndoEntry(sceneId, entry) {
   pushEditMenuState();
 }
 
-// --- the generic recorder (issue #104) ---------------------------------------
-// Every Object edit rides the rail, and almost none of them needs bespoke
-// wiring: the inverse is derivable from the message plus the Scene as it stood
-// before it (object-undo.js). So one hook on the outbound path records the lot —
-// add, delete, resize, rotate, update, reorder, group, ungroup, paste and the
-// three state axes — instead of fifty edit sites each remembering to.
+// --- the generic recorder (issues #104, #105) --------------------------------
+// Every edit to the Scene document rides the rail, and almost none of them needs
+// bespoke wiring: the inverse is derivable from the message plus the Scene as it
+// stood before it. So one hook on the outbound path records the lot — the
+// Objects on the map (object-undo.js: add, delete, resize, rotate, update,
+// reorder, group, ungroup, paste and the three state axes) and the Scene's own
+// settings (scene-undo.js: the Grid, the Ambient Light, Player Vision) — instead
+// of fifty edit sites each remembering to.
 
 // How long a stream of same-shaped updates keeps folding into one entry. A drag
 // or a slider sends every frame (~16ms apart), so this merges a gesture whole
@@ -918,19 +921,56 @@ function closeOpenUndoEntry() {
 // what the press means.
 window.addEventListener('pointerdown', closeOpenUndoEntry, true);
 
+// True while a pointer is held down on a range control. The browser owns a
+// slider's drag, so pointerGestureInFlight — which only knows the drags app.js
+// runs itself — cannot see one, and without this a rest on the thumb longer than
+// the coalesce timer would split one adjustment into two steps.
+//
+// It has to be the *press*. The inspector already keeps a "a range is streaming"
+// flag (`gridSliding`), but that one is raised by the same `input` event whose
+// send is being recorded, so it is up at every decision point and never expires:
+// two discrete keyboard nudges a minute apart would weld into one Cmd-Z.
+let sliderDragging = false;
+window.addEventListener(
+  'pointerdown',
+  (e) => {
+    sliderDragging = e.target?.matches?.('input[type="range"]') === true;
+  },
+  true,
+);
+for (const end of ['pointerup', 'pointercancel']) {
+  window.addEventListener(
+    end,
+    () => {
+      sliderDragging = false;
+    },
+    true,
+  );
+}
+
 // The one hook: called for every outbound message, before it is relayed, so the
-// Scene it reads is still the pre-edit one.
-function recordObjectEdit(message) {
+// Scene it reads is still the pre-edit one. Two families ride it — the Objects
+// on the map and the Scene document's own settings — sharing every guard and
+// differing only in where their inverse comes from.
+function recordEdit(message) {
   // A replay is not a new edit — it is the stack walking itself.
   if (undoReplaying) return;
-  if (typeof message?.type !== 'string' || !message.type.startsWith('object/')) return;
+  const type = message?.type;
+  if (typeof type !== 'string') return;
+  const isObject = type.startsWith('object/');
+  if (!isObject && !isSceneSetting(message)) return;
   const sceneId = message.id;
   // Only the Scene the DM has open: the stack is per-Scene, and an edit aimed
   // anywhere else has no Undo History to join.
   if (!sceneId || sceneId !== editingSceneId) return;
-  const objects = findScene(sceneId)?.scene?.objects;
-  if (!objects) return;
+  const scene = findScene(sceneId)?.scene;
+  if (!scene) return;
+  if (isObject) recordObjectEdit(message, sceneId, scene.objects);
+  else recordSceneSetting(message, sceneId, scene);
+}
 
+function recordObjectEdit(message, sceneId, objects) {
+  if (!objects) return;
   if (isCreate(message)) {
     pendingCreates.push({ sceneId, message, before: objects, at: Date.now() });
     return;
@@ -941,6 +981,16 @@ function recordObjectEdit(message) {
   const derived = inverseFor({ message, objects, displayName: objectDisplayName });
   if (!derived) return;
   recordEntry(sceneId, derived, coalesceKey(message), message.type);
+}
+
+// The Scene's own settings (issue #105) — the Grid, the Ambient Light, the
+// Player Vision toggle. Same rail and the same one-gesture-one-step folding as
+// an Object edit; what it does not take is a *burst*, because a burst is "many
+// Objects, one type, one tick" and there is only ever one Grid.
+function recordSceneSetting(message, sceneId, scene) {
+  const derived = sceneSettingInverse({ message, scene });
+  if (!derived) return;
+  recordEntry(sceneId, derived, sceneCoalesceKey(message), null);
 }
 
 // One DM action can be many messages, in two different ways, and both have to
@@ -956,20 +1006,24 @@ function recordObjectEdit(message) {
 //
 // The burst window is the tick itself rather than a duration — a loop over a
 // selection cannot be interrupted by a second DM action, so "same turn" is
-// exactly the right boundary and needs no clock.
+// exactly the right boundary and needs no clock. `burstType` is null for an edit
+// with no plural to burst over (a Scene setting: there is one Grid), which both
+// keeps it out of an open burst and stops it opening one.
 let undoBurst = null; // { sceneId, type, entry, messages, count } for this tick
 
-function recordEntry(sceneId, derived, key, type) {
+function recordEntry(sceneId, derived, key, burstType) {
   const now = Date.now();
   if (
     key &&
     openUndoEntry &&
     openUndoEntry.key === key &&
     openUndoEntry.sceneId === sceneId &&
-    // A pointer gesture holds its entry open however long the DM rests
-    // mid-drag; the timer is for streams with no gesture behind them (a slider,
-    // a held arrow key), where "stopped for a beat" really is the end of it.
-    (now - openUndoEntry.at <= UNDO_COALESCE_MS || pointerGestureInFlight())
+    // A gesture holds its entry open however long the DM rests mid-drag —
+    // whether app.js owns the drag or the browser does (a slider). The timer is
+    // for streams with no gesture behind them (a held arrow key), where "stopped
+    // for a beat" really is the end of it; it also carries the final commit a
+    // range sends on `change`, moments after the pointer came up.
+    (now - openUndoEntry.at <= UNDO_COALESCE_MS || pointerGestureInFlight() || sliderDragging)
   ) {
     openUndoEntry.messages.redo = derived.redo;
     openUndoEntry.messages.label = derived.label;
@@ -978,7 +1032,7 @@ function recordEntry(sceneId, derived, key, type) {
     pushEditMenuState(); // the label can move with the gesture (Resize → Rotate)
     return;
   }
-  if (undoBurst && undoBurst.sceneId === sceneId && undoBurst.type === type) {
+  if (burstType && undoBurst && undoBurst.sceneId === sceneId && undoBurst.type === burstType) {
     undoBurst.messages.undo = [...derived.undo, ...undoBurst.messages.undo];
     undoBurst.messages.redo = [...undoBurst.messages.redo, ...derived.redo];
     undoBurst.count += 1;
@@ -996,7 +1050,7 @@ function recordEntry(sceneId, derived, key, type) {
   openUndoEntry = key ? { sceneId, key, entry, messages, at: now } : null;
   // Anything sent later in this same turn joins it as one step. The tick closes
   // itself, so a burst can never swallow the DM's next, separate action.
-  undoBurst = { sceneId, type, entry, messages, count: 1, verb: derived.verb };
+  undoBurst = burstType ? { sceneId, type: burstType, entry, messages, count: 1, verb: derived.verb } : null;
   queueMicrotask(() => {
     undoBurst = null;
   });

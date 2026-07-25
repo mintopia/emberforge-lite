@@ -223,15 +223,16 @@ test('the recorder reads the Scene before the edit touches it', () => {
   const idx = src.indexOf('sync.send = (message) =>');
   const body = src.slice(idx, src.indexOf('function scheduleStateRender'));
   assert.ok(
-    body.indexOf('recordObjectEdit(message)') < body.indexOf('recordOptimistic(message)'),
-    'recordObjectEdit runs before recordOptimistic',
+    body.indexOf('recordEdit(message)') < body.indexOf('recordOptimistic(message)'),
+    'recordEdit runs before recordOptimistic',
   );
 });
 
-test('the recorder ignores replays, non-Object messages and other Scenes', () => {
-  const body = fn('recordObjectEdit');
+test('the recorder ignores replays, messages off the rail and other Scenes', () => {
+  const body = fn('recordEdit');
   assert.match(body, /if \(undoReplaying\) return/, 'a replay is the stack walking itself, not a new edit');
   assert.match(body, /startsWith\('object\/'\)/);
+  assert.match(body, /isSceneSetting\(message\)/, 'and the Scene document’s own settings');
   assert.match(body, /sceneId !== editingSceneId/, 'the stack is per-Scene');
 });
 
@@ -272,7 +273,7 @@ test('one DM action is one step, whether it streams or loops', () => {
   assert.match(body, /UNDO_COALESCE_MS/);
   assert.match(body, /openUndoEntry\.messages\.redo = derived\.redo/, 'the newest after-state wins');
   // A burst: many Objects, one type, one synchronous loop (a multi-delete).
-  assert.match(body, /undoBurst\.type === type/);
+  assert.match(body, /undoBurst\.type === burstType/);
   assert.match(body, /queueMicrotask/, 'the tick closes the burst, so the next action is its own step');
   assert.match(body, /\[\.\.\.derived\.undo, \.\.\.undoBurst\.messages\.undo\]/, 'undo unwinds newest-first');
 });
@@ -338,4 +339,55 @@ test('the menu label comes from the derived verb, not from re-reading the label'
   // display string would break the moment a label is worded differently.
   assert.doesNotMatch(src, /label\.split\(' '\)\[0\]/);
   assert.match(fn('recordEntry'), /verb: derived\.verb/);
+});
+
+// --- the Scene's own settings on the rail (issue #105) ------------------------
+// The Grid, the Ambient Light and the Player Vision toggle are Scene edits like
+// any other, and they join through the same one hook. What they must NOT inherit
+// is the Object machinery that makes no sense for them.
+
+test('app.js derives Scene-setting inverses from the pure core too', () => {
+  assert.match(src, /from\s*'\.\/scene-undo\.js'/, 'the Scene-setting core is imported');
+  for (const fnName of ['sceneSettingInverse', 'sceneCoalesceKey', 'isSceneSetting']) {
+    assert.match(src, new RegExp(fnName), `${fnName} is used, not reimplemented`);
+  }
+  const body = fn('recordSceneSetting');
+  assert.match(body, /sceneSettingInverse\(\{ message, scene \}\)/, 'against the Scene as it stood before the edit');
+  assert.match(body, /recordEntry\(sceneId, derived, sceneCoalesceKey\(message\), null\)/);
+});
+
+test('a Scene setting never joins a burst — there is one Grid, not a selection of them', () => {
+  // A burst folds many Objects of one message type into a single step. Letting
+  // the Grid into it would label a Cmd-Z "Resize 2 Objects" and, worse, weld two
+  // unrelated settings changes made in the same tick.
+  assert.match(fn('recordSceneSetting'), /sceneCoalesceKey\(message\), null\)/, 'no burst type is offered');
+  const body = fn('recordEntry');
+  assert.match(body, /if \(burstType && undoBurst/, 'a null burst type cannot match an open burst');
+  assert.match(body, /undoBurst = burstType \?/, 'and it opens no burst of its own');
+});
+
+test('a slider drag is one step even when the DM rests on the thumb', () => {
+  // The browser owns a range control's drag, so pointerGestureInFlight — which
+  // only knows the drags app.js runs itself — cannot see one.
+  assert.match(fn('recordEntry'), /pointerGestureInFlight\(\) \|\| sliderDragging/);
+  // It has to be the press that raises it. The inspector's own `gridSliding` is
+  // raised by the same `input` whose send is being recorded, so it is up at
+  // every decision point and never expires — two keyboard nudges a minute apart
+  // would weld into one Cmd-Z. Reading it here is the bug this pins shut.
+  assert.doesNotMatch(fn('recordEntry'), /gridSliding/);
+  assert.match(
+    src,
+    /sliderDragging = e\.target\?\.matches\?\.\('input\[type="range"\]'\) === true/,
+    'the flag follows the pointer, not the stream',
+  );
+  assert.match(src, /for \(const end of \['pointerup', 'pointercancel'\]\)/, 'and it is cleared on release');
+});
+
+test('the Scene settings on the rail are exactly the three ADR-0021 names', () => {
+  // The Camera, the background swap and the tile cache are deliberately out
+  // (ADR-0021), and the one place that decides is the pure core — so what app.js
+  // must not do is grow a second, drifting opinion of its own.
+  const body = fn('recordSceneSetting');
+  assert.doesNotMatch(body, /scene\/set-/, 'the message names live in scene-undo.js, not here');
+  assert.doesNotMatch(fn('recordEdit'), /scene\/set-/);
 });
