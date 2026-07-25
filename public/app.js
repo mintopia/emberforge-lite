@@ -30,6 +30,7 @@ import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
 import { maskDiff, applyMaskDiff, fogStrokeLabel } from './fog-undo.js';
+import { needsVisionSnapshot, touchesVision, withMaskRestore } from './vision-undo.js';
 import { visibilityBuffer } from './vision-canvas.js';
 import { AMBIENT_LIT_THRESHOLD, darkvisionRegions } from './vision.js';
 import {
@@ -648,6 +649,9 @@ const undoStaleness = createStalenessGuard();
 const sync = connectSync({
   onState(next) {
     state = next;
+    // A replayed step's Scene has landed, so the vision pass can stamp again:
+    // what it sees now is what the step meant it to see (issue #107).
+    visionStampHeldUntil = 0;
     // Boot resolution (the Active Campaign, honouring a hash route) and
     // steady-state reconciliation both live in reconcileEditing now, the first
     // render phase — a single source, gated by bootResolved (ADR-0018).
@@ -846,9 +850,133 @@ let undoReplaying = false;
 // Record a completed edit against the Scene it happened on, and refresh the
 // native Edit menu. Every producer goes through here rather than touching the
 // stack, so the menu can never drift from the Undo History.
-function pushUndoEntry(sceneId, entry) {
+//
+// `vision` says the edit needs a Fog snapshot (issue #107): it changes what the
+// party can see and Player Vision is on, so undoing it must also retract the
+// Explored it stamped. Returns the entry, which the coalescing recorder keeps a
+// reference to.
+function pushUndoEntry(sceneId, entry, vision = false) {
+  sealVisionStep(); // whatever was collecting Explored ends here: a new edit follows
   undoHistory.push(sceneId, entry);
+  if (vision) attachVisionRestore(sceneId, entry);
   pushEditMenuState();
+  return entry;
+}
+
+// --- Explored on the rail (issue #107, ADR-0021 amending ADR-0013) -----------
+// While Player Vision is on, the party's sight stamps Explored into the same
+// Fog mask the DM paints, continuously and outside the message path (ADR-0013).
+// So an edit that moves what the party can see leaves two marks: the edit
+// itself, which its entry can invert as a message, and a reveal, which it
+// can't. #107 makes the second one part of the step — a vision-affecting edit
+// carries a mask snapshot, and one Cmd-Z returns the Token *and* re-hides the
+// corridor it swept.
+//
+// The awkward part is timing, and it is why this is a two-phase thing rather
+// than a value on the entry. The snapshot has to be taken *before* the edit and
+// sealed *after* it, and neither moment is when the entry is recorded:
+//
+//   Before. A gesture stamps as it runs — a Token drag reveals frame by frame —
+//   so by the time the drag commits its single step on pointerup the mask has
+//   long since moved. The snapshot is taken on the press instead.
+//
+//   After. A discrete edit stamps nothing until it has been to the server and
+//   back and the vision pass has re-run. So the entry goes on the stack with an
+//   empty box, and the box is sealed when something else is about to write the
+//   mask — the next edit, the next press, a replay, another window's stroke.
+//   Until then (and for ever, if the edit explored nothing) the entry is an
+//   ordinary message replay.
+
+// The mask as it stood before the interaction now in flight, or null when there
+// is nothing to snapshot — Player Vision off, or no mask loaded for the Scene.
+let visionBefore = null; // { sceneId, mask }
+
+// The step still collecting the Explored its edit stamped, or null. Its entry is
+// already on the stack; sealing fills the box the entry reads.
+let openVisionStep = null; // { sceneId, before, snapshot }
+
+// Is this Scene stamping Explored at all? Only while Player Vision is on
+// (ADR-0013) — off, an edit pays no snapshot, because there is nothing to
+// retract. The one edit this can't answer for is the toggle itself, which
+// vision-undo.js reads from its own message instead.
+function stampingExplored(sceneId) {
+  return findScene(sceneId)?.scene?.playerVision === true;
+}
+
+// A copy of the live mask, tagged with the Scene it belongs to, or null when
+// there is none loaded.
+function captureVisionMask(sceneId) {
+  const mask = sceneId ? captureFogMask(sceneId) : null;
+  return mask ? { sceneId, mask } : null;
+}
+
+// The pre-edit mask for a step about to be recorded: the one taken at the press
+// if it belongs to this Scene, else a fresh one — an edit with no gesture behind
+// it (a keyboard nudge, a menu action) is recorded before its echo has landed,
+// so the live mask is still the pre-edit one.
+function claimVisionMask(sceneId) {
+  const held = visionBefore;
+  visionBefore = null;
+  return held?.sceneId === sceneId ? held.mask : (captureVisionMask(sceneId)?.mask ?? null);
+}
+
+// Give an entry already on the stack a Fog snapshot, in place: each direction
+// replays its messages and then writes that side of the mask back, the same
+// write-and-PUT a Fog stroke's own step uses (fog-undo.js) — same mask, same
+// free ride to the Viewer. Mutating rather than replacing is what lets a burst
+// upgrade the entry it is folding into: deleting a Text and a Wall together
+// records one step, and the Wall's message is the one that reveals. The
+// originals are captured first, or the wrapper would call the wrapper.
+function attachVisionRestore(sceneId, entry) {
+  if (openVisionStep) return; // this step is already collecting
+  const before = claimVisionMask(sceneId);
+  if (!before) return; // no mask loaded: nothing to snapshot against
+  const snapshot = {};
+  const inner = { label: entry.label, undo: entry.undo, redo: entry.redo };
+  const wrapped = withMaskRestore(inner, snapshot, (diff, direction) =>
+    restoreFogCells(sceneId, findScene(sceneId)?.campaign, diff, direction),
+  );
+  entry.undo = wrapped.undo;
+  entry.redo = wrapped.redo;
+  openVisionStep = { sceneId, before, snapshot };
+}
+
+// Close the open step: diff the live mask against the snapshot taken before the
+// edit and hand the result to the entry, which reads the box live. Everywhere
+// this is called is a moment something *else* is about to write the mask, so a
+// step only ever claims the Explored its own edit stamped — never the DM's next
+// Fog stroke, and never another window's.
+function sealVisionStep() {
+  const step = openVisionStep;
+  openVisionStep = null;
+  if (!step || !dmFog.mask || dmFog.sceneId !== step.sceneId) return;
+  step.snapshot.diff = maskDiff(step.before, dmFog.mask);
+}
+
+// Abandon the pending snapshots outright: the mask they were taken against has
+// gone (reloaded, reshaped by a background swap) or the history they belong to
+// has been dropped, so sealing would name cells of a mask that no longer exists.
+function discardVisionStep() {
+  openVisionStep = null;
+  visionBefore = null;
+}
+
+// How long a replay's settling is protected from the vision pass. Undo sends the
+// inverse message and restores the mask immediately, but the Scene it restored
+// against only becomes true when the echo lands: repaint before that and the
+// pass would re-stamp the very reveal just retracted, from a Wall that is still
+// deleted or a Light that is still on. So stamping pauses until the echo (the
+// usual case, a loopback round trip) or this backstop, whichever comes first —
+// the backstop exists so a dropped connection can't switch Explored off for good.
+const VISION_STAMP_HOLD_MS = 2000;
+let visionStampHeldUntil = 0;
+
+function holdVisionStamp() {
+  visionStampHeldUntil = performance.now() + VISION_STAMP_HOLD_MS;
+}
+
+function visionStampHeld() {
+  return performance.now() < visionStampHeldUntil;
 }
 
 // --- the generic recorder (issues #104, #105) --------------------------------
@@ -911,6 +1039,24 @@ function closeOpenUndoEntry() {
 // what the press means.
 window.addEventListener('pointerdown', closeOpenUndoEntry, true);
 
+// And every press is where the Fog mask is snapshotted for whatever edit the
+// press turns out to make (issue #107). It has to be here rather than at the
+// moment the entry is recorded, because a gesture stamps Explored as it runs: a
+// Token drag reveals the corridor it sweeps frame by frame, so by pointerup the
+// mask has already moved. Sealing first closes the previous step against a mask
+// nothing in this press has touched yet. Capture phase, ahead of the Fog brush's
+// own snapshot on the stage.
+window.addEventListener(
+  'pointerdown',
+  () => {
+    sealVisionStep();
+    // Nothing to snapshot when the Scene isn't stamping: Player Vision off means
+    // no Explored, so no press pays for a copy of the mask.
+    visionBefore = stampingExplored(editingSceneId) ? captureVisionMask(editingSceneId) : null;
+  },
+  true,
+);
+
 // True while a pointer is held down on a range control. The browser owns a
 // slider's drag, so pointerGestureInFlight — which only knows the drags app.js
 // runs itself — cannot see one, and without this a rest on the thumb longer than
@@ -955,11 +1101,11 @@ function recordEdit(message) {
   if (!sceneId || sceneId !== editingSceneId) return;
   const scene = findScene(sceneId)?.scene;
   if (!scene) return;
-  if (isObject) recordObjectEdit(message, sceneId, scene.objects);
+  if (isObject) recordObjectEdit(message, sceneId, scene.objects, scene.playerVision);
   else recordSceneSetting(message, sceneId, scene);
 }
 
-function recordObjectEdit(message, sceneId, objects) {
+function recordObjectEdit(message, sceneId, objects, playerVision) {
   if (!objects) return;
   if (isCreate(message)) {
     pendingCreates.push({ sceneId, message, before: objects, at: Date.now() });
@@ -970,7 +1116,7 @@ function recordObjectEdit(message, sceneId, objects) {
 
   const derived = inverseFor({ message, objects, displayName: objectDisplayName });
   if (!derived) return;
-  recordEntry(sceneId, derived, coalesceKey(message), message.type);
+  recordEntry(sceneId, derived, coalesceKey(message), message.type, needsVisionSnapshot(message, objects, playerVision));
 }
 
 // The Scene's own settings (issue #105) — the Grid, the Ambient Light, the
@@ -980,7 +1126,7 @@ function recordObjectEdit(message, sceneId, objects) {
 function recordSceneSetting(message, sceneId, scene) {
   const derived = sceneSettingInverse({ message, scene });
   if (!derived) return;
-  recordEntry(sceneId, derived, sceneCoalesceKey(message), null);
+  recordEntry(sceneId, derived, sceneCoalesceKey(message), null, needsVisionSnapshot(message, scene.objects, scene.playerVision));
 }
 
 // One DM action can be many messages, in two different ways, and both have to
@@ -1001,7 +1147,7 @@ function recordSceneSetting(message, sceneId, scene) {
 // keeps it out of an open burst and stops it opening one.
 let undoBurst = null; // { sceneId, type, entry, messages, count } for this tick
 
-function recordEntry(sceneId, derived, key, burstType) {
+function recordEntry(sceneId, derived, key, burstType, vision = false) {
   const now = Date.now();
   if (
     key &&
@@ -1019,6 +1165,9 @@ function recordEntry(sceneId, derived, key, burstType) {
     openUndoEntry.messages.label = derived.label;
     openUndoEntry.entry.label = derived.label;
     openUndoEntry.at = now;
+    // A stream whose first frame wasn't vision-affecting but whose later ones
+    // are still gets its snapshot (the attach is a no-op once one is open).
+    if (vision) attachVisionRestore(sceneId, openUndoEntry.entry);
     pushEditMenuState(); // the label can move with the gesture (Resize → Rotate)
     return;
   }
@@ -1028,13 +1177,15 @@ function recordEntry(sceneId, derived, key, burstType) {
     undoBurst.count += 1;
     undoBurst.messages.label = `${undoBurst.verb} ${undoBurst.count} Objects`;
     undoBurst.entry.label = undoBurst.messages.label;
+    // Deleting a Text and a Wall together is one step, and the Wall's message is
+    // the one that reveals — so a burst can be upgraded by a later member.
+    if (vision) attachVisionRestore(sceneId, undoBurst.entry);
     openUndoEntry = null;
     pushEditMenuState();
     return;
   }
   const messages = { label: derived.label, undo: derived.undo, redo: derived.redo };
-  const entry = commandEntry(messages);
-  pushUndoEntry(sceneId, entry);
+  const entry = pushUndoEntry(sceneId, commandEntry(messages), vision);
   // Only a coalescable message leaves an entry open; a delete or a toggle is
   // finished the moment it is made.
   openUndoEntry = key ? { sceneId, key, entry, messages, at: now } : null;
@@ -1078,7 +1229,10 @@ function resolvePendingCreates() {
     if (!entries.length) continue;
     const merged = mergeEntries(entries, `${entries[0].verb} ${entries.length} Objects`);
     closeOpenUndoEntry(); // a create ends whatever was still open to folding
-    pushUndoEntry(sceneId, commandEntry({ label: merged.label, undo: merged.undo, redo: merged.redo }));
+    // A born Light or Wall changes what the party can see, and this runs before
+    // the render that would stamp it — so the mask is still the pre-create one.
+    const vision = stampingExplored(sceneId) && touchesVision(after, entries.map((e) => e.id));
+    pushUndoEntry(sceneId, commandEntry({ label: merged.label, undo: merged.undo, redo: merged.redo }), vision);
   }
   // A create whose echo hasn't landed yet waits for the next one; one the server
   // refused never answers at all, so it is dropped once it goes stale.
@@ -1107,6 +1261,13 @@ function replayStep(entry, direction) {
   // and (worse) fold a fresh edit into an entry sitting on the redo side, where
   // the clearRedo that same edit triggers would then throw it away.
   closeOpenUndoEntry();
+  // The mask is about to move, and not by an edit of the DM's: seal whatever was
+  // still collecting Explored before this step writes over it (issue #107). The
+  // hold then keeps the vision pass off the mask until the replayed edit has
+  // been to the server and back, so a Scene that is still mid-undo can't
+  // re-stamp the reveal the step just retracted.
+  sealVisionStep();
+  holdVisionStamp();
   undoReplaying = true;
   try {
     entry[direction]();
@@ -1141,6 +1302,9 @@ function dropUndoHistoryForScene(sceneId) {
   if (!undoHistory.hasHistory(sceneId)) return;
   undoHistory.clear(sceneId);
   undoStaleness.forget(sceneId);
+  // The step still collecting Explored belonged to an entry that has just gone
+  // — and the mask it was snapshotted against may be the thing that changed.
+  discardVisionStep();
   pushEditMenuState();
 }
 
@@ -1150,6 +1314,7 @@ function dropUndoHistoryForScene(sceneId) {
 // another window while we were away, so it is checked against the baseline it
 // had when we left it before its stack is trusted again.
 function onEditedSceneChanged() {
+  discardVisionStep(); // the mask being snapshotted belongs to the Scene we left
   dropStaleUndoHistory();
   pushEditMenuState();
 }
@@ -6374,6 +6539,7 @@ async function runCampaignImport(bytes) {
       // may be sitting under a live Undo History. Every stack is stale against
       // what just landed, so drop the lot (ADR-0021).
       undoHistory.clearAll();
+      discardVisionStep();
       pushEditMenuState();
       // Importing a Campaign makes the resulting Campaign the Active Campaign (new and
       // replace modes). Read the id from the response (index.js returns it after the
@@ -7709,7 +7875,13 @@ function commitMoveUndo(d, after) {
   const send = (patches) => () => {
     for (const p of patches) sync.send({ type: 'object/update', id: sceneId, objectId: p.objectId, patch: p.patch });
   };
-  pushUndoEntry(sceneId, { label: d.undo.label, undo: send(before), redo: send(after) });
+  // Dragging a Token, a Light, a Wall vertex or a Door moves what the party can
+  // see, and with Player Vision on the drag stamped Explored the whole way. The
+  // snapshot it is judged against was taken at the press, before the first frame
+  // (issue #107); a Group move counts if any member is one of those.
+  const vision =
+    stampingExplored(sceneId) && touchesVision(sceneObjects(findScene(sceneId)?.scene), before.map((p) => p.objectId));
+  pushUndoEntry(sceneId, { label: d.undo.label, undo: send(before), redo: send(after) }, vision);
 }
 
 // Where a single-Object gesture landed, in the same list form. A Token chip, a
@@ -8324,6 +8496,9 @@ function ensureDmFog(scene, campaign) {
     paintDmFogCanvas();
     return;
   }
+  // A mask is about to be replaced wholesale, so any pending Explored snapshot
+  // names cells of a mask that is going (issue #107).
+  discardVisionStep();
   const token = ++fogLoadToken;
   dmFog = { sceneId: scene.id, mask: null };
   const url = scene.fog.file
@@ -8365,7 +8540,13 @@ function paintDmFogCanvas(override = null) {
   // reveal, streamed and persisted (throttled) so the Viewer's Explored region
   // and a reload both keep it. The hide brush still wins: it runs on the same
   // mask and a later vision pass only re-reveals what is currently visible.
-  if (stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
+  //
+  // Permanent with one exception (issue #107): Undo of the edit that caused a
+  // reveal takes it back, and while such a step is settling the stamp is held
+  // off — the Scene here is the one the step just reverted *to*, but only once
+  // its echo has landed, and until then this pass would put the reveal straight
+  // back from the Wall it hasn't yet restored.
+  if (!visionStampHeld() && stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
   drawFogMask(canvas, dmFog.mask, FOG_DM_VISION_STYLE, visMask);
 }
 
@@ -8571,6 +8752,9 @@ function onRelayedFogStroke(msg) {
   const presented = editingScene();
   if (!presented?.scene.background || msg.id !== presented.scene.id) return;
   if (!dmFog.mask || dmFog.sceneId !== presented.scene.id) return;
+  // Somebody else is about to write this mask: close our open Explored step
+  // first, so their stroke can't be folded into our step (issue #107).
+  sealVisionStep();
   for (const stamp of msg.stamps ?? []) {
     stampFog(dmFog.mask, sceneStampToMask(stamp, presented.scene.background, dmFog.mask));
   }

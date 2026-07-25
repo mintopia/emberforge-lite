@@ -355,14 +355,14 @@ test('app.js derives Scene-setting inverses from the pure core too', () => {
   }
   const body = fn('recordSceneSetting');
   assert.match(body, /sceneSettingInverse\(\{ message, scene \}\)/, 'against the Scene as it stood before the edit');
-  assert.match(body, /recordEntry\(sceneId, derived, sceneCoalesceKey\(message\), null\)/);
+  assert.match(body, /recordEntry\(sceneId, derived, sceneCoalesceKey\(message\), null, needsVisionSnapshot\(/);
 });
 
 test('a Scene setting never joins a burst — there is one Grid, not a selection of them', () => {
   // A burst folds many Objects of one message type into a single step. Letting
   // the Grid into it would label a Cmd-Z "Resize 2 Objects" and, worse, weld two
   // unrelated settings changes made in the same tick.
-  assert.match(fn('recordSceneSetting'), /sceneCoalesceKey\(message\), null\)/, 'no burst type is offered');
+  assert.match(fn('recordSceneSetting'), /sceneCoalesceKey\(message\), null,/, 'no burst type is offered');
   const body = fn('recordEntry');
   assert.match(body, /if \(burstType && undoBurst/, 'a null burst type cannot match an open burst');
   assert.match(body, /undoBurst = burstType \?/, 'and it opens no burst of its own');
@@ -480,4 +480,105 @@ test('the Scene settings on the rail are exactly the three ADR-0021 names', () =
   const body = fn('recordSceneSetting');
   assert.doesNotMatch(body, /scene\/set-/, 'the message names live in scene-undo.js, not here');
   assert.doesNotMatch(fn('recordEdit'), /scene\/set-/);
+});
+
+// --- Undo retracts the Explored it caused (issue #107) ------------------------
+// ADR-0021's amendment to ADR-0013: a vision-affecting edit snapshots the Fog
+// mask into its undo entry while Player Vision is on, so one Cmd-Z returns the
+// Token *and* re-hides the corridor its sight swept. The snapshot has to be
+// taken before the edit and sealed after it, and neither moment is when the
+// entry is recorded — these pin the two ends of that.
+
+test('app.js takes the vision verdict and the wrapper from the pure core', () => {
+  assert.match(src, /from\s*'\.\/vision-undo\.js'/, 'the Explored core is imported');
+  for (const fnName of ['needsVisionSnapshot', 'touchesVision', 'withMaskRestore']) {
+    assert.match(src, new RegExp(`\\b${fnName}\\(`), `${fnName} is used, not reimplemented`);
+  }
+  // The list of Object types the vision solve reads lives there, not here.
+  assert.doesNotMatch(fn('attachVisionRestore'), /'token'|'light'|'wall'|'door'/);
+});
+
+test('the pre-edit mask is snapshotted on the press, not when the entry is recorded', () => {
+  // A gesture stamps Explored as it runs — a Token drag reveals frame by frame —
+  // so by the time the drag commits its step on pointerup the mask has moved.
+  const idx = src.indexOf('visionBefore = stampingExplored(editingSceneId)');
+  assert.notEqual(idx, -1, 'the press takes the snapshot');
+  const listener = src.slice(src.lastIndexOf("window.addEventListener(\n  'pointerdown'", idx), idx + 120);
+  assert.match(listener, /sealVisionStep\(\)/, 'and closes the previous step first');
+  assert.match(listener, /true,\n\);/, 'capture phase, ahead of the Fog brush’s own snapshot');
+});
+
+test('Player Vision off means no snapshot at all — nothing was stamped to retract', () => {
+  // The Scene's own reading gates the press and the two gesture-committed
+  // producers; the message-driven recorder gets the same answer from the pure
+  // core, which also covers the toggle the Scene can't be asked about.
+  assert.match(fn('stampingExplored'), /playerVision === true/);
+  assert.match(src, /stampingExplored\(editingSceneId\) \? captureVisionMask/, 'no press pays for a copy');
+  assert.match(fn('commitMoveUndo'), /stampingExplored\(sceneId\) &&/);
+  assert.match(fn('resolvePendingCreates'), /stampingExplored\(sceneId\) &&/);
+  assert.match(fn('attachVisionRestore'), /if \(!before\) return/, 'no snapshot, no wrapper, a plain entry');
+});
+
+test('the step is sealed wherever something else is about to write the mask', () => {
+  // A step must only ever claim the Explored its own edit stamped — never the
+  // DM's next Fog stroke, and never another window's.
+  assert.match(fn('pushUndoEntry'), /sealVisionStep\(\)/, 'the next edit');
+  assert.match(fn('replayStep'), /sealVisionStep\(\)/, 'a walk of the stack');
+  assert.match(fn('onRelayedFogStroke'), /sealVisionStep\(\)/, 'another window’s stroke');
+  assert.match(fn('sealVisionStep'), /maskDiff\(step\.before, dmFog\.mask\)/, 'the diff is the step’s own change');
+  assert.match(fn('sealVisionStep'), /dmFog\.sceneId !== step\.sceneId/, 'never against another Scene’s mask');
+});
+
+test('a mask that has gone takes its pending snapshot with it', () => {
+  // Sealing against a reloaded or reshaped mask would name cells that no longer
+  // mean what they meant — the same rule that voids a Fog step.
+  assert.match(fn('ensureDmFog'), /discardVisionStep\(\)/);
+  assert.match(fn('dropUndoHistoryForScene'), /discardVisionStep\(\)/);
+  assert.match(fn('onEditedSceneChanged'), /discardVisionStep\(\)/);
+  const discard = fn('discardVisionStep');
+  assert.match(discard, /openVisionStep = null/);
+  assert.match(discard, /visionBefore = null/);
+});
+
+test('every producer of an entry says whether its edit moves what the party sees', () => {
+  // The generic recorder reads it off the message; the gesture-committed entries
+  // read it off the ids they touched, because they have no message to read.
+  assert.match(fn('recordObjectEdit'), /needsVisionSnapshot\(message, objects, playerVision\)/);
+  assert.match(fn('recordSceneSetting'), /needsVisionSnapshot\(message, scene\.objects, scene\.playerVision\)/);
+  assert.match(fn('commitMoveUndo'), /touchesVision\(/, 'a Token, Light, Wall or Door drag');
+  assert.match(fn('resolvePendingCreates'), /touchesVision\(after, entries\.map/, 'a born Light or Wall');
+  assert.match(fn('commitFogStroke'), /pushUndoEntry\(drag\.sceneId, \{/);
+  assert.doesNotMatch(fn('commitFogStroke'), /touchesVision|needsVisionSnapshot/, 'a stroke already carries its own cells');
+});
+
+test('a burst or a stream can be upgraded by a later member', () => {
+  // Deleting a Text and a Wall together is one step, and the Wall's message is
+  // the one that reveals — the entry is already on the stack by then, so the
+  // snapshot is attached in place rather than by replacing it.
+  const body = fn('recordEntry');
+  assert.match(body, /attachVisionRestore\(sceneId, openUndoEntry\.entry\)/);
+  assert.match(body, /attachVisionRestore\(sceneId, undoBurst\.entry\)/);
+  const attach = fn('attachVisionRestore');
+  assert.match(attach, /if \(openVisionStep\) return/, 'one snapshot per step, not one per message');
+  assert.match(attach, /const inner = \{ label: entry\.label, undo: entry\.undo, redo: entry\.redo \}/, 'or the wrapper wraps itself');
+  assert.match(attach, /entry\.undo = wrapped\.undo/, 'mutated in place — the stack already holds it');
+});
+
+test('a replayed step is protected from the vision pass until its echo lands', () => {
+  // Undo sends the inverse message and restores the mask at once, but the Scene
+  // it restored against is only true once the echo arrives: repaint before that
+  // and the pass would re-stamp the reveal just retracted, from a Wall that is
+  // still deleted.
+  assert.match(fn('replayStep'), /holdVisionStamp\(\)/);
+  assert.match(fn('paintDmFogCanvas'), /!visionStampHeld\(\) && stampVisionReveal/);
+  const onState = src.slice(src.indexOf('onState(next)'), src.indexOf('onStatus(link)'));
+  assert.match(onState, /visionStampHeldUntil = 0/, 'the echo releases it');
+  assert.match(fn('holdVisionStamp'), /VISION_STAMP_HOLD_MS/, 'and a backstop, so a dropped link can’t hold it for ever');
+});
+
+test('the mask restore rides the Fog step’s own write-and-PUT, so the Viewer follows', () => {
+  // Same mask, same PUT, same free ride to the Viewer — a vision step is not a
+  // second Fog mechanism.
+  assert.match(fn('attachVisionRestore'), /restoreFogCells\(sceneId, findScene\(sceneId\)\?\.campaign, diff, direction\)/);
+  assert.doesNotMatch(src, /type: 'fog\/retract'/, 'no new server contract');
 });
