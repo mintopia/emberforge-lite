@@ -179,19 +179,45 @@ export function sceneStampToMask(stamp, scene, mask) {
 // (usually pitch dark there) under the Explored fog — and reads as solid
 // black; it also stops a Light changing in a room the party can't currently
 // see from glowing through the fog. Alpha mirrors fogToRGBA's interpolation:
-// full exemption at REVEALED-unseen fading to none at FOGGED; a currently
-// visible cell is never exempt (live lighting IS the view there). A missing
+// full exemption at REVEALED-unseen fading to none at FOGGED. A missing
 // visMask reads as unseen everywhere — the "no visible Token" rule.
-export function visionLightExemption(mask, visMask = null) {
+//
+// A currently-visible cell instead carries the *illumination floor* (opaque
+// grey), because the buffer is composited with 'lighten' — per-channel max —
+// rather than painted over (light-canvas.js paintIllumination). Over the
+// Explored band max(L, 255) is 255, so that half is byte-identical to painting
+// white; over visible ground max(L, floor) lifts only what the live lighting
+// leaves darker than the floor and leaves every brighter pixel alone.
+//
+// The floor exists because the two bands are dimmed by different layers and
+// would otherwise meet at a cliff. Explored ground renders at a fixed
+// (255 - exploredAlpha)/255 of the map — illumination lifted to identity, the
+// semi-opaque fog doing all the dimming — while visible ground renders at
+// whatever the lighting buffer says, with no fog at all. Vision counts a
+// Light's FULL radius as lit, falloff rim included (ADR-0013), so the outer rim
+// of every pool of light is currently-visible ground illuminated by almost
+// nothing but Ambient. In a dark Scene that rim bottoms out near black right
+// where it meets Explored ground at ~0.49 of native — a dark ring drawn around
+// the party. Flooring visible ground at the Explored brightness closes the
+// cliff: the falloff fades down to the remembered level and crosses into it
+// seamlessly. The invariant, stated once: ground the party can see right now is
+// never darker than ground it merely remembers. `exploredAlpha` defaults to
+// fully-opaque (floor 0, no lift) so a caller that renders no Explored band —
+// or the tests — gets the pre-floor behaviour; the Viewer passes the same
+// style object its fog layer uses, so the two can never drift apart.
+export function visionLightExemption(mask, visMask = null, { exploredAlpha = 255 } = {}) {
   const { data, w, h } = mask;
   const vis = visMask?.data ?? null;
+  const floor = clamp(255 - exploredAlpha, 0, 255);
   const out = new Uint8ClampedArray(w * h * 4);
   for (let i = 0; i < data.length; i++) {
     const j = i * 4;
-    out[j] = 255;
-    out[j + 1] = 255;
-    out[j + 2] = 255;
-    out[j + 3] = vis && vis[i] >= 128 ? 0 : Math.round(255 * (1 - data[i] / FOGGED));
+    const seen = vis ? vis[i] >= 128 : false;
+    const level = seen ? floor : 255;
+    out[j] = level;
+    out[j + 1] = level;
+    out[j + 2] = level;
+    out[j + 3] = seen ? 255 : Math.round(255 * (1 - data[i] / FOGGED));
   }
   return out;
 }

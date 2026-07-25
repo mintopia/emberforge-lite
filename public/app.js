@@ -1,20 +1,36 @@
 // DM View controller. The library is a pure function of server state: every
 // action sends a message and the resulting broadcast re-renders the panel, so
 // the client never keeps its own copy of the truth (ADR-0002). Only view-local
-// concerns (which campaigns are collapsed) live here.
+// concerns (which Campaign is active, which Scene is open) live here.
 
 import { connectSync } from './sync.js';
 import { startProgress, uploadWithProgress, downloadWithProgress } from './progress.js';
+import { filterDropFiles, dropRoute, rejectionMessage } from './drop-image.js';
 import { panCamera, resizeCamera, rotateCamera, defaultCamera, maxCameraWidth, viewerTopEdge } from './camera.js';
 import { normalizeGrid, gridPath, feetToPixels, pixelsToFeet, snapPointToGrid, snapPointToCell, snapLengthToGrid, snapActive, nudgeStep, UNITS } from './grid.js';
 import { moveOverlay, scaleOverlay } from './overlays.js';
 import { isFogLayer, objectListRows, objectListDropTarget, flattenResolved } from './objects.js';
 import { partitionForLighting, lightingIdle, normalizeLight, normalizeLighting, lightRadiusPixels, lightEmits, lightAnimates, LIGHT_ANIMATIONS, LIGHT_PRESETS } from './light.js';
 import { paintIllumination, LIGHT_DM_STYLE } from './light-canvas.js';
-import { groupBounds, marqueeHits, snapAngleDeg } from './selection.js';
+import {
+  normalizeEffect,
+  effectAnimates,
+  effectShows,
+  effectBounds,
+  translateEffectShape,
+  resizeEffectRect,
+  POLYGON_MIN_POINTS,
+  EFFECT_KINDS,
+  EFFECT_KIND_LABELS,
+  effectColorForKind,
+} from './effect.js';
+import { paintEffect } from './effect-canvas.js';
+import { groupBounds, marqueeHits, snapAngleDeg, rangeBetween } from './selection.js';
 import { copyPayload, pastePayload } from './clipboard.js';
 import { sceneStampToMask, stampFog, stampVisionReveal, DEFAULT_HARDNESS } from './fog.js';
 import { loadFogMask, drawFogMask, fogMaskToPngBlob, FOG_DM_STYLE, FOG_DM_VISION_STYLE } from './fog-canvas.js';
+import { maskDiff, applyMaskDiff, fogStrokeLabel } from './fog-undo.js';
+import { needsVisionSnapshot, touchesVision, withMaskRestore } from './vision-undo.js';
 import { visibilityBuffer } from './vision-canvas.js';
 import { AMBIENT_LIT_THRESHOLD, darkvisionRegions } from './vision.js';
 import {
@@ -53,16 +69,45 @@ import {
   removeWallVertex,
   moveWallVertex,
   removeWallSegment,
+  traceRemoveLast,
+  splitTrace,
   WALL_MIN_OPEN,
   WALL_MIN_CLOSED,
 } from './wall.js';
 import { normalizeDoor, doorSvg, segmentToDoorPlan } from './door.js';
 import { normalizeToken, tokenSvg, lightEmitters, TOKEN_VISION_PRESETS, DEFAULT_TOKEN_COLOR } from './token.js';
 import { filterObjectListRows, FILTERABLE_TYPES } from './typeFilter.js';
-import { parseHash, formatHash } from './hashRoute.js';
+import { toolbarItems, variantMenuKey } from './toolbarVariants.js';
+import { parseHash, formatHash, routeTargetScene } from './hashRoute.js';
+import {
+  resolveActive,
+  reconcileActive,
+  presentStopForLeave,
+  pendingStopApplies,
+  activationForTarget,
+} from './activeCampaignState.js';
+import {
+  selectLevelSticky,
+  levelCount,
+  tilesInRect,
+  tileRenderRect,
+  backgroundThumbnailTile,
+} from './tile-geometry.js';
 import { loadSceneViewState, saveSceneViewState, pruneViewState } from './sceneViewState.js';
+import { loadRememberedActive, saveRememberedActive, pruneRememberedActive } from './activeCampaignStore.js';
+import {
+  createUndoHistory,
+  createStalenessGuard,
+  sceneEditSignature,
+  isSceneEdit,
+  undoHotkey,
+  isTextEntry,
+} from './undo.js';
+import { inverseFor, createdEntry, mergeEntries, isCreate, coalesceKey } from './object-undo.js';
+import { sceneSettingInverse, sceneCoalesceKey, isSceneSetting } from './scene-undo.js';
 
 const libraryEl = document.getElementById('library');
+const campaignBridgeEl = document.getElementById('campaign-bridge');
 const stageEl = document.getElementById('stage');
 const toolbarEl = document.getElementById('toolbar');
 const inspectorEl = document.getElementById('inspector');
@@ -75,12 +120,50 @@ const promptModal = document.getElementById('prompt-modal');
 const importModal = document.getElementById('import-modal');
 
 let state = { campaigns: [], presentedSceneId: null, rev: 0 };
-const collapsed = new Set(); // campaign ids the DM has folded shut (view-only)
+
+// The one Campaign the DM View currently has open — the Active Campaign (ADR-0018).
+// DM-View-local state, the same never-synced class as editingSceneId (ADR-0012):
+// never written to a Scene document, never sent to the server, held per window.
+// null is the Landing state (no Campaign open). It is NOT derived from
+// editingSceneId, because a freshly created or empty Campaign must be active with
+// no Scene open. The sidebar shows only this Campaign; every other Campaign is
+// reached through the app menu / Landing (later slices).
+let activeCampaignId = null;
 
 // The Scene the DM is looking at / editing in the DM View. This is deliberately
 // separate from state.presentedSceneId (what's On Air): switching Scenes in the
 // library only opens one for editing — a distinct "Put on air" presents it.
+// Constrained to belong to the Active Campaign or be null (reconcileActive).
 let editingSceneId = null;
+
+// Boot resolution (resolveActive) runs exactly ONCE, gated by this flag rather
+// than "editingSceneId === null" — Landing and empty Campaigns legitimately have
+// no Scene, and a later state echo must not re-run boot and undo an intentional
+// Close (ADR-0018).
+let bootResolved = false;
+
+// The DM socket's link state, mirrored from onStatus (connectSync). The invariant's
+// leave-stops-Present is a real send, and sync.send drops silently unless the socket
+// is OPEN (sync.js) — so a Viewer-blanking leave is only finalized while 'connected'
+// (ADR-0018 §3.8). 'connecting'/'disconnected' both mean the stop can't be delivered.
+let linkStatus = 'connecting';
+
+// A pending present-stop, `{ staleSceneId }` or null (ADR-0018 §3.8). When leaving a
+// Campaign stops its presentation, the stop is best-effort — it can drop while the
+// DM socket reconnects — so we track the stale Scene id and re-assert the stop on
+// each snapshot / reconnect while the server still reports it presented, clearing it
+// the moment the Presented Scene is no longer the stale one (cleared, or another
+// window presented something else — pendingStopApplies), never only on null.
+let pendingPresentStop = null;
+
+// The Campaign a create/import is waiting to activate (ADR-0018 §3.9), or null.
+// Creating or importing a Campaign makes it the Active Campaign, but activating an id
+// the current library doesn't yet hold would be bounced to Landing by reconcileActive
+// — and the state broadcast can arrive before OR after the create/import response. So
+// we check-then-pend: activate now if the id is already present, else stash it here and
+// activate on the first snapshot that includes it (resolvePendingActivation). Cleared
+// on that activation, and on a `campaign/create-rejected` echo for the same id.
+let pendingActivationCampaignId = null;
 
 // The DM's local pan/zoom of the stage — a pure view transform on the map, wholly
 // independent of the Camera (which frames the Viewer). Reset on Scene change.
@@ -127,6 +210,9 @@ function sceneDrawings(scene) {
 }
 function sceneLights(scene) {
   return renderObjects(scene).filter((o) => o.type === 'light');
+}
+function sceneEffects(scene) {
+  return renderObjects(scene).filter((o) => o.type === 'effect');
 }
 // Every emitting light the illumination buffer paints (light-canvas.js): the
 // placed Lights plus each Token's embedded light folded in at the Token
@@ -188,17 +274,20 @@ function clearSelection() {
   selection.clear();
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = null;
 }
 function selectOnly(id) {
   selection.clear();
   selection.add(id);
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = id;
 }
 function toggleSelected(id) {
   if (!selection.delete(id)) selection.add(id);
   cameraSelected = false;
   selectedGroupId = null;
+  selectionAnchor = id;
 }
 // The picked Objects in stack order — the working set every group action runs over.
 function selectedObjects() {
@@ -263,6 +352,9 @@ function pruneSelection() {
   // its id is top-level, so it's checked against the raw stack.
   const topLevel = new Set(sceneObjects(editingScene()?.scene).map((o) => o.id));
   if (selectedGroupId && !topLevel.has(selectedGroupId)) selectedGroupId = null;
+  // A vanished anchor can't originate a range — drop it so the next shift-click
+  // falls back to a plain pick instead of ranging from a dead id.
+  if (selectionAnchor && !live.has(selectionAnchor)) selectionAnchor = null;
 }
 // A Measurement shape id as its display name ('ruler' → 'Ruler') — shape ids
 // double as the measure tools' ids, so this serves both.
@@ -283,6 +375,7 @@ function objectDisplayName(o) {
   }
   if (o.type === 'drawing') return 'Drawing';
   if (o.type === 'light') return 'Light';
+  if (o.type === 'effect') return 'Effect';
   if (o.type === 'wall') return 'Wall';
   if (o.type === 'door') return 'Door';
   if (o.type === 'token') return 'Token';
@@ -300,6 +393,12 @@ let gridSliding = false; // a Grid range is mid-drag; hold off rebuilding the pa
 // rest are the Fog / Measure / Ping map gestures. Opening a Scene lands on Select
 // (see openForEditing).
 let activeTool = 'select';
+// The open toolbar variant-dropdown (issue #97, ADR-0020), or null when none is
+// up: `{ group, focusId }` — which tool family's dropdown is open, and the id of
+// the variant its keyboard focus currently rests on. View-local, like activeTool;
+// reset whenever the toolbar is hidden or a variant is chosen. The swatch-popover
+// idiom, applied to the toolbar.
+let openToolMenu = null;
 // The Camera row's eye: hide the DM-stage frame while composing (view-local — the
 // Viewer's crop is untouched; this is DM chrome, not Scene state).
 let cameraHidden = false;
@@ -330,6 +429,12 @@ let activeTypeFilters = new Set();
 // Mutually exclusive with cameraSelected (the Camera isn't in the stack and
 // can't join a group).
 const selection = new Set();
+// The anchor for shift-range picks (ticket 03): the id of the last row picked by
+// a plain or cmd/ctrl click. A shift-click selects the contiguous run of Object
+// rows from this anchor to the clicked row (standard list-box range behaviour).
+// A range pick leaves the anchor put, so shifting the other end re-picks from the
+// same origin; null when nothing anchors a range yet.
+let selectionAnchor = null;
 // The internal copy/paste clipboard (ticket 03): the last copied payload, held
 // in memory only — no navigator.clipboard, lost on reload, shared across every
 // Scene this window edits. `lastPointer` tracks the cursor's screen point so a
@@ -382,6 +487,20 @@ const pingTool = { radius: PING_RING_FEET, color: DEFAULT_PING_COLOR };
 // birth defaults (ADR-0009).
 const lightTool = normalizeLight({});
 let lightDrag = null; // in-flight Light marker move / radius-ring drag, or null when idle
+// The Effect tool's view-local settings the next placed Effect Region takes
+// (kind, colour, feather, density/speed) — normalizeEffect({}) seeds the core's
+// defaults, the lightTool idiom. The shape comes from the placing press-drag;
+// the common axes are birth defaults (born Shared, ADR-0019).
+const effectTool = normalizeEffect({});
+// The Effect tool's current shape variant (issue #100 / #101): the last-picked
+// shape tool id, mirrored on every tool switch like measureTool.shape, so the
+// family button and the placed region's shape never disagree. 'effect' = circle,
+// 'effect-rect' = rectangle, 'effect-poly' = polygon.
+let effectShapeTool = 'effect';
+let effectPlace = null; // in-flight circle/rect Effect placement drag, or null when idle
+let effectDrag = null; // in-flight Effect body move / rim-grip resize drag, or null when idle
+let effectTrace = null; // { sceneId, points } while a polygon Effect is being traced (#100), or null
+let effectTraceHover = null; // { p, closing } — the resolved cursor for the trace preview
 let wallEdit = null; // in-flight Wall vertex/body gesture (ticket 04), or null when idle
 // The Token tool's view-local settings the next placed Token takes (label,
 // chip colour, embedded light None-or-slice, darkvision) — normalizeToken({})
@@ -504,37 +623,63 @@ function restoreViewState() {
   activeTypeFilters = s.activeTypeFilters;
 }
 
+// Persist the Active Campaign (and its last-open Scene) through the same guarded
+// handle, so relaunching resumes it (ADR-0018 §4). Written whenever the live
+// active/editing fields settle on a deliberate transition — activate, Close, and
+// an in-Campaign Scene switch. A null activeCampaignId (Close / Landing) clears
+// the record. Cheap and idempotent, like saveViewState; the store guards a null
+// handle so private mode simply doesn't remember. Boot reads this record back
+// (loadRememberedActive) and prunes it against live ids on load.
+function rememberActive() {
+  saveRememberedActive(viewStore, { activeCampaignId, editingSceneId });
+}
+
 let fogDrag = null; // in-flight brush stroke, or null when idle
-// Per-stroke undo history for the Fog mask: a snapshot of the mask taken just
-// before each stroke, so Ctrl-Z can walk a mis-drag back. Cleared on scene
-// change; capped so a long prep session can't grow it without bound.
-let fogUndo = []; // [{ sceneId, data: Uint8Array }] newest last
-const FOG_UNDO_MAX = 40;
+
+// --- the Undo History (issue #103, ADR-0021) ---------------------------------
+// The DM's own edits to the Scene being edited, per Scene, in memory only — the
+// same DM-View-local class as editingSceneId (ADR-0012). Undo/Redo apply by
+// re-sending ordinary messages (or, for a Fog stroke, by restoring the cells it
+// painted and PUTting the mask), so the server reducer stays history-free and the
+// change reaches the Viewer for free. `undoStaleness` answers the one question
+// the client stack can't assume: did somebody else change this Scene under us?
+const undoHistory = createUndoHistory();
+const undoStaleness = createStalenessGuard();
 
 const sync = connectSync({
   onState(next) {
     state = next;
-    // On first load editingSceneId is null; if the URL carries a hash route,
-    // try to honour it before reconcileEditing picks its own fallback.
-    if (editingSceneId === null) {
-      const route = parseHash(window.location.hash);
-      if (route) {
-        const found = findScene(route.sceneId);
-        if (found) {
-          editingSceneId = route.sceneId;
-          // The hash resolved the Scene directly, so reconcileEditing will
-          // early-return and never restore — do it here for this first paint.
-          restoreViewState();
-        }
-      }
-    }
-    // Deleted Scenes leave orphaned localStorage entries (ADR-0012); drop any
-    // that no longer match a live scene id every time the library arrives.
+    // A replayed step's Scene has landed, so the vision pass can stamp again:
+    // what it sees now is what the step meant it to see (issue #107).
+    visionStampHeldUntil = 0;
+    // Boot resolution (the Active Campaign, honouring a hash route) and
+    // steady-state reconciliation both live in reconcileEditing now, the first
+    // render phase — a single source, gated by bootResolved (ADR-0018).
+    // Prune orphaned localStorage against live ids (ADR-0012/§4).
     pruneViewState(viewStore, allSceneIds());
+    pruneRememberedActive(viewStore, liveCampaignIds());
+    // A Scene that is gone (deleted, or replaced by a reimport) takes its Undo
+    // History with it, and a Scene another window edited loses its stack —
+    // the client stack is only valid while we are its sole author (ADR-0021).
+    undoHistory.prune(allSceneIds());
+    undoStaleness.prune(allSceneIds());
+    // An add / paste / group can only be inverted once the echo says what the
+    // server minted, so it is answered here, against the fresh snapshot — and
+    // before the staleness check, so the entry it records is already under the
+    // guard's protection.
+    resolvePendingCreates();
+    dropStaleUndoHistory();
+    // A leave-stops-Present's stop is best-effort; re-assert (or clear) it against
+    // the fresh snapshot before rendering (ADR-0018 §3.8).
+    reassertPendingPresentStop();
+    // A create/import waiting on its Campaign activates on the first snapshot that
+    // includes it — the check-then-pend race, resolved before we render (§3.9).
+    resolvePendingActivation();
     reapplyOptimistic(state);
     scheduleStateRender();
   },
   onStatus(link) {
+    linkStatus = link;
     statusEl.dataset.status = link;
     statusTextEl.textContent =
       link === 'connected' ? 'Connected' : link === 'disconnected' ? 'Reconnecting…' : 'Connecting…';
@@ -543,11 +688,31 @@ const sync = connectSync({
     // reconnect loop rather than flickering.
     if (link === 'connected') connBanner.hidden = true;
     else if (link === 'disconnected') connBanner.hidden = false;
+    // On reconnect, re-assert any pending present-stop that dropped while we were
+    // down — the socket is open again, so the stop can now be delivered.
+    if (link === 'connected') reassertPendingPresentStop();
   },
   onMessage(msg) {
     if (msg.type === 'fog/stroke') onRelayedFogStroke(msg);
+    // While an import runs, the server generates each Scene's Tile Pyramid and
+    // reports progress (ADR-0017). Surface it in the same pill the import upload
+    // already owns, if one is live — otherwise it's a harmless no-op.
+    else if (msg.type === 'import/progress') onImportProgress(msg);
+    // A client-minted create id the server refused (ADR-0018 §3.9): it never
+    // broadcasts state, so the pending activation would strand forever. Clear it and
+    // surface the failure — routed here, the non-state channel, not through onState.
+    else if (msg.type === 'campaign/create-rejected') onCreateRejected(msg);
   },
 });
+
+// The progress pill for the import in flight, so a server-side generation frame
+// (import/progress) can update it. Set for the span of runCampaignImport's
+// commit and cleared when it settles; null the rest of the time.
+let activeImportTask = null;
+function onImportProgress({ done, total }) {
+  if (!activeImportTask || !Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return;
+  activeImportTask.label(`Generating backgrounds… ${done}/${total}`).fraction(done / total);
+}
 
 // --- optimistic local echo ---------------------------------------------------
 // The server stays the source of truth, but its echo takes a round trip, and
@@ -582,13 +747,21 @@ function recordOptimistic(message) {
       // so it must merge like the store does — a plain assign would replace
       // the whole slice with the one patched field and every other knob would
       // read undefined (NaN in the panel) until the TTL let the echo through.
-      const { light, ...rest } = patch;
+      // An Effect's `shape` is the same kind of nested slice: a move sends
+      // { shape: { x, y } } and a resize { shape: { r } }, so it must merge onto
+      // the current shape (the store's object/update does exactly this) — a
+      // plain assign would drop the untouched coordinate and the glow would read
+      // NaN geometry until the echo landed.
+      const { light, shape, ...rest } = patch;
       Object.assign(object, rest);
       if ('light' in patch) {
         object.light =
           light && typeof light === 'object'
             ? { ...(object.light ?? normalizeLight({})), ...light } // over a default when None, the store's move
             : light;
+      }
+      if ('shape' in patch && shape && typeof shape === 'object') {
+        object.shape = { ...(object.shape ?? {}), ...shape };
       }
     };
   } else if (message?.type === 'scene/set-camera' && message.id && message.camera) {
@@ -619,7 +792,24 @@ function reapplyOptimistic(s) {
 // the gesture's own release render covers it.
 const relaySend = sync.send;
 sync.send = (message) => {
+  // Record before anything else touches the message: the inverse is derived
+  // against the Scene as it stands *now*, and the optimistic layer below is
+  // already the edit half-applied.
+  recordEdit(message);
   if (recordOptimistic(message)) scheduleStateRender();
+  if (isSceneEdit(message)) {
+    // A change we sent is, by definition, our own. Note the moment so the
+    // staleness guard can tell the echo of our own edit from another window's
+    // (ADR-0021) — there is no author id on the wire, so recency is the answer.
+    // Only Scene edits count: a Camera pan streams sends too, and holding the
+    // window open on those would let a foreign edit slip past as ours.
+    undoStaleness.localEdit(message.id, Date.now());
+    // And a new edit abandons the branch Redo was holding — including an edit
+    // that isn't on the rail yet (a Fog stroke), which would otherwise leave a
+    // step ahead of it that no longer makes sense. An Undo/Redo replaying its
+    // own commands is not a new edit, so it is exempt.
+    if (!undoReplaying) undoHistory.clearRedo(message.id);
+  }
   relaySend(message);
 };
 
@@ -642,6 +832,532 @@ function scheduleStateRender() {
     render();
   });
 }
+
+// --- Undo / Redo -------------------------------------------------------------
+// The rail every undoable edit hangs off (ADR-0021). An edit records ONE entry
+// per gesture — a pair of commands plus the action name the Edit menu shows —
+// and Undo/Redo apply an entry by calling its command. Nothing here knows what a
+// command does: a message entry re-sends an ordinary message, a Fog entry
+// restores the cells its stroke painted (issue #106), and because the stack
+// treats both as opaque they sit on one interleaved timeline in the order the DM
+// made them.
+
+// True while an Undo or Redo is replaying its own commands. Their sends are the
+// one kind that must NOT count as a new edit — a redo that cleared the redo
+// stack on its way through would leave nothing to walk forward to.
+let undoReplaying = false;
+
+// Record a completed edit against the Scene it happened on, and refresh the
+// native Edit menu. Every producer goes through here rather than touching the
+// stack, so the menu can never drift from the Undo History.
+//
+// `vision` says the edit needs a Fog snapshot (issue #107): it changes what the
+// party can see and Player Vision is on, so undoing it must also retract the
+// Explored it stamped. Returns the entry, which the coalescing recorder keeps a
+// reference to.
+function pushUndoEntry(sceneId, entry, vision = false) {
+  sealVisionStep(); // whatever was collecting Explored ends here: a new edit follows
+  undoHistory.push(sceneId, entry);
+  if (vision) attachVisionRestore(sceneId, entry);
+  pushEditMenuState();
+  return entry;
+}
+
+// --- Explored on the rail (issue #107, ADR-0021 amending ADR-0013) -----------
+// While Player Vision is on, the party's sight stamps Explored into the same
+// Fog mask the DM paints, continuously and outside the message path (ADR-0013).
+// So an edit that moves what the party can see leaves two marks: the edit
+// itself, which its entry can invert as a message, and a reveal, which it
+// can't. #107 makes the second one part of the step — a vision-affecting edit
+// carries a mask snapshot, and one Cmd-Z returns the Token *and* re-hides the
+// corridor it swept.
+//
+// The awkward part is timing, and it is why this is a two-phase thing rather
+// than a value on the entry. The snapshot has to be taken *before* the edit and
+// sealed *after* it, and neither moment is when the entry is recorded:
+//
+//   Before. A gesture stamps as it runs — a Token drag reveals frame by frame —
+//   so by the time the drag commits its single step on pointerup the mask has
+//   long since moved. The snapshot is taken on the press instead.
+//
+//   After. A discrete edit stamps nothing until it has been to the server and
+//   back and the vision pass has re-run. So the entry goes on the stack with an
+//   empty box, and the box is sealed when something else is about to write the
+//   mask — the next edit, the next press, a replay, another window's stroke.
+//   Until then (and for ever, if the edit explored nothing) the entry is an
+//   ordinary message replay.
+
+// The mask as it stood before the interaction now in flight, or null when there
+// is nothing to snapshot — Player Vision off, or no mask loaded for the Scene.
+let visionBefore = null; // { sceneId, mask }
+
+// The step still collecting the Explored its edit stamped, or null. Its entry is
+// already on the stack; sealing fills the box the entry reads.
+let openVisionStep = null; // { sceneId, before, snapshot }
+
+// Is this Scene stamping Explored at all? Only while Player Vision is on
+// (ADR-0013) — off, an edit pays no snapshot, because there is nothing to
+// retract. The one edit this can't answer for is the toggle itself, which
+// vision-undo.js reads from its own message instead.
+function stampingExplored(sceneId) {
+  return findScene(sceneId)?.scene?.playerVision === true;
+}
+
+// A copy of the live mask, tagged with the Scene it belongs to, or null when
+// there is none loaded.
+function captureVisionMask(sceneId) {
+  const mask = sceneId ? captureFogMask(sceneId) : null;
+  return mask ? { sceneId, mask } : null;
+}
+
+// The pre-edit mask for a step about to be recorded: the one taken at the press
+// if it belongs to this Scene, else a fresh one — an edit with no gesture behind
+// it (a keyboard nudge, a menu action) is recorded before its echo has landed,
+// so the live mask is still the pre-edit one.
+function claimVisionMask(sceneId) {
+  const held = visionBefore;
+  visionBefore = null;
+  return held?.sceneId === sceneId ? held.mask : (captureVisionMask(sceneId)?.mask ?? null);
+}
+
+// Give an entry already on the stack a Fog snapshot, in place: each direction
+// replays its messages and then writes that side of the mask back, the same
+// write-and-PUT a Fog stroke's own step uses (fog-undo.js) — same mask, same
+// free ride to the Viewer. Mutating rather than replacing is what lets a burst
+// upgrade the entry it is folding into: deleting a Text and a Wall together
+// records one step, and the Wall's message is the one that reveals. The
+// originals are captured first, or the wrapper would call the wrapper.
+function attachVisionRestore(sceneId, entry) {
+  if (openVisionStep) return; // this step is already collecting
+  const before = claimVisionMask(sceneId);
+  if (!before) return; // no mask loaded: nothing to snapshot against
+  const snapshot = {};
+  const inner = { label: entry.label, undo: entry.undo, redo: entry.redo };
+  const wrapped = withMaskRestore(inner, snapshot, (diff, direction) =>
+    restoreFogCells(sceneId, findScene(sceneId)?.campaign, diff, direction),
+  );
+  entry.undo = wrapped.undo;
+  entry.redo = wrapped.redo;
+  openVisionStep = { sceneId, before, snapshot };
+}
+
+// Close the open step: diff the live mask against the snapshot taken before the
+// edit and hand the result to the entry, which reads the box live. Everywhere
+// this is called is a moment something *else* is about to write the mask, so a
+// step only ever claims the Explored its own edit stamped — never the DM's next
+// Fog stroke, and never another window's.
+function sealVisionStep() {
+  const step = openVisionStep;
+  openVisionStep = null;
+  if (!step || !dmFog.mask || dmFog.sceneId !== step.sceneId) return;
+  step.snapshot.diff = maskDiff(step.before, dmFog.mask);
+}
+
+// Abandon the pending snapshots outright: the mask they were taken against has
+// gone (reloaded, reshaped by a background swap) or the history they belong to
+// has been dropped, so sealing would name cells of a mask that no longer exists.
+function discardVisionStep() {
+  openVisionStep = null;
+  visionBefore = null;
+}
+
+// How long a replay's settling is protected from the vision pass. Undo sends the
+// inverse message and restores the mask immediately, but the Scene it restored
+// against only becomes true when the echo lands: repaint before that and the
+// pass would re-stamp the very reveal just retracted, from a Wall that is still
+// deleted or a Light that is still on. So stamping pauses until the echo (the
+// usual case, a loopback round trip) or this backstop, whichever comes first —
+// the backstop exists so a dropped connection can't switch Explored off for good.
+const VISION_STAMP_HOLD_MS = 2000;
+let visionStampHeldUntil = 0;
+
+function holdVisionStamp() {
+  visionStampHeldUntil = performance.now() + VISION_STAMP_HOLD_MS;
+}
+
+function visionStampHeld() {
+  return performance.now() < visionStampHeldUntil;
+}
+
+// --- the generic recorder (issues #104, #105) --------------------------------
+// Every edit to the Scene document rides the rail, and almost none of them needs
+// bespoke wiring: the inverse is derivable from the message plus the Scene as it
+// stood before it. So one hook on the outbound path records the lot — the
+// Objects on the map (object-undo.js: add, delete, resize, rotate, update,
+// reorder, group, ungroup, paste and the three state axes) and the Scene's own
+// settings (scene-undo.js: the Grid, the Ambient Light, Player Vision) — instead
+// of fifty edit sites each remembering to.
+
+// How long a stream of same-shaped updates keeps folding into one entry. A drag
+// or a slider sends every frame (~16ms apart), so this merges a gesture whole
+// while leaving two deliberate edits a comfortable beat apart as two steps.
+const UNDO_COALESCE_MS = 600;
+
+// The entry still open to being extended by the next frame of the same gesture,
+// or null. It is already on the stack — extending mutates it in place, so the
+// gesture stays one step no matter how many frames it streams.
+let openUndoEntry = null; // { sceneId, key, entry, messages, at }
+
+// Creates waiting on an echo. `object/add` and `object/group` are answered by
+// the server (it mints the id), so their inverse can't be built at send time —
+// we snapshot the stack, send, and resolve once the echo says what appeared.
+let pendingCreates = [];
+
+// How long a create waits for its echo before we give up on recording it. A
+// create the server refused never echoes at all, and holding its snapshot for
+// ever would leak the whole pre-edit stack.
+const UNDO_CREATE_TTL_MS = 3000;
+
+// Turn derived message lists into the opaque commands the stack stores. The
+// closure reads `messages` live, which is what lets a coalescing gesture rewrite
+// its own redo side without the stack ever knowing an entry changed.
+function commandEntry(messages) {
+  const play = (side) => () => {
+    for (const m of messages[side]) sync.send(m);
+  };
+  return { label: messages.label, undo: play('undo'), redo: play('redo') };
+}
+
+// Whether a gesture in flight commits its own single entry when the pointer
+// comes up (#103's move drags). Those stream `object/update` at frame rate and
+// record once on release, so the generic recorder must keep its hands off them
+// or one drag would land on the stack twice.
+function gestureRecordsItself() {
+  return Boolean(objDrag?.undo || tokenDrag?.undo || lightDrag?.undo || effectDrag?.undo || wallEdit?.undo);
+}
+
+// Nothing more folds into the edit that was open: the next one starts its own
+// step. Called wherever "the action the DM was in the middle of" has ended.
+function closeOpenUndoEntry() {
+  openUndoEntry = null;
+  undoBurst = null;
+}
+
+// Every press starts a new step. Without this, "a gesture is in flight" could
+// hold open an entry the *previous* gesture left behind and weld two separate
+// edits into one Cmd-Z. Capture phase, so it lands before any handler decides
+// what the press means.
+window.addEventListener('pointerdown', closeOpenUndoEntry, true);
+
+// And every press is where the Fog mask is snapshotted for whatever edit the
+// press turns out to make (issue #107). It has to be here rather than at the
+// moment the entry is recorded, because a gesture stamps Explored as it runs: a
+// Token drag reveals the corridor it sweeps frame by frame, so by pointerup the
+// mask has already moved. Sealing first closes the previous step against a mask
+// nothing in this press has touched yet. Capture phase, ahead of the Fog brush's
+// own snapshot on the stage.
+window.addEventListener(
+  'pointerdown',
+  () => {
+    sealVisionStep();
+    // Nothing to snapshot when the Scene isn't stamping: Player Vision off means
+    // no Explored, so no press pays for a copy of the mask.
+    visionBefore = stampingExplored(editingSceneId) ? captureVisionMask(editingSceneId) : null;
+  },
+  true,
+);
+
+// True while a pointer is held down on a range control. The browser owns a
+// slider's drag, so pointerGestureInFlight — which only knows the drags app.js
+// runs itself — cannot see one, and without this a rest on the thumb longer than
+// the coalesce timer would split one adjustment into two steps.
+//
+// It has to be the *press*. The inspector already keeps a "a range is streaming"
+// flag (`gridSliding`), but that one is raised by the same `input` event whose
+// send is being recorded, so it is up at every decision point and never expires:
+// two discrete keyboard nudges a minute apart would weld into one Cmd-Z.
+let sliderDragging = false;
+window.addEventListener(
+  'pointerdown',
+  (e) => {
+    sliderDragging = e.target?.matches?.('input[type="range"]') === true;
+  },
+  true,
+);
+for (const end of ['pointerup', 'pointercancel']) {
+  window.addEventListener(
+    end,
+    () => {
+      sliderDragging = false;
+    },
+    true,
+  );
+}
+
+// The one hook: called for every outbound message, before it is relayed, so the
+// Scene it reads is still the pre-edit one. Two families ride it — the Objects
+// on the map and the Scene document's own settings — sharing every guard and
+// differing only in where their inverse comes from.
+function recordEdit(message) {
+  // A replay is not a new edit — it is the stack walking itself.
+  if (undoReplaying) return;
+  const type = message?.type;
+  if (typeof type !== 'string') return;
+  const isObject = type.startsWith('object/');
+  if (!isObject && !isSceneSetting(message)) return;
+  const sceneId = message.id;
+  // Only the Scene the DM has open: the stack is per-Scene, and an edit aimed
+  // anywhere else has no Undo History to join.
+  if (!sceneId || sceneId !== editingSceneId) return;
+  const scene = findScene(sceneId)?.scene;
+  if (!scene) return;
+  if (isObject) recordObjectEdit(message, sceneId, scene.objects, scene.playerVision);
+  else recordSceneSetting(message, sceneId, scene);
+}
+
+function recordObjectEdit(message, sceneId, objects, playerVision) {
+  if (!objects) return;
+  if (isCreate(message)) {
+    pendingCreates.push({ sceneId, message, before: objects, at: Date.now() });
+    return;
+  }
+  // A move drag's own frames belong to the gesture that will commit them.
+  if (gestureRecordsItself() && message.type === 'object/update') return;
+
+  const derived = inverseFor({ message, objects, displayName: objectDisplayName });
+  if (!derived) return;
+  recordEntry(sceneId, derived, coalesceKey(message), message.type, needsVisionSnapshot(message, objects, playerVision));
+}
+
+// The Scene's own settings (issue #105) — the Grid, the Ambient Light, the
+// Player Vision toggle. Same rail and the same one-gesture-one-step folding as
+// an Object edit; what it does not take is a *burst*, because a burst is "many
+// Objects, one type, one tick" and there is only ever one Grid.
+function recordSceneSetting(message, sceneId, scene) {
+  const derived = sceneSettingInverse({ message, scene });
+  if (!derived) return;
+  recordEntry(sceneId, derived, sceneCoalesceKey(message), null, needsVisionSnapshot(message, scene.objects, scene.playerVision));
+}
+
+// One DM action can be many messages, in two different ways, and both have to
+// come back as a single Cmd-Z:
+//
+//   a *stream* — one Object, one field, sent every frame while a slider or a
+//   resize drag moves. Folds by keeping the original undo side (where the
+//   gesture began) and taking the newest redo side.
+//
+//   a *burst* — many Objects, one message type, sent in a single synchronous
+//   loop: deleting a multi-selection, sharing six Objects at once, nudging a
+//   pick. Folds by concatenating, with undo unwinding newest-first.
+//
+// The burst window is the tick itself rather than a duration — a loop over a
+// selection cannot be interrupted by a second DM action, so "same turn" is
+// exactly the right boundary and needs no clock. `burstType` is null for an edit
+// with no plural to burst over (a Scene setting: there is one Grid), which both
+// keeps it out of an open burst and stops it opening one.
+let undoBurst = null; // { sceneId, type, entry, messages, count } for this tick
+
+function recordEntry(sceneId, derived, key, burstType, vision = false) {
+  const now = Date.now();
+  if (
+    key &&
+    openUndoEntry &&
+    openUndoEntry.key === key &&
+    openUndoEntry.sceneId === sceneId &&
+    // A gesture holds its entry open however long the DM rests mid-drag —
+    // whether app.js owns the drag or the browser does (a slider). The timer is
+    // for streams with no gesture behind them (a held arrow key), where "stopped
+    // for a beat" really is the end of it; it also carries the final commit a
+    // range sends on `change`, moments after the pointer came up.
+    (now - openUndoEntry.at <= UNDO_COALESCE_MS || pointerGestureInFlight() || sliderDragging)
+  ) {
+    openUndoEntry.messages.redo = derived.redo;
+    openUndoEntry.messages.label = derived.label;
+    openUndoEntry.entry.label = derived.label;
+    openUndoEntry.at = now;
+    // A stream whose first frame wasn't vision-affecting but whose later ones
+    // are still gets its snapshot (the attach is a no-op once one is open).
+    if (vision) attachVisionRestore(sceneId, openUndoEntry.entry);
+    pushEditMenuState(); // the label can move with the gesture (Resize → Rotate)
+    return;
+  }
+  if (burstType && undoBurst && undoBurst.sceneId === sceneId && undoBurst.type === burstType) {
+    undoBurst.messages.undo = [...derived.undo, ...undoBurst.messages.undo];
+    undoBurst.messages.redo = [...undoBurst.messages.redo, ...derived.redo];
+    undoBurst.count += 1;
+    undoBurst.messages.label = `${undoBurst.verb} ${undoBurst.count} Objects`;
+    undoBurst.entry.label = undoBurst.messages.label;
+    // Deleting a Text and a Wall together is one step, and the Wall's message is
+    // the one that reveals — so a burst can be upgraded by a later member.
+    if (vision) attachVisionRestore(sceneId, undoBurst.entry);
+    openUndoEntry = null;
+    pushEditMenuState();
+    return;
+  }
+  const messages = { label: derived.label, undo: derived.undo, redo: derived.redo };
+  const entry = pushUndoEntry(sceneId, commandEntry(messages), vision);
+  // Only a coalescable message leaves an entry open; a delete or a toggle is
+  // finished the moment it is made.
+  openUndoEntry = key ? { sceneId, key, entry, messages, at: now } : null;
+  // Anything sent later in this same turn joins it as one step. The tick closes
+  // itself, so a burst can never swallow the DM's next, separate action.
+  undoBurst = burstType ? { sceneId, type: burstType, entry, messages, count: 1, verb: derived.verb } : null;
+  queueMicrotask(() => {
+    undoBurst = null;
+  });
+}
+
+// Answer the creates still waiting, now that a fresh snapshot has landed. Each
+// claims the top-level Object that appeared and wasn't claimed by an earlier one
+// in the same batch — a paste of three sends three messages against one echo —
+// and the batch folds into the single step the DM will expect.
+function resolvePendingCreates() {
+  if (!pendingCreates.length) return;
+  // Every Scene with something waiting, not just the one at the head. A create
+  // the server refused never answers, and letting it sit at the front would
+  // block recording in whatever Scene the DM has opened since.
+  for (const sceneId of new Set(pendingCreates.map((p) => p.sceneId))) {
+    const after = findScene(sceneId)?.scene?.objects;
+    if (!after) continue;
+    const claimed = new Set();
+    const entries = [];
+    for (const p of pendingCreates) {
+      if (p.sceneId !== sceneId) continue;
+      const entry = createdEntry({
+        message: p.message,
+        before: p.before,
+        after,
+        sceneId,
+        displayName: objectDisplayName,
+        claimed,
+      });
+      if (!entry) continue;
+      entries.push(entry);
+      claimed.add(entry.id);
+      p.done = true;
+    }
+    if (!entries.length) continue;
+    const merged = mergeEntries(entries, `${entries[0].verb} ${entries.length} Objects`);
+    closeOpenUndoEntry(); // a create ends whatever was still open to folding
+    // A born Light or Wall changes what the party can see, and this runs before
+    // the render that would stamp it — so the mask is still the pre-create one.
+    const vision = stampingExplored(sceneId) && touchesVision(after, entries.map((e) => e.id));
+    pushUndoEntry(sceneId, commandEntry({ label: merged.label, undo: merged.undo, redo: merged.redo }), vision);
+  }
+  // A create whose echo hasn't landed yet waits for the next one; one the server
+  // refused never answers at all, so it is dropped once it goes stale.
+  const now = Date.now();
+  pendingCreates = pendingCreates.filter((p) => !p.done && now - p.at < UNDO_CREATE_TTL_MS);
+}
+
+// Walk the edited Scene's Undo History back one step (or forward, for redo).
+// Returns whether anything happened, so the key dispatcher only swallows the
+// shortcut when it did. The command sends through sync.send, so the optimistic
+// layer repaints immediately and the server's broadcast carries the change to
+// the Viewer — live and silent, even on the Presented Scene.
+function undoScene() {
+  return replayStep(undoHistory.undo(editingSceneId), 'undo');
+}
+
+function redoScene() {
+  return replayStep(undoHistory.redo(editingSceneId), 'redo');
+}
+
+function replayStep(entry, direction) {
+  if (!entry) return false;
+  // Walking the stack ends any edit still open to coalescing. The open entry is
+  // a *reference* into the stack, and a step has just moved entries between its
+  // two sides — extending one now would rewrite a step the DM has walked past,
+  // and (worse) fold a fresh edit into an entry sitting on the redo side, where
+  // the clearRedo that same edit triggers would then throw it away.
+  closeOpenUndoEntry();
+  // The mask is about to move, and not by an edit of the DM's: seal whatever was
+  // still collecting Explored before this step writes over it (issue #107). The
+  // hold then keeps the vision pass off the mask until the replayed edit has
+  // been to the server and back, so a Scene that is still mid-undo can't
+  // re-stamp the reveal the step just retracted.
+  sealVisionStep();
+  holdVisionStamp();
+  undoReplaying = true;
+  try {
+    entry[direction]();
+  } finally {
+    undoReplaying = false;
+  }
+  pushEditMenuState();
+  return true;
+}
+
+// Did the edited Scene change underneath us? Run on every state echo, but only
+// when there is a stack worth protecting — and the guard's own `busy` check
+// keeps the frame-rate echoes of our own drag from ever building a signature.
+function dropStaleUndoHistory() {
+  const sceneId = editingSceneId;
+  if (!sceneId || !undoHistory.hasHistory(sceneId)) return;
+  const stale = undoStaleness.observe(
+    sceneId,
+    () => sceneEditSignature(findScene(sceneId)?.scene),
+    Date.now(),
+    pointerGestureInFlight(), // our own drag is still painting — nothing to judge yet
+  );
+  if (!stale) return;
+  dropUndoHistoryForScene(sceneId);
+}
+
+// Abandon one Scene's Undo History: the stack, the baseline it was judged
+// against, and the menu that was showing its top. Every "the history no longer
+// describes this Scene" path ends here — another window edited it, or its Fog
+// mask was reshaped under it by a background swap.
+function dropUndoHistoryForScene(sceneId) {
+  if (!undoHistory.hasHistory(sceneId)) return;
+  undoHistory.clear(sceneId);
+  undoStaleness.forget(sceneId);
+  // The step still collecting Explored belonged to an entry that has just gone
+  // — and the mask it was snapshotted against may be the thing that changed.
+  discardVisionStep();
+  pushEditMenuState();
+}
+
+// The edited Scene changed. The Undo History itself is per Scene and
+// deliberately survives the switch (edit Scene A, go to B and back — A's stack
+// is intact) — but the Scene we have just opened may have been changed by
+// another window while we were away, so it is checked against the baseline it
+// had when we left it before its stack is trusted again.
+function onEditedSceneChanged() {
+  discardVisionStep(); // the mask being snapshotted belongs to the Scene we left
+  dropStaleUndoHistory();
+  pushEditMenuState();
+}
+
+// Push the top of each stack to the native Edit menu (desktop only; a plain
+// browser has no menu to feed). Deduped on a signature, the same shape as
+// app-menu.js's campaignSignature — a drag streams entries, and rebuilding the
+// application menu per frame is not free.
+let lastEditMenuSignature = null;
+function pushEditMenuState() {
+  const menuState = undoHistory.state(editingSceneId);
+  const signature = JSON.stringify(menuState);
+  if (signature === lastEditMenuSignature) return;
+  lastEditMenuSignature = signature;
+  window.emberforge?.setEditMenuState?.(menuState);
+}
+
+// The Edit menu's Undo / Redo items drive these from the main process, the same
+// renderer-owned-flow bridge Close Campaign uses (app-menu.js). The in-page
+// dispatcher below owns the actual keypress. The menu's enabled state is read
+// from the same stack, so a click can only ever arrive when there is a step to
+// take — but it goes through the same door as the hotkey so the two can never
+// mean different things.
+window.emberforgeUndo = () => {
+  undoScene();
+};
+window.emberforgeRedo = () => {
+  redoScene();
+};
+
+// The ONE owner of Cmd-Z / Cmd-Shift-Z / Ctrl-Y. Undo used to be Fog's alone,
+// with its own keydown listener; consolidating it here means the shortcut can
+// never have two competing handlers as more edit kinds join the stack — and now
+// that Fog is on that stack too, there is a single history to walk rather than a
+// choice of rails. A keypress inside something that types is the field's own text
+// undo and is left well alone, and the shortcut is only consumed when something
+// actually happened.
+window.addEventListener('keydown', (e) => {
+  const action = undoHotkey(e);
+  if (!action || isTextEntry(e.target)) return;
+  const acted = action === 'redo' ? redoScene() : undoScene();
+  if (acted) e.preventDefault();
+});
 
 // A themed confirm dialog: resolves true if the DM confirms, false on Cancel or
 // Esc. Replaces the OS confirm(), which dropped a light system dialog into the
@@ -735,6 +1451,13 @@ function allSceneIds() {
   return state.campaigns.flatMap((c) => c.scenes.map((s) => s.id));
 }
 
+// Every live Campaign id — the set the remembered Active Campaign is pruned
+// against (ADR-0018 §4: a Campaign deleted between launches must not linger in
+// storage or resume on the next boot).
+function liveCampaignIds() {
+  return state.campaigns.map((c) => c.id);
+}
+
 // The Scene the DM View is currently showing (edit target), or null. Everything on
 // the stage and in the inspector works against this — only "Put on air" touches
 // what players see.
@@ -742,24 +1465,242 @@ function editingScene() {
   return editingSceneId ? findScene(editingSceneId) : null;
 }
 
-// Keep editingSceneId pointing at a Scene that still exists. On first load, or when
-// the edited Scene is deleted, fall back to the Presented Scene, else the first
-// Scene in the library. A change of target resets the pan/zoom to a fresh fit.
+// The Active Campaign object (ADR-0018), or null on Landing. Mirrors editingScene():
+// a live lookup against server state, never a cached copy.
+function activeCampaign() {
+  return activeCampaignId ? state.campaigns.find((c) => c.id === activeCampaignId) ?? null : null;
+}
+
+// The Active Campaign's first Scene id, or null (empty Campaign, or Landing) — the
+// default open target when activating a Campaign.
+function firstSceneOfCampaign(campaignId) {
+  if (campaignId == null) return null;
+  const camp = state.campaigns.find((c) => c.id === campaignId);
+  return camp?.scenes[0]?.id ?? null;
+}
+
+// Make the hash a faithful mirror of active state (ADR-0018): #/campaign/<id>
+// [/scene/<id>] for an Active Campaign, #/ for Landing. replaceState (not push) —
+// this is canonicalization, not navigation — and it never fires hashchange/
+// popstate, so it can't re-enter applyRoute. Guarded so an already-canonical hash
+// doesn't churn history.
+function canonicalizeHash() {
+  const hash = activeCampaignId ? formatHash(activeCampaignId, editingSceneId) : '#/';
+  if (window.location.hash !== hash) {
+    history.replaceState(history.state, '', hash);
+  }
+}
+
+// The first render phase. On the very first render it resolves the Active Campaign
+// exactly once (resolveActive: Presented Scene's Campaign → hash route → remembered
+// Active Campaign → Landing), gated by bootResolved so a later state echo can't
+// re-run boot and undo a Close. Every render after that reconciles the live fields
+// (reconcileActive: keep editingSceneId valid *within* the Active Campaign; drop
+// to Landing when the Campaign is gone — never scanning another Campaign). A change
+// of Scene resets the pan/zoom to a fresh fit; the hash is re-canonicalized each
+// pass so it always mirrors active state.
 function reconcileEditing() {
-  if (editingSceneId && findScene(editingSceneId)) return;
-  const fallback =
-    (state.presentedSceneId && findScene(state.presentedSceneId) && state.presentedSceneId) ||
-    state.campaigns.find((c) => c.scenes.length)?.scenes[0]?.id ||
-    null;
-  editingSceneId = fallback;
+  const beforeScene = editingSceneId;
+  const beforeCampaign = activeCampaignId;
+  let next;
+  if (!bootResolved) {
+    bootResolved = true;
+    next = resolveActive({
+      campaigns: state.campaigns,
+      presentedSceneId: state.presentedSceneId,
+      route: parseHash(window.location.hash),
+      remembered: loadRememberedActive(viewStore),
+    });
+  } else {
+    next = reconcileActive({ campaigns: state.campaigns, activeCampaignId, editingSceneId });
+  }
+  activeCampaignId = next.activeCampaignId;
+  if (next.editingSceneId !== beforeScene) {
+    editingSceneId = next.editingSceneId;
+    resetView();
+    restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+    onEditedSceneChanged();
+  }
+  canonicalizeHash();
+  // Keep the remembered record a faithful mirror of active state, like the hash:
+  // this catches boot resolution (presented/hash) and reconcile-driven changes (a
+  // deleted Scene, a Campaign gone → Landing) that don't route through activate/
+  // openForEditing. No-op — and no churn — when nothing changed (ADR-0018 §4).
+  if (activeCampaignId !== beforeCampaign || editingSceneId !== beforeScene) {
+    rememberActive();
+  }
+}
+
+// Drop any in-flight pointer gesture without applying it — the teardown a Campaign
+// switch performs so a fog/measure/wall/drag stroke half-drawn on the Scene being
+// left can't finish on the one being entered. Defensive: the switch entry points
+// (menu Close, Landing/recent click, a foreign Scene row) don't run mid-gesture,
+// but activateCampaign is the one primitive every leave routes through.
+function cancelGestures() {
+  camDrag = null;
+  objDrag = null;
+  fogDrag = null;
+  measureDrag = null;
+  measureMove = null;
+  panDrag = null;
+  marquee = null;
+  rotDrag = null;
+  textDrag = null;
+  drawDrag = null;
+  lightDrag = null;
+  wallEdit = null;
+  tokenDrag = null;
+}
+
+// Whether the DM socket can deliver a message right now. sync.send drops silently
+// unless the socket is OPEN (sync.js), which onStatus reports as 'connected'; both
+// 'connecting' and 'disconnected' mean a present-stop would be lost (ADR-0018 §3.8).
+function isConnected() {
+  return linkStatus === 'connected';
+}
+
+// The present-stop message: a `present` naming no Scene, which the store nulls
+// presentedSceneId on (store.js), blanking the Viewer. Idempotent — the store no-ops
+// a `present` that doesn't change state — so re-asserting it is always safe.
+function sendPresentStop() {
+  sync.send({ type: 'present', sceneId: null });
+}
+
+// Issue the present-stop that blanks the Viewer and start tracking it. presentedSceneId
+// is server state, so this is a real sync message. Because the send is best-effort (it
+// drops while the DM socket is down and can be lost in a hiccup), we also record a
+// pendingPresentStop keyed by the stale Scene id, re-asserted on each snapshot /
+// reconnect until the server stops reporting it (reassertPendingPresentStop).
+function stopPresent(staleSceneId) {
+  pendingPresentStop = { staleSceneId };
+  sendPresentStop();
+}
+
+// Re-assert or clear the pending present-stop against the current server state
+// (ADR-0018 §3.8). While the server still reports the stale Scene presented, re-send
+// the stop (idempotent: the store no-ops a `present` that doesn't change state). The
+// moment the Presented Scene is no longer the stale one — cleared, OR another window
+// presented something else (pendingStopApplies keys on `!==`, never only on null) —
+// the pending stop has done its job and is dropped. Deliberately single-window: we
+// never chase a foreign window's fresh presentation.
+function reassertPendingPresentStop() {
+  if (!pendingPresentStop) return;
+  const applies = pendingStopApplies({
+    presentedSceneId: state.presentedSceneId,
+    staleSceneId: pendingPresentStop.staleSceneId,
+  });
+  if (!applies) {
+    pendingPresentStop = null;
+    return;
+  }
+  if (isConnected()) sendPresentStop();
+}
+
+// The single primitive every Campaign-open / Close path routes through (ADR-0018):
+// a switch to another Campaign, opening a foreign Scene, and Close (activateCampaign
+// (null)). It performs the same view-local teardown the Scene-switch path does,
+// sets the live active/editing fields, resets/restores the view, and canonicalizes
+// the hash so it always mirrors active state.
+//
+// The invariant: the Presented Scene always belongs to the Active Campaign, so a
+// leave that would strand a presentation from the Campaign being left must stop it
+// and blank the Viewer (presentStopForLeave). Because that stop is a real send that
+// drops silently while the DM socket is down — and the Viewer can stay connected
+// meanwhile, so a local blank without a delivered stop would desync players — a
+// Viewer-blanking leave is BLOCKED while disconnected (ADR-0018 §3.8): the switch/
+// Close is refused with a brief transient status and no active-state change.
+function activateCampaign(nextCampaignId, targetSceneId = firstSceneOfCampaign(nextCampaignId)) {
+  const staleSceneId = presentStopForLeave({
+    campaigns: state.campaigns,
+    leavingCampaignId: activeCampaignId,
+    presentedSceneId: state.presentedSceneId,
+  });
+  if (staleSceneId) {
+    if (!isConnected()) {
+      // Can't deliver the stop → don't finalize the leave (no local blank without a
+      // delivered stop). The disconnect banner is already up; add a brief notice and
+      // restore the hash the aborted navigation may have moved ahead of active state.
+      startProgress("Can't switch campaigns while reconnecting").note();
+      canonicalizeHash();
+      return false;
+    }
+    const leaving = activeCampaign(); // captured before the fields change below
+    stopPresent(staleSceneId);
+    // Observability (ADR-0018): a transient status + dev diagnostic, no confirm modal.
+    startProgress(`Viewer blanked — switched away from ${leaving?.name ?? 'campaign'}`).note();
+    console.debug('[active-campaign] leave stopped Present', {
+      leftCampaignId: activeCampaignId,
+      staleSceneId,
+    });
+  }
+  commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
+  commitTokenLabel(true); // and an open Token label edit belongs to its Scene
+  clearSelection();
+  activeTool = 'select'; // land on the neutral Select tool
+  drawPass = null; // a drawing pass belongs to the Scene it was drawn on
+  cancelGestures(); // no half-drawn gesture bleeds across the switch
+  activeCampaignId = nextCampaignId;
+  editingSceneId = targetSceneId;
   resetView();
-  restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  restoreViewState(); // remembered chrome for the newly-opened Scene (or defaults)
+  onEditedSceneChanged();
+  canonicalizeHash();
+  rememberActive(); // persist the switch/Close so relaunch resumes it (ADR-0018 §4)
+  render(); // render's reconcileEditing constrains a foreign target to the Campaign
+  return true;
+}
+
+// Activate a freshly created/imported Campaign, race-free against the state
+// broadcast (ADR-0018 §3.9). The broadcast that carries the new Campaign can arrive
+// before OR after the create/import response, and activating an id the library
+// doesn't yet hold would be bounced to Landing by reconcileActive. So check-then-pend:
+// activate now if the id is already present; else stash it and let the snapshot that
+// first includes it activate it (resolvePendingActivation). Reuses activateCampaign,
+// so a fresh Campaign inherits the leave-stops-Present invariant for free — if a Scene
+// was On Air, the Viewer blanks.
+function activateOnceAvailable(targetCampaignId) {
+  const { activateNow, pendingActivationCampaignId: pending } = activationForTarget({
+    campaigns: state.campaigns,
+    targetCampaignId,
+  });
+  // A blocked activation (Viewer-blanking leave while disconnected) re-pends so a
+  // later snapshot / reconnect retries — the same rule resolvePendingActivation uses.
+  if (activateNow) {
+    if (activateCampaign(targetCampaignId) === false) pendingActivationCampaignId = targetCampaignId;
+  } else {
+    pendingActivationCampaignId = pending;
+  }
+}
+
+// Resolve a pending create/import activation against the current snapshot (§3.9). Run
+// on each state frame: once the pended Campaign appears in the library, activate it —
+// exactly once, since the pending id is cleared before we activate (and only kept if
+// the activation is blocked while disconnected, so a reconnect snapshot can retry).
+function resolvePendingActivation() {
+  if (!pendingActivationCampaignId) return;
+  const { activateNow } = activationForTarget({
+    campaigns: state.campaigns,
+    targetCampaignId: pendingActivationCampaignId,
+  });
+  if (!activateNow) return;
+  const target = pendingActivationCampaignId;
+  pendingActivationCampaignId = null;
+  // A blocked activation (Viewer-blanking leave while disconnected) re-pends so a
+  // later snapshot / reconnect retries; a within-window activation always succeeds.
+  if (activateCampaign(target) === false) pendingActivationCampaignId = target;
 }
 
 // Open a Scene for editing in the DM View (view-local; sends nothing). Presenting
-// it is a separate, explicit action.
+// it is a separate, explicit action. A Scene in *another* Campaign switches the
+// Active Campaign through activateCampaign; a Scene within the Active Campaign is a
+// plain in-Campaign switch (never touches the Active Campaign, pushes history).
 function openForEditing(sceneId) {
   if (editingSceneId === sceneId) return;
+  const found = findScene(sceneId);
+  if (found && found.campaign.id !== activeCampaignId) {
+    activateCampaign(found.campaign.id, sceneId);
+    return;
+  }
   commitTextEdit(); // an open inline Text edit belongs to the Scene it was typed on
   commitTokenLabel(true); // and an open Token label edit belongs to its Scene
   drawPass = null; // a drawing pass belongs to the Scene it was drawn on
@@ -768,8 +1709,9 @@ function openForEditing(sceneId) {
   activeTool = 'select'; // opening a Scene lands on the neutral Select tool
   resetView();
   restoreViewState(); // remembered chrome for the newly-opened Scene (ticket 08)
+  onEditedSceneChanged();
+  rememberActive(); // remember the last-open Scene so relaunch resumes it (ADR-0018 §4)
   // Push a history entry so back/forward walk the DM's scene-switch history.
-  const found = findScene(sceneId);
   if (found) {
     history.pushState({ sceneId }, '', formatHash(found.campaign.id, sceneId));
   }
@@ -780,6 +1722,157 @@ function openForEditing(sceneId) {
 // composes the URL from ids it already holds (it never touches disk).
 function bgUrl(campaignId, sceneId, file) {
   return `/assets/${campaignId}/${sceneId}/${encodeURIComponent(file)}`;
+}
+
+// The URL of one background Tile (ADR-0017), served from its nested Pyramid path
+// by the hardened multi-segment /assets resolver (issue #81).
+function tileUrl(campaignId, sceneId, baseId, level, col, row) {
+  return `/assets/${campaignId}/${sceneId}/tiles/${encodeURIComponent(baseId)}/${level}/${col}_${row}.webp`;
+}
+
+// The URL of a background's thumbnail Tile (ADR-0017, issue #86): the coarsest
+// Pyramid Level's single Tile, so a Scene's library-row and header thumbnails
+// preview the background without ever decoding the whole original. Returns null
+// for a background with no Pyramid yet (a legacy Scene not yet opened to edit), so
+// the caller renders an empty placeholder rather than fall back to the original.
+function bgThumbUrl(campaignId, sceneId, background) {
+  const tile = backgroundThumbnailTile(background);
+  if (!tile) return null;
+  return tileUrl(campaignId, sceneId, background.tiles.baseId, tile.level, tile.col, tile.row);
+}
+
+// The empty Tile layer for the background: a Scene-Space SVG (identical framing
+// to the grid and Overlay layers, so Scene-Space coordinates stay exact for
+// free) with three stacked groups, painted bottom-to-top:
+//   - base:     the single coarsest Tile (whole map in one small image), ALWAYS
+//               present — once decoded it never swaps, so a Level change can never
+//               flash the background blank (ADR-0017 flicker fix);
+//   - fallback: the `L+1` Level, a sharper-than-base cover under the detail;
+//   - detail:   the display-matched Level on top.
+// All three are filled and re-culled by cullBackgroundTiles(); the whole-image
+// <img> path is gone (ADR-0017). A pre-tiling background (no descriptor yet)
+// renders an empty layer rather than decoding the whole map.
+function backgroundTileLayer(scene) {
+  const bg = scene.background;
+  // `width`/`height` are the native pixel size: as an in-flow replaced element the
+  // SVG carries the Scene's intrinsic aspect, so the content-sized `.scene-canvas`
+  // fits to it exactly the way the old whole-image <img> did (the absolute Object/
+  // grid/fog layers then overlay it). The viewBox is Scene Space, so the culled
+  // <image> Tiles land at their Scene-Space render rects.
+  return `
+    <svg class="tiles-layer" data-tiles width="${bg.w}" height="${bg.h}" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none" aria-hidden="true">
+      <g data-tiles-base></g>
+      <g data-tiles-fallback></g>
+      <g data-tiles-detail></g>
+    </svg>`;
+}
+
+// The visible region of the Scene, in Scene Space, right now: intersect the stage
+// viewport with the (pan/zoom-transformed) canvas and invert that back through the
+// canvas's on-screen mapping. Returns null when the map is fully off-screen (or
+// the canvas has no size yet) — nothing to decode. This is what bounds decode to
+// roughly one viewport at any zoom.
+function visibleSceneRect(bg) {
+  const cr = canvasRect();
+  if (!cr || cr.width === 0 || cr.height === 0) return null;
+  const s = stageEl.getBoundingClientRect();
+  const left = Math.max(s.left, cr.left);
+  const right = Math.min(s.right, cr.right);
+  const top = Math.max(s.top, cr.top);
+  const bottom = Math.min(s.bottom, cr.bottom);
+  if (right <= left || bottom <= top) return null;
+  const x0 = ((left - cr.left) / cr.width) * bg.w;
+  const x1 = ((right - cr.left) / cr.width) * bg.w;
+  const y0 = ((top - cr.top) / cr.height) * bg.h;
+  const y1 = ((bottom - cr.top) / cr.height) * bg.h;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+// Reconcile one Tile group's DOM against the wanted set, keyed by level/col/row:
+// drop the Tiles that scrolled out and append the ones that scrolled in, leaving
+// the Tiles that stayed untouched — so an already-decoded Tile is never reloaded
+// and a pan doesn't flicker.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function reconcileTiles(group, wanted, campaignId, sceneId, baseId) {
+  if (!group) return;
+  const wantKeys = new Set(wanted.map((t) => `${t.level}/${t.col}/${t.row}`));
+  for (const node of Array.from(group.children)) {
+    if (!wantKeys.has(node.dataset.tileKey)) node.remove();
+  }
+  const present = new Set(Array.from(group.children).map((n) => n.dataset.tileKey));
+  for (const t of wanted) {
+    const key = `${t.level}/${t.col}/${t.row}`;
+    if (present.has(key)) continue;
+    const img = document.createElementNS(SVG_NS, 'image');
+    img.setAttribute('x', t.rect.x);
+    img.setAttribute('y', t.rect.y);
+    img.setAttribute('width', t.rect.w);
+    img.setAttribute('height', t.rect.h);
+    img.setAttribute('preserveAspectRatio', 'none');
+    img.setAttribute('href', tileUrl(campaignId, sceneId, baseId, t.level, t.col, t.row));
+    img.dataset.tileKey = key;
+    group.appendChild(img);
+  }
+}
+
+// Cull the background Tile layer to what the current pan/zoom actually shows:
+// pick the display-matched Pyramid Level, insert only the Tiles intersecting the
+// viewport at that Level, and paint the coarser `L+1` Level underneath (also
+// culled) as a gap-filler. Runs on every view change (applyView / zoomAt), which
+// the pan/wheel path funnels through one rAF flush — so re-culling is throttled to
+// animation frames. Cheap and idempotent: a no-op when nothing scrolled in or out.
+function cullBackgroundTiles() {
+  const editing = editingScene();
+  const scene = editing?.scene;
+  const bg = scene?.background;
+  const svg = stageEl.querySelector('[data-tiles]');
+  if (!svg) return;
+  const baseGroup = svg.querySelector('[data-tiles-base]');
+  const fallbackGroup = svg.querySelector('[data-tiles-fallback]');
+  const detailGroup = svg.querySelector('[data-tiles-detail]');
+  if (!bg?.tiles) {
+    reconcileTiles(baseGroup, [], '', '', '');
+    reconcileTiles(fallbackGroup, [], '', '', '');
+    reconcileTiles(detailGroup, [], '', '', '');
+    return;
+  }
+  const campaignId = editing.campaign.id;
+  const native = { w: bg.w, h: bg.h };
+  const rect = visibleSceneRect(bg);
+  if (!rect) {
+    reconcileTiles(baseGroup, [], campaignId, scene.id, bg.tiles.baseId);
+    reconcileTiles(fallbackGroup, [], campaignId, scene.id, bg.tiles.baseId);
+    reconcileTiles(detailGroup, [], campaignId, scene.id, bg.tiles.baseId);
+    return;
+  }
+  const maxLevel = levelCount(native) - 1;
+  const cr = canvasRect();
+  const dpr = window.devicePixelRatio || 1;
+  // Device pixels per Scene-Space pixel, per axis — what selectLevel matches so it
+  // decodes roughly one screen of pixels without looking soft.
+  const xDensity = cr ? (cr.width / bg.w) * dpr : 1;
+  const yDensity = cr ? (cr.height / bg.h) * dpr : 1;
+  // Hysteresis on the detail Level, remembering the Level chosen last frame on the
+  // SVG itself (so it resets naturally when the stage rebuilds for a new Scene).
+  // A slow zoom parked on a Level boundary must not flip every frame — each flip
+  // swaps the whole detail set and is exactly the flicker we're killing.
+  const prevLevel = svg.dataset.level === undefined ? null : Number.parseInt(svg.dataset.level, 10);
+  const level = selectLevelSticky(native, xDensity, yDensity, Number.isNaN(prevLevel) ? null : prevLevel);
+  svg.dataset.level = String(level);
+  const fallbackLevel = Math.min(level + 1, maxLevel);
+  // The always-on coarse base: the single coarsest Tile covers the whole map, so
+  // even mid-swap (detail + fallback both changing Level) there is never a blank
+  // frame. It's keyed on maxLevel and so is never removed by a Level change —
+  // decoded once, it stays put underneath everything.
+  const base = [{ level: maxLevel, col: 0, row: 0, rect: tileRenderRect(native, maxLevel, 0, 0) }];
+  const detail = tilesInRect(native, level, rect).map((t) => ({ ...t, level }));
+  const fallback =
+    fallbackLevel !== level
+      ? tilesInRect(native, fallbackLevel, rect).map((t) => ({ ...t, level: fallbackLevel }))
+      : [];
+  reconcileTiles(baseGroup, base, campaignId, scene.id, bg.tiles.baseId);
+  reconcileTiles(fallbackGroup, fallback, campaignId, scene.id, bg.tiles.baseId);
+  reconcileTiles(detailGroup, detail, campaignId, scene.id, bg.tiles.baseId);
 }
 
 // Camera zoom as a percentage: 100% is the widest 16:9 the Scene allows (fully
@@ -872,16 +1965,53 @@ function cameraSelectionBody(scene) {
 
 // --- rendering -------------------------------------------------------------
 
+// Full-render phases, in order. render() calls them all; the perf harness below
+// times them individually. Each is zero-arg and reads module state directly.
+const RENDER_PHASES = [
+  ['reconcileEditing', reconcileEditing],
+  ['pruneSelection', pruneSelection],
+  ['syncPingScene', syncPingScene],
+  ['renderPresentStatus', renderPresentStatus],
+  ['renderToolbar', renderToolbar],
+  ['renderGoLiveSpark', renderGoLiveSpark],
+  ['renderStage', renderStage],
+  ['renderInspector', renderInspector],
+  ['renderLibrary', renderLibrary],
+  ['renderStatusbar', renderStatusbar],
+];
+
+// Opt-in render profiling. Turn on from the DevTools console with
+//   localStorage.setItem('ef:perf', '1')   (then reload), or  window.__efPerf = true
+// and every render logs a per-phase breakdown so the "almost unusable" lag can be
+// traced to the phase that actually dominates. Off by default — zero overhead.
+function renderPerfOn() {
+  if (window.__efPerf) return true;
+  try {
+    return localStorage.getItem('ef:perf') === '1';
+  } catch {
+    return false;
+  }
+}
+
 function render() {
-  reconcileEditing();
-  pruneSelection();
-  syncPingScene();
-  renderPresentStatus();
-  renderToolbar();
-  renderStage();
-  renderInspector();
-  renderLibrary();
-  renderStatusbar();
+  if (!renderPerfOn()) {
+    for (const [, fn] of RENDER_PHASES) fn();
+    return;
+  }
+  const t0 = performance.now();
+  const breakdown = [];
+  for (const [name, fn] of RENDER_PHASES) {
+    const s = performance.now();
+    fn();
+    breakdown.push([name, +(performance.now() - s).toFixed(2)]);
+  }
+  const total = +(performance.now() - t0).toFixed(2);
+  const top = breakdown
+    .filter(([, ms]) => ms >= 0.5)
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, ms]) => `${name} ${ms}ms`)
+    .join(', ');
+  console.log(`[render ${total}ms] ${top}`);
 }
 
 // Pings belong to the Scene they were dropped on. When the presented Scene
@@ -985,6 +2115,14 @@ function objectStackLayers(scene, campaign) {
         if (o.visible === false && !reachable) return '';
         return measurementLayerSvg(grid, scene.background, o);
       }
+      if (o.type === 'effect') {
+        // Live z-order (ADR-0019): each Effect is its own painted canvas at its
+        // stack slot, so the DM can drag it above or below Fog and other
+        // Objects. Hidden vanishes from the map but keeps a findable ghost while
+        // Select or the Effect tool is open (the Text/Drawing ghost rule).
+        if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
+        return effectLayerHtml(o);
+      }
       return '';
   };
   const { lit, unlit, aboveFog } = partitionForLighting(renderObjects(scene));
@@ -993,6 +2131,161 @@ function objectStackLayers(scene, campaign) {
     : '<canvas class="light-layer" data-light aria-hidden="true"></canvas>';
   const fogCanvas = scene.fog ? '<canvas class="fog-layer" data-fog aria-hidden="true"></canvas>' : '';
   return [...lit.map(layer), lightCanvas, ...unlit.map(layer), fogCanvas, ...aboveFog.map(layer)].join('');
+}
+
+// One Effect Region's painted layer: a Scene-Space-stretched <canvas> at the
+// Effect's own stack slot (ADR-0019), painted by paintDmEffects after the stage
+// settles. A DM-only Effect goes semi-opaque on the DM View (the overlay
+// is-dm-only signal) and never reaches the Viewer; a Hidden one keeps a faded
+// ghost while its tool is open. The glow renders at true strength above the
+// lighting multiply — the DM sees exactly what players see.
+function effectLayerHtml(o) {
+  const cls = [
+    'effect-layer',
+    o.visible === false ? 'is-hidden' : '',
+    o.shared ? '' : 'is-dm-only',
+    selection.has(o.id) ? 'is-selected' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return `<canvas class="${cls}" data-effect="${o.id}" aria-hidden="true"></canvas>`;
+}
+
+// Every Effect Region's edit chrome, one HTML layer above the stack — the
+// invisible hit surface (the region's bounds box) that picks and moves the
+// region (the glow itself is DM-visible content, not a grabbable target), plus,
+// for a selected single region, its shape's edit grips: a circle gets a rim
+// resize grip; a rect gets the Overlay resize handles and a rotate arm on a
+// CSS-rotated frame (#101); a polygon has none — it is movable, not resizable
+// (its geometry is the traced chain, #100). Grips only under Select or the
+// Effect tool, never on a locked one (the Light-ring rule). Armed by CSS only
+// under those tools; a hidden Effect keeps a findable hit area while its tool is
+// open, matching its ghost.
+const RECT_HANDLES = ['nw', 'ne', 'sw', 'se', 'e', 'w', 'n', 's'];
+function effectChromeLayer(scene) {
+  const bg = scene.background;
+  const single = singleSelected();
+  const pct = (v, size) => (v / size) * 100;
+  const items = sceneEffects(scene)
+    .map((o) => {
+      if (o.visible === false && !(isSelectTool() || isEffectTool())) return '';
+      const selected = selection.has(o.id);
+      const editable = selected && single?.id === o.id && !o.locked;
+      // A rect's hit surface is its own (possibly spun) frame — the unrotated box
+      // CSS-rotated about its centre, mirroring an Overlay's edit frame — so the
+      // grabbable area tracks the visible rotated region, and its resize handles
+      // and rotate arm live inside the frame and turn with it.
+      if (o.shape.type === 'rect') {
+        const s = o.shape;
+        const cls = [
+          'effect-hit',
+          'is-rect',
+          selected ? 'is-selected' : '',
+          o.locked ? 'is-locked' : '',
+          o.visible === false ? 'is-hidden' : '',
+          o.shared ? '' : 'is-dm-only',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const spin = s.rotation ? `;transform:rotate(${s.rotation}deg)` : '';
+        const handles = editable
+          ? RECT_HANDLES.map((h) => `<span class="handle ${h}" data-effect-handle="${h}"></span>`).join('') +
+            // The rotate arm reuses the Overlay/selection rotate-arm chrome verbatim
+            // (its stem + round grabber), living inside the spun frame so it turns
+            // with the rect; only its data hook differs (ADR-0019).
+            `<div class="rotate-arm"><span class="rotate-stem"></span>
+               <span class="handle--rotate" data-effect-rotate title="Drag to rotate — hold Shift to snap to 45°"></span></div>`
+          : '';
+        return `<div class="${cls}" data-effect-hit="${o.id}"
+            style="left:${pct(s.x, bg.w)}%;top:${pct(s.y, bg.h)}%;width:${pct(s.w, bg.w)}%;height:${pct(s.h, bg.h)}%${spin}">${handles}</div>`;
+      }
+      const b = effectBounds(o);
+      const cls = [
+        'effect-hit',
+        o.shape.type === 'polygon' ? 'is-poly' : '', // a rectangular bounds hit, not a circle's disc
+        selected ? 'is-selected' : '',
+        o.locked ? 'is-locked' : '',
+        o.visible === false ? 'is-hidden' : '',
+        o.shared ? '' : 'is-dm-only',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const hit = `<div class="${cls}" data-effect-hit="${o.id}"
+          style="left:${pct(b.x, bg.w)}%;top:${pct(b.y, bg.h)}%;width:${pct(b.w, bg.w)}%;height:${pct(b.h, bg.h)}%"></div>`;
+      // Only a circle carries a rim resize grip; a polygon reshapes by re-tracing.
+      const grip =
+        o.shape.type === 'circle' && editable
+          ? `<span class="handle effect-radius-grip" data-effect-grip="${o.id}"
+              style="left:${pct(o.shape.x + o.shape.r, bg.w)}%;top:${pct(o.shape.y, bg.h)}%"></span>`
+          : '';
+      return hit + grip;
+    })
+    .join('');
+  return items ? `<div class="effect-chrome" data-effect-chrome>${items}</div>` : '';
+}
+
+// The in-progress circle Effect placement, previewed on its own canvas until the
+// release commits it (object/add). Present only while the circle Effect variant
+// is open, so there is always a surface to paint the centre→radius drag into —
+// the measurePreviewLayer idiom, painting the real feathered glow so the DM sees
+// exactly what they're drawing. The polygon variant traces instead (its preview
+// is effectTracePreviewLayer).
+function effectPreviewLayer(scene) {
+  if (!isEffectTool() || isEffectPolygonTool()) return '';
+  return `<canvas class="effect-layer effect-preview" data-effect-preview aria-hidden="true"></canvas>`;
+}
+
+// The in-progress polygon Effect trace (#100): the placed chain as a translucent
+// draft fill in the tool's colour, a rubber band to the cursor, a dot per placed
+// vertex (the start dot larger — it is the close-the-region target), rebuilt
+// from effectTrace/effectTraceHover here so an echo's re-render mid-trace
+// repaints it whole (the wallPreviewLayer idiom). Only present under the polygon
+// variant.
+function effectTracePreviewLayer(scene) {
+  if (!isEffectPolygonTool()) return '';
+  return `<div class="effect-trace-preview" data-effect-trace aria-hidden="true">${effectTraceContent(scene.background)}</div>`;
+}
+
+function effectTraceContent(bg) {
+  const d = effectTrace;
+  if (!d) return '';
+  const h = effectTraceHover;
+  const color = normalizeEffect(effectTool).color;
+  // The live outline: the placed vertices plus the point under the cursor (the
+  // start itself when the hover is snapped to close). The draft fill previews the
+  // region the trace will enclose without the cost of the feather mask.
+  const live = h ? [...d.points, h.closing ? d.points[0] : h.p] : d.points;
+  const coords = live.map((p) => `${p.x},${p.y}`).join(' ');
+  const fill = live.length >= 3 ? `<polygon class="effect-draft-fill" points="${coords}" style="fill:${color}" />` : '';
+  const line = live.length >= 2 ? `<polyline class="effect-draft-line" points="${coords}" />` : '';
+  const dots = d.points
+    .map(
+      (p, i) =>
+        `<span class="effect-draft-vertex${i === 0 ? ' is-start' : ''}" style="left:${(p.x / bg.w) * 100}%;top:${(p.y / bg.h) * 100}%"></span>`,
+    )
+    .join('');
+  return `<svg class="effect-draft" viewBox="0 0 ${bg.w} ${bg.h}" preserveAspectRatio="none">${fill}${line}</svg>${dots}`;
+}
+
+// Repaint just the polygon-trace preview in place, mid-trace — no stage rebuild
+// (the paintWallPreview idiom).
+function paintEffectTracePreview() {
+  const layer = stageEl.querySelector('[data-effect-trace]');
+  const bg = editingScene()?.scene.background;
+  if (layer && bg) layer.innerHTML = effectTraceContent(bg);
+}
+
+// Paint every Effect Region's canvas after the stage settles — the arcane
+// shimmer per region (ADR-0019), at the shared local clock `t` (null paints the
+// still field: the first frame, and the reduced-motion fallback). Synchronous,
+// like the lighting buffer: pure canvas, no files to load. The animation loop
+// (dmEffectTick) re-drives these every frame while any region animates.
+function paintDmEffects(scene, t = null) {
+  const effects = sceneEffects(scene);
+  for (const canvas of stageEl.querySelectorAll('[data-effect]')) {
+    const o = effects.find((e) => e.id === canvas.dataset.effect);
+    if (o) paintEffect(canvas, { effect: o, background: scene.background, onViewer: false, t });
+  }
 }
 
 // One Text's layer contents: the shared SVG markup tagged with the selection /
@@ -1237,10 +2530,20 @@ function wallPreviewContent(bg) {
   let path = '';
   let dots = '';
   if (d) {
-    // The rubber band runs to the resolved cursor point — when the hover snaps
-    // to the chain's own start, the band IS the closing run.
-    const pts = h ? [...d.points, h.p] : d.points;
-    if (pts.length > 1) path = `<path d="M ${pts.map((p) => `${p.x} ${p.y}`).join(' L ')}" />`;
+    // Each placed segment paints in its own type — walls in the wall hue, doors
+    // in door amber (the `is-door` class) — so an interleaved trace reads
+    // honestly as you lay it down (ticket 96). The live rubber band to the
+    // cursor takes the current mode; when the hover snaps to the chain's own
+    // start, that band IS the closing run.
+    const segs = [];
+    for (let i = 1; i < d.points.length; i++) {
+      segs.push({ a: d.points[i - 1], b: d.points[i], door: d.segTypes[i - 1] === 'door' });
+    }
+    if (h) segs.push({ a: d.points.at(-1), b: h.p, door: d.mode === 'door' });
+    path = segs
+      .filter((s) => s.a && s.b)
+      .map((s) => `<path class="${s.door ? 'is-door' : ''}" d="M ${s.a.x} ${s.a.y} L ${s.b.x} ${s.b.y}" />`)
+      .join('');
     dots = d.points
       .map(
         (p, i) =>
@@ -1422,13 +2725,17 @@ function selectionLayer(scene) {
   // same ruling (and rotationPivot would read an origin it doesn't have).
   // A Token is a point like a Light — chip ring for chrome, no arm (and the
   // same origin trap in rotationPivot).
+  // An Effect Region (a circle here — ADR-0019) never rotates either: its
+  // chrome is the rim ring/grip like a Light, and rotationPivot would read the
+  // origin it doesn't have. The rect shape (#101) brings its own rotate handle.
   const arm =
     single &&
     !single.locked &&
     single.type !== 'light' &&
     single.type !== 'wall' &&
     single.type !== 'door' &&
-    single.type !== 'token'
+    single.type !== 'token' &&
+    single.type !== 'effect'
       ? rotationArm(single, bg)
       : '';
   if (!outline && !arm) return '';
@@ -1532,7 +2839,7 @@ function renderPresentStatus() {
 function pointerGestureInFlight() {
   return Boolean(
     camDrag || objDrag || fogDrag || measureDrag || measureMove || panDrag || marquee ||
-    rotDrag || textDrag || drawDrag || lightDrag || wallEdit || tokenDrag,
+    rotDrag || textDrag || drawDrag || lightDrag || effectPlace || effectDrag || wallEdit || tokenDrag,
   );
 }
 
@@ -1545,23 +2852,34 @@ function renderStage() {
 
   const editing = editingScene();
   if (!editing) {
-    stageEl.innerHTML = `
-      <div class="stage-card stage-card--empty">
-        <h1 class="stage-title">No Scene selected</h1>
-        <p class="hint">Create a Campaign and a Scene in the library, then pick one
-          to edit it. When it's ready, put it on air to send it to the Viewer.</p>
-      </div>`;
+    // Landing (no Campaign open, ADR-0018): the whole main panel becomes the home
+    // surface — welcome, the core loop for first-timers, New / Import, and Recent
+    // campaigns. The sidebar is hidden in this state (renderLibrary), so home is the
+    // only thing on screen.
+    if (!activeCampaign()) {
+      renderHome();
+      return;
+    }
+    // A Campaign is open but no Scene is on the stage: invite the next step in the
+    // Campaign's own terms — create its first Scene, or pick one that already exists.
+    delete stageEl.dataset.home;
+    stageEl.innerHTML = renderCampaignEmpty(activeCampaign());
     return;
   }
+  delete stageEl.dataset.home;
 
   const { scene, campaign } = editing;
   if (scene.background) {
+    // A legacy Scene opened for editing has a background but no Tile Pyramid yet;
+    // kick off its server-side generation (ADR-0017). Idempotent and guarded, so
+    // it fires once per open, not per render, and never while merely presenting.
+    ensureSceneTiles(scene.id);
     // The whole Scene shows on the DM View at the Scene's own aspect; over it the
     // DM frames a 16:9 Camera rectangle — drag its body to pan, its handles to
     // zoom. The frame is positioned as a percentage of Scene Space so it tracks
     // the map at any display size (spec, stories 24-27). Drop a new image (or use
     // Replace, in the inspector) to swap the background.
-    const { file, w, h } = scene.background;
+    const { w, h } = scene.background;
     const cam = scene.camera ?? defaultCamera(scene.background);
     const editingOverlays = isSelectTool();
     const paintingFog = isFogTool();
@@ -1570,6 +2888,7 @@ function renderStage() {
     const placingText = isTextTool();
     const freehandDrawing = isDrawTool();
     const placingLight = isLightTool();
+    const placingEffect = isEffectTool();
     const tracingWall = isWallTool();
     const placingDoor = isDoorTool();
     const placingToken = isTokenTool();
@@ -1581,11 +2900,13 @@ function renderStage() {
     // brush cursor ring tracks the pointer over the map (ticket criterion 7).
     stageEl.innerHTML = `
       <div class="stage-scene">
-        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
-          <img class="stage-bg" src="${bgUrl(campaign.id, scene.id, file)}" alt="Background for ${esc(scene.name)}" draggable="false" />
+        <div class="scene-canvas${editingOverlays ? ' is-overlay-edit' : ''}${activeTool === 'select' ? ' is-select' : ''}${paintingFog ? ' is-fog-edit' : ''}${drawingMeasure ? ' is-measure-edit' : ''}${dropping ? ' is-ping-edit' : ''}${placingText ? ' is-text-edit' : ''}${freehandDrawing ? ' is-draw-edit' : ''}${placingLight ? ' is-light-edit' : ''}${placingEffect ? ' is-effect-edit' : ''}${isEffectPolygonTool() ? ' is-effect-trace' : ''}${tracingWall ? ' is-wall-edit' : ''}${placingDoor ? ' is-door-edit' : ''}${placingToken ? ' is-token-edit' : ''}${fogDisplay ? '' : ' is-fog-off'}${lightingApplied() ? '' : ' is-lighting-off'}${wallLinesShown() ? '' : ' no-wall-lines'}" data-canvas style="aspect-ratio:${w} / ${h}">
+          ${backgroundTileLayer(scene)}
           ${gridLayer(scene.grid, scene.background)}
           ${objectStackLayers(scene, campaign)}
           ${measurePreviewLayer(scene.background)}
+          ${effectPreviewLayer(scene)}
+          ${effectTracePreviewLayer(scene)}
           ${drawPreviewLayer(scene.background)}
           ${pingLayer(scene.background)}
           ${cameraFrame(cam, scene.background)}
@@ -1595,6 +2916,7 @@ function renderStage() {
           ${doorMarkerLayer(scene)}
           ${tokenChipLayer(scene)}
           ${lightMarkerLayer(scene)}
+          ${effectChromeLayer(scene)}
           ${editingOverlays ? overlayEditLayer(scene) : ''}
           ${editingOverlays ? textEditLayer(scene) : ''}
           ${editingOverlays ? drawingEditLayer(scene) : ''}
@@ -1607,56 +2929,160 @@ function renderStage() {
     if (scene.fog) ensureDmFog(scene, campaign);
     paintDmLight(scene);
     ensureDmLightLoop();
+    paintDmEffects(scene);
+    ensureDmEffectLoop();
   } else {
     // No background yet: the stage is the drop target for adding one.
     stageEl.innerHTML = `
       <div class="stage-drop" data-action="pick-bg" role="button" tabindex="0">
-        <h1 class="stage-title">Add a background</h1>
+        <h2 class="stage-title">Add a background</h2>
         <p class="hint">Drag an image here, or click to choose a file. Its pixel
           size sets this Scene's Scene Space.</p>
       </div>`;
   }
 }
 
+// The sidebar shows only the Active Campaign (ADR-0018); every other Campaign is
+// reached through the app menu / the home Recent list, never a sidebar switcher.
+// With no Active Campaign (null → Landing) the sidebar is hidden entirely and the
+// home surface (renderStage → renderHome) carries New / Import / Recent instead —
+// so a blank app is one focused panel, not a near-empty rail beside a muted stage.
 function renderLibrary() {
-  if (state.campaigns.length === 0) {
-    libraryEl.innerHTML = `<p class="empty">No campaigns yet. Use <b>+</b> above to create one.</p>`;
+  const active = activeCampaign();
+  document.querySelector('.app')?.classList.toggle('is-landing', !active);
+  // The open Campaign's name is the window/tab title (the sidebar no longer shows
+  // it) so the DM always knows what's open; Landing falls back to the app name.
+  document.title = active ? `${active.name} — EmberForge Lite` : 'EmberForge Lite — DM View';
+  renderCampaignBridge(active);
+  if (!active) {
+    libraryEl.innerHTML = '';
     return;
   }
-
-  libraryEl.innerHTML = state.campaigns.map(renderCampaign).join('');
+  libraryEl.innerHTML = renderCampaign(active);
   wireDragAndDrop();
 }
 
+// The home surface (Landing, ADR-0018): the neutral state with no Campaign open,
+// rendered in the main panel with the sidebar hidden. First-timers get the core
+// loop spelled out; returning DMs get their Recent campaigns to reopen. New /
+// Import reuse the header actions via the menu-bridge idiom (ADR-0016); Open
+// reactivates a Campaign. The rebuild is skipped when the campaign list is
+// unchanged, so unrelated state echoes never replay the entrance or steal focus.
+function renderHome() {
+  const campaigns = [...state.campaigns].sort((a, b) => a.name.localeCompare(b.name));
+  const sig = campaigns.map((c) => `${c.id}:${c.name}:${c.scenes.length}`).join('|');
+  if (stageEl.querySelector('.home') && stageEl.dataset.home === sig) return;
+  stageEl.dataset.home = sig;
+
+  const firstRun = campaigns.length === 0;
+  // The core loop is a real sequence — Campaign → Scene+map → on air — so numbering
+  // it is earned, not decoration. Shown only first-run; returning DMs already know it.
+  const steps = firstRun
+    ? `<ol class="home-steps">
+         <li>
+           <span class="home-step-n">1</span>
+           <span class="home-step-t"><b>Create a campaign</b>Your scenes and maps live together in one place.</span>
+         </li>
+         <li>
+           <span class="home-step-n">2</span>
+           <span class="home-step-t"><b>Build a scene</b>Drop in a map, then add a grid, fog, and lighting.</span>
+         </li>
+         <li>
+           <span class="home-step-n">3</span>
+           <span class="home-step-t"><b>Put it on air</b>Open the Viewer on your TV — players see just your camera frame.</span>
+         </li>
+       </ol>`
+    : '';
+
+  const recent = campaigns.length
+    ? `<section class="home-recent">
+         <h2 class="home-subhead">Recent campaigns</h2>
+         <ul class="home-recent-list" role="list">
+           ${campaigns
+             .map((c) => {
+               const n = c.scenes.length;
+               return `<li>
+             <button type="button" class="home-recent-item" data-action="open-campaign" data-id="${c.id}">
+               <span class="home-recent-name">${esc(c.name)}</span>
+               <span class="home-recent-count">${n} ${n === 1 ? 'scene' : 'scenes'}</span>
+               <span class="home-recent-go" aria-hidden="true">›</span>
+             </button>
+           </li>`;
+             })
+             .join('')}
+         </ul>
+       </section>`
+    : '';
+
+  stageEl.innerHTML = `
+    <div class="home">
+      <div class="home-inner">
+        <span class="home-glow" aria-hidden="true"></span>
+        <h2 class="home-title">Ready when you are</h2>
+        <p class="home-lede">Prep your maps in the DM View, then reveal exactly what
+          your players should see on the Viewer.</p>
+        ${steps}
+        <div class="home-actions">
+          <button type="button" class="btn btn--primary" data-action="new-campaign">+ New campaign</button>
+          <button type="button" class="btn btn--ghost" data-action="import-campaign">Import…</button>
+        </div>
+        ${recent}
+      </div>
+    </div>`;
+}
+
+// The main-panel empty state while a Campaign is open but no Scene is on the stage.
+// With zero Scenes it invites the first one directly; with Scenes present it points
+// at the sidebar list. (The sidebar is visible here — there is a Campaign to show.)
+function renderCampaignEmpty(campaign) {
+  if (campaign.scenes.length === 0) {
+    return `
+      <div class="stage-card">
+        <h2 class="stage-title">${esc(campaign.name)} is ready</h2>
+        <p class="stage-sub">Add your first scene, then drop in a map to frame what
+          your players see.</p>
+        <button type="button" class="btn btn--primary" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
+      </div>`;
+  }
+  return `
+    <div class="stage-card stage-card--empty">
+      <h2 class="stage-title">Pick a scene</h2>
+      <p class="hint">Choose a scene from the sidebar to edit it. When it’s ready, put
+        it on air to send it to the Viewer.</p>
+    </div>`;
+}
+
+// The sidebar body is now just the open Campaign's Scene list — its name and
+// lifecycle actions (Export / Rename / Delete) moved to the desktop File menu.
 function renderCampaign(campaign) {
-  const open = collapsed.has(campaign.id) ? '' : ' open';
   const scenes = campaign.scenes.map((s) => renderScene(s, campaign)).join('');
   return `
-    <details class="campaign"${open} draggable="true" data-campaign="${campaign.id}">
-      <summary>
-        <span class="caret">▸</span>
-        <span class="campaign-name">${esc(campaign.name)}</span>
-        <span class="count">${campaign.scenes.length}</span>
-        <span class="row-actions">
-          <button class="btn btn--ghost btn--icon" data-action="campaign-export" data-id="${campaign.id}" title="Export campaign" aria-label="Export campaign ${esc(campaign.name)}">${ICON_DOWNLOAD}</button>
-          <button class="btn btn--ghost btn--icon" data-action="campaign-rename" data-id="${campaign.id}" title="Rename campaign" aria-label="Rename campaign">${ICON_EDIT}</button>
-          <button class="btn btn--ghost btn--icon" data-action="campaign-delete" data-id="${campaign.id}" title="Delete campaign" aria-label="Delete campaign">${ICON_TRASH}</button>
-        </span>
-      </summary>
-      <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
-        ${scenes || '<p class="empty empty--scenes">No scenes yet.</p>'}
-        <button class="new-scene" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
-      </div>
-    </details>`;
+    <div class="scene-list" data-campaign="${campaign.id}" role="listbox" aria-label="Scenes in ${esc(campaign.name)}">
+      ${scenes || '<p class="empty empty--scenes">No scenes yet.</p>'}
+      <button class="new-scene" data-action="new-scene" data-campaign="${campaign.id}">+ New scene</button>
+    </div>`;
+}
+
+// The hidden per-Campaign controls the File menu drives (ADR-0016): Export /
+// Rename / Delete, keyed by the Active Campaign's id so the menu resolves them
+// from the DM's hash route and clicks the matching one. Empty in Landing.
+function renderCampaignBridge(campaign) {
+  campaignBridgeEl.innerHTML = campaign
+    ? `<button type="button" data-action="campaign-export" data-id="${campaign.id}"></button>
+       <button type="button" data-action="campaign-rename" data-id="${campaign.id}"></button>
+       <button type="button" data-action="campaign-delete" data-id="${campaign.id}"></button>`
+    : '';
 }
 
 function renderScene(scene, campaign) {
   const presented = scene.id === state.presentedSceneId;
   const editing = scene.id === editingSceneId; // the row open on the stage right now
-  // The thumbnail previews the Scene's background once it has one.
-  const thumbStyle = scene.background
-    ? ` style="background-image:url('${bgUrl(campaign.id, scene.id, scene.background.file)}')"`
-    : '';
+  // The thumbnail previews the Scene's background from a low Pyramid-Level Tile
+  // (ADR-0017, issue #86) — never the whole original. A legacy background with no
+  // Pyramid yet has no thumbnail Tile, so the row shows the empty thumb until it is
+  // opened for editing (which generates the Pyramid).
+  const thumbUrl = scene.background ? bgThumbUrl(campaign.id, scene.id, scene.background) : null;
+  const thumbStyle = thumbUrl ? ` style="background-image:url('${thumbUrl}')"` : '';
   // Clicking the row opens the Scene for editing (view-local); its actions (rename,
   // duplicate, delete, put-on-air) live in the inspector Scene header now, so the row
   // itself is just the selection target plus an On-air indicator. aria-selected
@@ -1726,6 +3152,11 @@ function contextSection(scene, campaign) {
     // config wins over the tool defaults — the Select-tool rule, in-tool.
     return singleSelected()?.type === 'light' ? lightSelectionBody(scene) : lightBody(scene);
   }
+  if (isEffectTool()) {
+    // The Effect tool can pick its own regions (the Light-tool rule), so a
+    // picked Effect's config wins over the tool defaults.
+    return singleSelected()?.type === 'effect' ? effectSelectionBody(scene) : effectBody(scene);
+  }
   if (activeTool === 'ping') return pingBody(scene);
   if (isWallTool()) {
     // The Wall tool picks its own kind (ticket 04), so a picked Wall's panel
@@ -1765,7 +3196,9 @@ function contextSection(scene, campaign) {
             ? drawingSelectionBody()
             : picked[0].type === 'light'
               ? lightSelectionBody(scene)
-              : picked[0].type === 'wall'
+              : picked[0].type === 'effect'
+                ? effectSelectionBody(scene)
+                : picked[0].type === 'wall'
                 ? wallSelectionBody()
                 : picked[0].type === 'door'
                   ? doorSelectionBody()
@@ -1916,7 +3349,7 @@ function wallBody(scene) {
       <p class="insp-sub">Trace a light-blocking wall, click by click. Players never see its line — a visible Wall clips placed Lights on both screens.</p>
       <p class="hint grid-hint">${
         scene.background
-          ? `Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Esc</b> cancels. Placing corners, ${gridSnapHint()}. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.`
+          ? `Click to place corners. Double-click (or click the start dot) closes the loop; <b>Enter</b> finishes an open run; <b>Backspace</b> undoes the last corner; <b>Esc</b> cancels. Press <b>E</b> mid-trace to lay Doors, <b>W</b> to go back to Walls — one trace can mix both. Placing corners, ${gridSnapHint()}. Ends snap to any wall corner, so joins land exact; finishing on another wall&rsquo;s open end fuses the two into one. Click an existing wall&rsquo;s line (mid-segment) to edit it.`
           : 'Add a background first — walls are traced on the map.'
       }</p>
     </div>`;
@@ -2032,8 +3465,8 @@ function objectListSection(scene, campaign) {
                 title="Add image" aria-label="Add an image to the Scene">${ICON_IMAGE}</button>
       </summary>
       ${typeFilterBarHtml()}
-      ${cameraRowHtml(scene)}
-      <div class="obj-list" data-obj-list role="group" aria-label="Objects, front to back">
+      <div class="obj-list" data-obj-list role="listbox" aria-multiselectable="true" aria-label="Objects, front to back">
+        ${cameraRowHtml(scene)}
         ${body}
       </div>
     </details>`;
@@ -2046,7 +3479,7 @@ function cameraRowHtml(scene) {
   const locked = cameraLockedNow();
   return `
     <div class="obj-row obj-row--camera${cameraHidden ? ' is-hidden' : ''}${cameraSelected ? ' is-selected' : ''}"
-         data-cam-select role="button" aria-pressed="${cameraSelected}" tabindex="0">
+         data-cam-select role="option" aria-selected="${cameraSelected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       <span class="obj-glyph" aria-hidden="true">${ICON_FRAME}</span>
       <span class="obj-name">Camera</span>
@@ -2098,7 +3531,7 @@ function groupRowHtml(g, scene, campaign) {
   const row = `
     <div class="obj-row obj-row--group${selected ? ' is-selected' : ''}${g.visible ? '' : ' is-hidden'}${g.locked ? ' is-locked' : ''}"
          draggable="true" data-obj-id="${g.id}" data-group-select="${g.id}"${collapsed ? ` data-group-drop="${g.id}"` : ''}
-         role="button" aria-pressed="${selected}" tabindex="0">
+         role="option" aria-selected="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${chevron}
       <span class="obj-glyph" aria-hidden="true">${ICON_FOLDER}</span>
@@ -2140,6 +3573,8 @@ function objectRowBody(o, scene, campaign, child) {
           ? `<span class="obj-glyph" aria-hidden="true">${ICON_PEN}</span>`
           : o.type === 'light'
             ? `<span class="obj-glyph" aria-hidden="true">${ICON_FLAME}</span>`
+          : o.type === 'effect'
+            ? `<span class="obj-glyph" aria-hidden="true">${ICON_SPARKLES}</span>`
             : o.type === 'wall'
               ? `<span class="obj-glyph" aria-hidden="true">${ICON_WALL}</span>`
               : o.type === 'door'
@@ -2164,7 +3599,7 @@ function objectRowBody(o, scene, campaign, child) {
   return `
     <div class="obj-row${child ? ' obj-row--child' : ''}${selected ? ' is-selected' : ''}${o.visible ? '' : ' is-hidden'}${o.locked ? ' is-locked' : ''}"
         ${drag} data-obj-id="${o.id}" data-obj-select="${o.id}"
-         role="button" aria-pressed="${selected}" tabindex="0">
+         role="option" aria-selected="${selected}" tabindex="0">
       <span class="grip" aria-hidden="true">⠿</span>
       ${glyph}
       <span class="obj-name"><span class="obj-name-text" data-obj-rename="${o.id}" title="Click to rename">${esc(objectDisplayName(o))}</span></span>
@@ -2452,10 +3887,10 @@ inspectorEl.addEventListener('click', (e) => {
 
 // The Group panel's two Group-only actions (ADR-0011): Ungroup dissolves the
 // Group in place (members splice back into the stack), Delete drops the Group
-// and every member after a modal confirm — the destructive counterpart, gated
-// like every other multi-delete. Both clear the Group pick so the panel steps
-// aside. The three override toggles reuse the row's eye/share/lock handlers.
-inspectorEl.addEventListener('click', async (e) => {
+// and every member — immediately, with no confirm, because both are undoable
+// now (issue #104). Both clear the Group pick so the panel steps aside. The
+// three override toggles reuse the row's eye/share/lock handlers.
+inspectorEl.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-group-action]');
   if (!btn) return;
   const id = btn.dataset.id;
@@ -2466,16 +3901,12 @@ inspectorEl.addEventListener('click', async (e) => {
     sendObject({ type: 'object/ungroup', objectId: id });
     return;
   }
-  // Delete: confirm the whole slot goes — the Group and its members — before it
-  // does, since there's no undo for this (the fog-only undo rule).
-  const n = (g.children ?? []).length;
-  const ok = await confirmDialog({
-    title: `Delete “${objectDisplayName(g)}”?`,
-    body: `This removes the group and its ${n} ${n === 1 ? 'member' : 'members'}. This can’t be undone.`,
-    confirmLabel: 'Delete group',
-  });
-  if (!ok) return;
-  if (findObject(id)?.type !== 'group') return; // an echo may have dissolved it while the modal was up
+  // Delete: immediate, no confirm. Deleting a Group is undoable now (issue #104,
+  // ADR-0021) — Cmd-Z brings the Group and every member back in one step, ids
+  // intact — so it behaves exactly like deleting a single Object, which never
+  // asked either. A confirm on a reversible action is the ceremony the product
+  // exists to avoid; the Scene and Campaign deletes, which really are permanent,
+  // keep theirs.
   selectedGroupId = null;
   sendObject({ type: 'object/remove', objectId: id });
 });
@@ -2530,8 +3961,11 @@ inspectorEl.addEventListener('click', (e) => {
 // The Config "Scene" tab: the background picker and the Camera lock together.
 function sceneTabBody(scene, campaign) {
   const bg = scene.background;
-  const thumb = bg
-    ? `<span class="scene-head-thumb" style="background-image:url('${bgUrl(campaign.id, scene.id, bg.file)}')"></span>`
+  // Preview from the coarsest Pyramid Tile, not the whole original (ADR-0017,
+  // issue #86); a background still being tiled shows the empty placeholder.
+  const thumbUrl = bg ? bgThumbUrl(campaign.id, scene.id, bg) : null;
+  const thumb = thumbUrl
+    ? `<span class="scene-head-thumb" style="background-image:url('${thumbUrl}')"></span>`
     : `<span class="scene-head-thumb is-empty" aria-hidden="true"></span>`;
   return `
     <div class="inspector-body">
@@ -2757,6 +4191,21 @@ const ICON_DOOR =
 // member standing on a chip, distinct from the flame and door glyphs.
 const ICON_TOKEN =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.25"/><path d="M5.5 19a6.5 6.5 0 0 1 13 0"/></svg>';
+// A four-point sparkle for the Effect tool, an Effect's list row and its type
+// filter — arcane shimmer reads as a burst of light, distinct from the flame
+// (a Light) and the map-shape glyphs. Filled, not stroked, so it reads as a
+// glint at glyph size.
+const ICON_SPARKLES =
+  '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.8 5.2L19 9l-5.2 1.8L12 16l-1.8-5.2L5 9l5.2-1.8z"/><path d="M18.5 13.5l.85 2.15 2.15.85-2.15.85-.85 2.15-.85-2.15-2.15-.85 2.15-.85z"/></svg>';
+// The polygon Effect variant's glyph (issue #100): a traced, feathered pentagon
+// — a freeform region, distinct from the circle variant's sparkle.
+const ICON_EFFECT_POLYGON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 6-3 9.5H7L4 9z"/></svg>';
+// The rect Effect variant's glyph (issue #101): a tilted, rounded rectangle — a
+// resizable, rotatable box region, distinct from the circle's sparkle and the
+// polygon's freeform pentagon.
+const ICON_EFFECT_RECT =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="10" rx="1.5" transform="rotate(-8 12 12)"/></svg>';
 
 // The type-filter icon bar: one toggle button per filterable type, using the
 // same glyphs as their list rows. None lit = show all (the default); lit =
@@ -2772,6 +4221,7 @@ const TYPE_FILTER_ICONS = {
   drawing: ICON_PEN,
   measurement: ICON_RULER,
   light: ICON_FLAME,
+  effect: ICON_SPARKLES,
   wall: ICON_WALL,
   door: ICON_DOOR,
   token: ICON_TOKEN,
@@ -2783,6 +4233,7 @@ const TYPE_FILTER_LABELS = {
   drawing: 'Drawings',
   measurement: 'Measurements',
   light: 'Lights',
+  effect: 'Effect Regions',
   wall: 'Walls',
   door: 'Doors',
   token: 'Tokens',
@@ -2815,6 +4266,14 @@ const TOOLS = [
   // Token in its own group: click the map to drop a party chip with the panel's
   // current label, colour and light (ADR-0013, ticket 01).
   { id: 'token', label: 'Token', key: 'K', icon: ICON_TOKEN, group: 'token' },
+  // Effect in its own group — a variant family (ADR-0020): each variant paints a
+  // feathered atmosphere region (ADR-0019), differing only in shape. Circle is
+  // press-drag (centre → radius); Rectangle is a bounding-box drag with Overlay
+  // resize/rotate handles (#101); Polygon is a click-by-click freeform trace
+  // (#100).
+  { id: 'effect', label: 'Circle', key: 'F', icon: ICON_SPARKLES, group: 'effect' },
+  { id: 'effect-rect', label: 'Rectangle', key: 'B', icon: ICON_EFFECT_RECT, group: 'effect' },
+  { id: 'effect-poly', label: 'Polygon', key: 'Y', icon: ICON_EFFECT_POLYGON, group: 'effect' },
   { id: 'ping', label: 'Ping', key: 'P', icon: ICON_PING, group: 'ping' },
   // Config last so Arrow/Home/End order matches the visual order (it's pinned to
   // the far right of the bar).
@@ -2829,8 +4288,26 @@ const ICON_COPY =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const ICON_TRASH =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-const ICON_DOWNLOAD =
-  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+// The disclosure caret on a variant-dropdown tool-button (issue #97): a small
+// chevron beside the family's current-variant icon that opens the dropdown.
+const ICON_CHEVRON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+// Tool groups that render as a single variant-dropdown button rather than a run
+// of sibling buttons (ADR-0020). Keyed by group id; `label` names the family for
+// the button and dropdown's accessible names. Measurement is the first adopter
+// (its shapes — ruler/cone/circle/square); Effect Regions add their groups here
+// to reuse the same control. Adding an entry is all it takes to collapse a group.
+const TOOL_FAMILIES = {
+  measure: { label: 'Measurement' },
+  effect: { label: 'Effect' },
+};
+// A family's current (last-picked) variant id, read when the bar is built. For
+// Measurement it's the shape the next Measurement takes; for Effect it's the
+// shape variant the next region takes (#100) — both mirrored on every tool
+// switch (see setActiveTool), so the button and the drawn shape never disagree.
+const familyCurrent = () => ({ measure: measureTool.shape, effect: effectShapeTool });
+// The variants of a family group, in bar order — the dropdown's item list.
+const familyVariants = (group) => TOOLS.filter((t) => t.group === group);
 const TOOL_ORDER = TOOLS.map((t) => t.id);
 const TOOL_KEYS = new Map(TOOLS.map((t) => [t.key.toLowerCase(), t.id]));
 const toolGroup = (id) => TOOLS.find((t) => t.id === id)?.group;
@@ -2845,6 +4322,15 @@ const isDrawTool = () => activeTool === 'draw';
 // The Light tool: click the map to place a Light with the panel's current
 // settings; the placed Light is retuned via Select (ADR-0009).
 const isLightTool = () => activeTool === 'light';
+// The Effect tool: a variant family (ADR-0020) whose shapes place a feathered
+// Effect Region — the circle variant press-drags (centre → radius), the polygon
+// variant traces a freeform chain click by click (#100); the placed Effect is
+// retuned via Select (ADR-0019, the Light-tool rule). isEffectTool is
+// group-based so both variants count as "the Effect tool" for picking, chrome
+// and the inspector; only the placement gesture branches on the variant.
+const isEffectTool = () => toolGroup(activeTool) === 'effect';
+const isEffectPolygonTool = () => activeTool === 'effect-poly';
+const isEffectRectTool = () => activeTool === 'effect-rect';
 // The Wall tool: trace a light-blocking chain on the map, click by click
 // (ADR-0010, ticket 03).
 const isWallTool = () => activeTool === 'wall';
@@ -2864,28 +4350,63 @@ const wallLinesShown = () => wallLines || isWallTool() || isDoorTool();
 // upload action on the object list now, not a persistent mode).
 const isSelectTool = () => activeTool === 'select';
 
-// The tool palette (DESIGN.md §Layout): a WAI-ARIA tablist docked across the top of
-// the stage. The active tool carries aria-selected and is the only one in the tab
-// order; Arrow/Home/End move between them (see the toolbar keydown handler).
+// The tool palette (DESIGN.md §Layout): mode toggles docked across the top of the
+// stage — NOT a WAI-ARIA tablist. Arrow/Home/End were repurposed to nudge the
+// selected Object (ticket 02), so a roving-tabindex tablist would promise arrow
+// navigation the bar deliberately doesn't provide. Plain toggle buttons keep every
+// tool Tab-reachable; aria-pressed carries the active state; letter keys switch.
 function toolButton(t) {
-  // Select is a real tab, so some tool is always active — the active one is the
-  // bar's single tab-order entry point.
-  return `<button type="button" role="tab" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
-       data-tool-tab="${t.id}" aria-selected="${activeTool === t.id}" tabindex="${activeTool === t.id ? '0' : '-1'}"
+  return `<button type="button" class="tool${activeTool === t.id ? ' is-on' : ''}" data-group="${t.group}"
+       data-tool-tab="${t.id}" aria-pressed="${activeTool === t.id}"
        title="${t.label} (${t.key})" aria-label="${t.label} (${t.key})"><span class="tool-icon" aria-hidden="true">${t.icon}</span></button>`;
 }
 
+// A variant-dropdown tool-button (issue #97, ADR-0020): the family's current
+// variant as the main tool button (it flows through the normal activation path —
+// `data-tool-tab` is the current variant's id, so click and hotkeys work
+// unchanged) plus a caret that opens a dropdown of every variant. The main button
+// lights when any variant of the family is active; the caret carries the
+// aria-haspopup/aria-expanded. The dropdown is a role="menu" of menuitemradio
+// items, the current one aria-checked. Only rendered when the family's menu is
+// open, so a closed family is one plain-looking split button.
+function familyButton(item) {
+  const { group, variants, current } = item;
+  const family = TOOL_FAMILIES[group];
+  const active = variants.some((v) => v.id === activeTool);
+  const open = openToolMenu?.group === group;
+  const main = `<button type="button" class="tool tool-family-main${active ? ' is-on' : ''}" data-group="${group}"
+       data-tool-tab="${current.id}" aria-pressed="${active}"
+       title="${current.label} (${current.key})" aria-label="${family.label}: ${current.label} (${current.key})"><span class="tool-icon" aria-hidden="true">${current.icon}</span></button>`;
+  const caret = `<button type="button" class="tool tool-caret${open ? ' is-open' : ''}" data-tool-menu="${group}"
+       aria-haspopup="menu" aria-expanded="${open}"
+       title="${family.label} variants" aria-label="${family.label} variants"><span class="tool-icon" aria-hidden="true">${ICON_CHEVRON}</span></button>`;
+  const menu = open
+    ? `<div class="tool-menu" role="menu" aria-label="${family.label}">${variants
+        .map(
+          (v) =>
+            `<button type="button" class="tool-menu-item${v.id === current.id ? ' is-on' : ''}" role="menuitemradio"
+             aria-checked="${v.id === current.id}" data-tool-tab="${v.id}" tabindex="${v.id === openToolMenu.focusId ? '0' : '-1'}"
+             title="${v.label} (${v.key})"><span class="tool-icon" aria-hidden="true">${v.icon}</span><span class="tool-menu-label">${v.label}</span></button>`,
+        )
+        .join('')}</div>`
+    : '';
+  return `<div class="tool-family" data-tool-family="${group}">${main}${caret}${menu}</div>`;
+}
+
 // The centre tool cluster: every tool except Config (which is pinned to the far
-// right of the bar). A hairline separates the groups (select | fog | measure | text | ping).
+// right of the bar). Variant families (Measurement) collapse to one dropdown
+// button via toolbarItems; the rest stay plain toggle buttons. A hairline
+// separates the groups (select | fog | measure | text | ping).
 function toolbar() {
   const tools = TOOLS.filter((t) => t.id !== 'config');
-  const items = tools
-    .map((t, i) => {
-      const sep = i > 0 && tools[i - 1].group !== t.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
-      return sep + toolButton(t);
+  const items = toolbarItems(tools, Object.keys(TOOL_FAMILIES), familyCurrent());
+  const html = items
+    .map((item, i) => {
+      const sep = i > 0 && items[i - 1].group !== item.group ? '<span class="tool-sep" aria-hidden="true"></span>' : '';
+      return sep + (item.kind === 'family' ? familyButton(item) : toolButton(item.tool));
     })
     .join('');
-  return `<div class="tool-bar" role="tablist" aria-label="Tools">${items}</div>`;
+  return `<div class="tool-bar" role="group" aria-label="Tools">${html}</div>`;
 }
 
 // The On-air state shown at the right of the docked toolbar: a live chip when the
@@ -2905,16 +4426,58 @@ function stageBadge(scene) {
 function renderToolbar() {
   const editing = editingScene();
   toolbarEl.hidden = !editing;
+  // A hidden toolbar can hold no open dropdown — drop it so a re-shown bar starts
+  // closed (the swatch-popover reset rule).
+  if (!editing) openToolMenu = null;
   // Go Live and the tool cluster sit together at the far left; Config is pinned to
   // the far right.
   const config = TOOLS.find((t) => t.id === 'config');
   toolbarEl.innerHTML = editing
     ? `${stageBadge(editing.scene)}<span class="tool-sep" aria-hidden="true"></span>${toolbar()}<span class="toolbar-spacer"></span>${toolButton(config)}`
     : '';
+  // The bar rebuilds its innerHTML every frame, so an open dropdown loses DOM
+  // focus on each render. Restore it deterministically onto the tracked variant —
+  // the focusTab idiom setActiveTool uses — so keyboard focus survives re-renders.
+  if (openToolMenu) {
+    toolbarEl.querySelector(`.tool-menu [data-tool-tab="${openToolMenu.focusId}"]`)?.focus();
+  }
+}
+
+// The forge catches: a one-shot ember→azure spark when a Scene goes on air. Going
+// live is the product's defining state change (this map is now in front of the
+// room), so it earns the one flourish the motion language otherwise reserves for
+// state. Fired only on the Off-air→Live transition of the Scene on the DM's own
+// stage — where the "Live" badge exists to ignite from — and never on a reload
+// that merely resumes an already-presented Scene. The spark is an ephemeral,
+// fixed-position overlay (the ping / fog-cursor idiom) so renderToolbar's per-frame
+// innerHTML rebuild can't replay or cut it short; reduced motion skips it and lets
+// the instant badge swap speak. Runs as a render phase right after renderToolbar,
+// so the freshly-built badge is in the DOM to measure.
+let sparkPrevPresented; // undefined until the first render seeds it (so boot never sparks)
+function renderGoLiveSpark() {
+  const now = state.presentedSceneId ?? null;
+  const prev = sparkPrevPresented;
+  sparkPrevPresented = now;
+  if (prev === undefined) return; // first render after boot: seed only
+  if (!now || now === prev) return; // only the moment a Scene enters Present
+  if (now !== editingSceneId) return; // only when the on-air Scene is the one on the stage
+  if (reducedMotion?.matches) return;
+  const badge = toolbarEl.querySelector('.stage-badge--live');
+  if (!badge) return;
+  const r = badge.getBoundingClientRect();
+  const spark = document.createElement('div');
+  spark.className = 'ignition';
+  spark.setAttribute('aria-hidden', 'true');
+  spark.style.left = `${r.left}px`;
+  spark.style.top = `${r.top}px`;
+  spark.style.width = `${r.width}px`;
+  spark.style.height = `${r.height}px`;
+  document.body.appendChild(spark);
+  spark.addEventListener('animationend', () => spark.remove(), { once: true });
 }
 
 // Switch the active tool. `focusTab` refocuses the newly-active toolbar button
-// after the re-render, so keyboard arrow-navigation keeps focus on the toolbar.
+// after the re-render, so keyboard activation keeps focus on the pressed tool.
 function setActiveTool(tool, { focusTab = false } = {}) {
   if (activeTool !== tool) {
     commitTextEdit(); // switching tools commits an open inline Text edit
@@ -2922,15 +4485,19 @@ function setActiveTool(tool, { focusTab = false } = {}) {
     drawPass = null; // switching tools ends the drawing pass (ticket 05)
     wallDraw = null; // an in-progress wall trace cancels, uncommitted (ticket 03)
     wallHover = null;
+    effectTrace = null; // an in-progress polygon Effect trace cancels too (#100)
+    effectTraceHover = null;
     doorDraw = null; // an in-progress door drag cancels too (ticket 05)
     doorHover = null;
     doorConvert = null; // the conversion highlight dies with the tool (ticket 06)
+    openToolMenu = null; // any tool switch closes an open variant dropdown (issue #97)
     activeTool = tool;
     // Fog and Measure tools are the reveal/hide and shape choices themselves now
     // (they moved off the inspector), so mirror them onto the brush/draw settings.
     if (tool === 'fog-reveal') fogBrush.mode = 'reveal';
     else if (tool === 'fog-hide') fogBrush.mode = 'hide';
     if (isMeasureTool()) measureTool.shape = tool;
+    if (isEffectTool()) effectShapeTool = tool; // remember the Effect shape variant (#100)
     if (tool === 'text') {
       // Seed the default letter size from the Scene's grid — about one 5-ft
       // cell, the scale the measurement labels read at — so new Text is
@@ -2954,29 +4521,131 @@ function setActiveTool(tool, { focusTab = false } = {}) {
   if (focusTab) toolbarEl.querySelector(`[data-tool-tab="${tool}"]`)?.focus();
 }
 
-// Toolbar interaction: click a tool to switch it (or Put-on-air to present);
-// Arrow/Home/End navigate the tablist with focus following. Registered once on the
-// docked toolbar, whose contents re-render each frame.
+// Open a variant family's dropdown (issue #97): focus lands on the current
+// variant so keyboard arrows step from where the button is. renderToolbar does
+// the focusing once the menu is in the DOM.
+function openToolMenuFor(group) {
+  const cur = familyCurrent()[group];
+  const variants = familyVariants(group);
+  const focusId = variants.some((v) => v.id === cur) ? cur : variants[0]?.id;
+  openToolMenu = { group, focusId };
+  renderToolbar();
+}
+
+// Close an open variant dropdown and rebuild the bar. `refocusGroup` returns
+// focus to that family's caret trigger (the WAI-ARIA "focus goes back to the
+// button" rule) — passed by the caret-toggle and Escape paths; omitted where the
+// closing click/pick already moves focus elsewhere.
+function closeToolMenu({ refocusGroup = null } = {}) {
+  openToolMenu = null;
+  renderToolbar();
+  if (refocusGroup) toolbarEl.querySelector(`[data-tool-menu="${refocusGroup}"]`)?.focus();
+}
+
+// Toolbar interaction: click a tool to switch it (or Put-on-air to present); a
+// family caret toggles its variant dropdown, and a dropdown item activates its
+// variant. Registered once on the docked toolbar, whose contents re-render each
+// frame.
 toolbarEl.addEventListener('click', (e) => {
+  // A variant-dropdown caret toggles its family's menu; every other click closes
+  // an open menu first, so the dropdown never lingers behind a tool switch.
+  const caret = e.target.closest('[data-tool-menu]');
+  if (caret) {
+    const group = caret.dataset.toolMenu;
+    if (openToolMenu?.group === group) {
+      closeToolMenu({ refocusGroup: group }); // keep focus on the caret
+    } else {
+      openToolMenuFor(group);
+    }
+    return;
+  }
   const tab = e.target.closest('[data-tool-tab]');
   if (tab) {
-    // Clicking the active tool puts it away — back to the implicit Select pointer.
     const id = tab.dataset.toolTab;
-    setActiveTool(id === activeTool ? 'select' : id); // arrow keys handle keyboard focus
+    // A dropdown item always activates its variant; the main/plain tool button
+    // keeps the click-the-active-tool-to-put-it-away toggle.
+    const inMenu = !!e.target.closest('.tool-menu');
+    const family = tab.closest('[data-tool-family]')?.dataset.toolFamily; // read before rebuild
+    if (openToolMenu) closeToolMenu(); // ensure the dropdown is gone even if the tool doesn't change
+    setActiveTool(inMenu ? id : id === activeTool ? 'select' : id); // arrow keys handle keyboard focus
     // A no-op click (the lit Select tab again) skips the re-render, so focus
     // would stay parked on the tab — where it swallows the Space pan modifier
     // (Space clicks a focused button instead of arming the pan). Pointer
     // clicks drop focus; keyboard activation (detail 0) keeps the tablist's.
     if (e.detail) tab.blur();
+    else if (inMenu && family) {
+      // Keyboard pick from the dropdown: return focus to the family's main button
+      // (the freshly-activated variant), not the now-gone menu item.
+      toolbarEl.querySelector(`[data-tool-family="${family}"] .tool-family-main`)?.focus();
+    }
     return;
   }
   const live = e.target.closest('[data-action="go-live"]');
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
 });
 
-// Arrow/Home/End no longer navigate the toolbar (ticket 02: arrows nudge the
-// selected object instead). Tools remain clickable and keep their letter keys.
-toolbarEl.addEventListener('keydown', (_e) => {});
+// Variant-dropdown keyboard navigation (issue #97, ADR-0020): a vertical menu.
+// Down/Up (or Home/End) move focus and wrap; Enter/Space fall through to the
+// native button click (which the click handler turns into activation + close, so
+// buttons activate themselves); Escape/Tab dismiss. Down/Up on a closed family's
+// caret opens its menu. All confined to the docked toolbar's own focus.
+toolbarEl.addEventListener('keydown', (e) => {
+  if (!openToolMenu) {
+    const caret = e.target.closest('[data-tool-menu]');
+    if (caret && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      openToolMenuFor(caret.dataset.toolMenu);
+    }
+    return;
+  }
+  const variants = familyVariants(openToolMenu.group);
+  const idx = variants.findIndex((v) => v.id === openToolMenu.focusId);
+  const { index, action } = variantMenuKey(e.key, idx < 0 ? 0 : idx, variants.length);
+  if (action === 'move') {
+    e.preventDefault();
+    openToolMenu = { group: openToolMenu.group, focusId: variants[index]?.id };
+    renderToolbar();
+  } else if (action === 'close') {
+    const group = openToolMenu.group;
+    if (e.key === 'Escape') {
+      // Captured-style, like the swatch popover: the Esc that closes the dropdown
+      // must not also drop the map selection. Focus returns to the caret trigger.
+      e.preventDefault();
+      e.stopPropagation();
+      closeToolMenu({ refocusGroup: group });
+    } else {
+      closeToolMenu(); // Tab: close and let focus move on
+    }
+  }
+});
+
+// The dropdown dismisses on a click anywhere outside its family (a caret toggle
+// or an item pick above already handled themselves) — the swatch-popover rule.
+document.addEventListener('click', (e) => {
+  if (!openToolMenu) return;
+  if (e.target.closest('.tool-family')) return;
+  closeToolMenu();
+});
+
+// A press on the map also dismisses an open dropdown — but its click never
+// reaches the handler above, because a draw/paint gesture preventDefaults it. So
+// close on the pointerdown, at the capture phase (before the stage's own gesture
+// handlers), and swallow that first press: a click-away onto the map only closes
+// the menu, it doesn't also start drawing with the variant underneath.
+stageEl.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (!openToolMenu) return;
+    closeToolMenu();
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
+
+// No toolbar arrow-key navigation: ticket 02 gave Arrow/Home/End to nudging the
+// selected Object instead. Tools are Tab-reachable toggle buttons (see toolButton)
+// activated by click, Enter/Space, or their letter keys.
 
 // Letter hotkeys switch tools (Figma/Excalidraw idiom), each tool's `key` in
 // TOOLS. Ignored while typing, while a modifier is held (so Ctrl-Z etc. are
@@ -2988,6 +4657,14 @@ window.addEventListener('keydown', (e) => {
   const tool = TOOL_KEYS.get(e.key.toLowerCase());
   if (!tool || !editingSceneId) return;
   e.preventDefault();
+  // Mid-trace, the Wall and Door hotkeys switch the type of the next segment
+  // rather than the tool — one continuous trace interleaves walls and doors
+  // (ticket 96), and a type switch never ends the trace.
+  if (wallDraw && isWallTool() && (tool === 'wall' || tool === 'door')) {
+    wallDraw.mode = tool; // the guard already narrowed it to 'wall' | 'door'
+    paintWallPreview();
+    return;
+  }
   setActiveTool(tool);
 });
 
@@ -3592,6 +5269,83 @@ function lightSelectionBody(scene) {
     </div>`;
 }
 
+// --- Effect inspector (ADR-0019) -------------------------------------------
+
+// The Effect Region settings: colour, edge feather, and — for an animated kind
+// (arcane) — the Density and Speed of its shimmer (ADR-0019 / #99). Shared by
+// the tool panel (the next Effect placed) and the selection panel (the picked
+// Effect, patched live) so the two never diverge — the lightEmissionFields idiom.
+// Density and Speed stream through the same generic [data-effect-range] handlers
+// as feather (each patches its own 0..1 field), so a knob move both re-paints
+// the region live and persists on release.
+function effectFormatFields(e) {
+  const kindOpts = EFFECT_KINDS.map(
+    (k) => `<option value="${k}"${e.kind === k ? ' selected' : ''}>${EFFECT_KIND_LABELS[k] ?? k}</option>`,
+  ).join('');
+  // Density/Speed exist only for an animated kind (arcane/embers/mist); the
+  // static `glow` kind hides them — the panel re-renders on a kind change so they
+  // appear/disappear with it (the Light Speed-row idiom).
+  const shimmer = effectAnimates(e)
+    ? `${pxRange('effect-density', 'Density', 'density', Math.round(e.density * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
+       ${pxRange('effect-speed', 'Speed', 'speed', Math.round(e.speed * 100), 0, 100, { attr: 'effect-range', unit: '%' })}`
+    : '';
+  return `
+    <div class="field-group">
+      <label class="field field--row">
+        <span class="field-label">Kind</span>
+        <select class="num" data-effect-kind aria-label="Effect kind">${kindOpts}</select>
+      </label>
+      ${swatchPicker('Colour', 'effect', e.color)}
+      ${pxRange('effect-feather', 'Edge feather', 'feather', Math.round(e.feather * 100), 0, 100, { attr: 'effect-range', unit: '%' })}
+      ${shimmer}
+    </div>`;
+}
+
+// The Effect tool panel: the look the next placed Effect takes (view-local
+// until a press-drag places one), over the map gesture explainer.
+function effectBody(scene) {
+  const intro = isEffectPolygonTool()
+    ? 'The <b>Effect</b> tool is active (Polygon) — click on the map to trace a freeform region, click the start dot or press <b>Enter</b> to finish, <b>Backspace</b> to undo the last corner, <b>Esc</b> to cancel. Click an existing region to pick it. New Effects are shared.'
+    : isEffectRectTool()
+      ? 'The <b>Effect</b> tool is active (Rectangle) — press and drag on the map to place a rectangular Effect Region (drag a bounding box corner to corner), or click an existing region to pick it. New Effects are shared.'
+      : 'The <b>Effect</b> tool is active (Circle) — press and drag on the map to place a circular Effect Region (press the centre, drag out to the radius), or click an existing region to pick it. New Effects are shared.';
+  return `
+    <div class="inspector-body">
+      <p class="insp-sub">${intro}</p>
+      ${effectFormatFields(normalizeEffect(effectTool))}
+      <p class="hint grid-hint">${
+        scene.background
+          ? 'An Effect Region paints a soft, feathered glow clipped to its shape — on the DM View and, when Shared, on the Viewer. Drag it above or below Fog in the list to decide what it sits over.'
+          : 'Add a background first — Effect Regions are placed on the map.'
+      }</p>
+    </div>`;
+}
+
+// The Select-tool panel for a picked Effect: the Shared chip in the header
+// (an Effect carries the Shared axis, unlike a Wall/Door/Token), the colour and
+// feather fields applied live, plus delete. Show/hide, sharing, lock and z-order
+// live on its object-list row like every other Object.
+function effectSelectionBody(scene) {
+  const o = singleSelected();
+  if (o?.type !== 'effect') return '';
+  return `
+    <div class="inspector-body">
+      <div class="sel-focus">
+        <span class="sel-focus-name">${esc(objectDisplayName(o))}</span>
+        ${sharedChip(o)}
+      </div>
+      <p class="insp-sub">${
+        o.shape.type === 'polygon'
+          ? 'Drag its body on the map to move it.'
+          : o.shape.type === 'rect'
+            ? 'Drag its body on the map to move it; drag a handle to resize (hold Shift to keep its proportions), the top grip to rotate.'
+            : 'Drag its body on the map to move it; drag the rim grip to set its radius.'
+      }</p>
+      ${effectFormatFields(o)}
+      <button class="btn btn--ghost sel-delete" data-action="object-delete" data-id="${o.id}">Delete effect</button>
+    </div>`;
+}
+
 // A preset chip: apply the whole rig — to the tool defaults, and live to a
 // selected Light — then rebuild the panel so every knob shows the new values.
 inspectorEl.addEventListener('click', (e) => {
@@ -3720,6 +5474,32 @@ function applyLightSetting(patch) {
   }
   Object.assign(lightTool, patch);
   if (o?.type === 'light') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// Route an Effect look change (colour, feather): the Effect tool's defaults
+// follow (the next Effect inherits the last look), and a selected Effect is
+// patched live (object/update; the echo repaints both windows). The
+// applyLightSetting idiom.
+function applyEffectSetting(patch) {
+  Object.assign(effectTool, patch);
+  const o = singleSelected();
+  if (o?.type === 'effect') sendObject({ type: 'object/update', objectId: o.id, patch });
+}
+
+// The Effect feather range streams live, rAF-coalesced, while the sliding guard
+// holds the panel steady — the scheduleLightSetting idiom.
+let effectSettingScheduled = false;
+let pendingEffectPatch = null;
+function scheduleEffectSetting(patch) {
+  pendingEffectPatch = { ...(pendingEffectPatch ?? {}), ...patch };
+  if (effectSettingScheduled) return;
+  effectSettingScheduled = true;
+  requestAnimationFrame(() => {
+    effectSettingScheduled = false;
+    const p = pendingEffectPatch;
+    pendingEffectPatch = null;
+    if (p) applyEffectSetting(p);
+  });
 }
 
 // Route an emission change onto a Token's embedded light: the Token tool's
@@ -3852,6 +5632,15 @@ function lightRangePatch(name, value) {
 // The emission ranges stream live (readout in place, rAF-coalesced) while the
 // sliding guard holds the panel steady; the final value commits on change.
 inspectorEl.addEventListener('input', (e) => {
+  const erange = e.target.closest('[data-effect-range]');
+  if (erange) {
+    gridSliding = true;
+    const name = erange.dataset.effectRange;
+    const readout = inspectorEl.querySelector(`[data-readout="${name}"]`);
+    if (readout) readout.textContent = `${Math.round(Number(erange.value))} ${erange.dataset.unit || '%'}`;
+    scheduleEffectSetting({ [name]: Number(erange.value) / 100 }); // feather is 0..1 in the core
+    return;
+  }
   const range = e.target.closest('[data-light-range]');
   if (!range) return;
   gridSliding = true;
@@ -3861,6 +5650,25 @@ inspectorEl.addEventListener('input', (e) => {
   scheduleLightSetting(lightRangePatch(name, Number(range.value)));
 });
 inspectorEl.addEventListener('change', (e) => {
+  const erange = e.target.closest('[data-effect-range]');
+  if (erange) {
+    applyEffectSetting({ [erange.dataset.effectRange]: Number(erange.value) / 100 });
+    gridSliding = false;
+    return;
+  }
+  const ekind = e.target.closest('[data-effect-kind]');
+  if (ekind) {
+    // Switching kind updates the render and persists (the tool default, and a
+    // picked region live). It also adopts the new kind's signature colour when
+    // the region hasn't been hand-recoloured (effectColorForKind), so embers
+    // arrive warm without ever clobbering a chosen hue. The panel re-renders so
+    // the Density/Speed rows and the swatch follow the new kind.
+    const kind = ekind.value;
+    const cur = normalizeEffect(singleSelected()?.type === 'effect' ? singleSelected() : effectTool);
+    applyEffectSetting({ kind, color: effectColorForKind(cur.color, cur.kind, kind) });
+    renderInspector();
+    return;
+  }
   const range = e.target.closest('[data-light-range]');
   if (range) {
     applyLightSetting(lightRangePatch(range.dataset.lightRange, Number(range.value)));
@@ -3926,6 +5734,12 @@ const SWATCH_CONSUMERS = {
       return lightTool.color;
     },
     set: (hex) => applyLightSetting({ color: hex }),
+  },
+  // An Effect Region's glow colour (ADR-0019). Follows the tool defaults, and
+  // patches a selected Effect live.
+  effect: {
+    get: () => (singleSelected()?.type === 'effect' ? singleSelected().color : effectTool.color),
+    set: (hex) => applyEffectSetting({ color: hex }),
   },
   // The Token chip's own colour (distinct from its embedded light's colour).
   'token-color': {
@@ -4282,11 +6096,12 @@ inspectorEl.addEventListener('click', (e) => {
     selectGroupRow(groupRow.dataset.groupSelect);
     return;
   }
-  // A shift-click extends the multi-selection even when it lands on the name.
+  // Shift ranges from the anchor, cmd/ctrl toggles the one row — standard list
+  // multi-select, working even when the click lands on the name.
   const row = e.target.closest('[data-obj-select]');
   if (row) {
     commitTextEdit(); // picking something else ends an open inline Text edit
-    selectObjectRow(row.dataset.objSelect, e.shiftKey);
+    selectObjectRow(row.dataset.objSelect, { range: e.shiftKey, toggle: e.metaKey || e.ctrlKey });
   }
 });
 
@@ -4295,12 +6110,13 @@ inspectorEl.addEventListener('click', (e) => {
 // blurred field's change→send→echo) detaches the name and the browser drops
 // the click. On press the span is still live by definition. preventDefault
 // keeps the press from blurring a focused field first (beginObjectRename moves
-// focus itself); a Shift-press falls through to extend the selection on click.
+// focus itself); a Shift- or cmd/ctrl-press falls through to extend or toggle
+// the selection on click instead of renaming.
 inspectorEl.addEventListener('mousedown', (e) => {
   const span = e.target.closest('[data-obj-rename]');
   if (!span) return;
   e.preventDefault();
-  if (e.button !== 0 || e.shiftKey) return;
+  if (e.button !== 0 || e.shiftKey || e.metaKey || e.ctrlKey) return;
   beginObjectRename(span);
 });
 
@@ -4355,14 +6171,43 @@ function beginObjectRename(span) {
 // Selecting from the list lands on the neutral pointer with that Object picked
 // (tool and selection are mutually exclusive) — and it's the one way a locked
 // Object can still be selected (its canvas frame ignores the pointer).
-// Shift-click adds/removes the row from a multi-selection, like on the canvas.
-function selectObjectRow(id, additive = false) {
+// Modifiers mirror a standard list box: shift extends a contiguous range from
+// the anchor, cmd/ctrl toggles the one row in/out of the multi-selection, and a
+// plain click replaces the selection and re-anchors here. Shift wins when both
+// are held, matching Finder/Explorer.
+function selectObjectRow(id, { range = false, toggle = false } = {}) {
   const o = findAnyObject(id);
   if (!o) return;
   activeTool = 'select';
-  if (additive) toggleSelected(id);
-  else selectOnly(id);
+  // Shift ranges from the anchor; with no live anchor to range from, it falls
+  // through to a plain pick. Otherwise cmd/ctrl toggles the one row and a bare
+  // click replaces the selection.
+  if (!(range && selectRangeTo(id))) {
+    if (toggle) toggleSelected(id);
+    else selectOnly(id);
+  }
   render();
+}
+
+// Replace the selection with the contiguous run of Object rows from the anchor
+// to `id`, in the list's displayed order. Reads the rendered rows straight from
+// the DOM so the range tracks exactly what the DM sees — filtered, collapsed and
+// group-nested rows included — without re-deriving the row model. Returns false
+// (so the caller falls back to a plain pick) when there's no live anchor, the
+// anchor is the clicked row, or either row isn't currently on screen.
+function selectRangeTo(id) {
+  if (!selectionAnchor || selectionAnchor === id) return false;
+  const order = [...inspectorEl.querySelectorAll('[data-obj-list] [data-obj-select]')].map(
+    (el) => el.dataset.objSelect,
+  );
+  const run = rangeBetween(order, selectionAnchor, id);
+  if (!run.length) return false;
+  selection.clear();
+  cameraSelected = false;
+  selectedGroupId = null;
+  for (const rid of run) selection.add(rid);
+  // The anchor stays put so dragging the other end re-picks from the same origin.
+  return true;
 }
 
 // Selecting a Group from its list row grabs the Group as one unit (the OBS
@@ -4390,8 +6235,18 @@ function selectCamera() {
 // Select a row from the keyboard (Enter/Space), mirroring the click. Only when
 // the row itself is focused — a button inside it keeps its own Enter/Space.
 inspectorEl.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' && e.key !== ' ') return;
   const t = e.target;
+  // F2 renames the focused Object/Group row (the OS rename key), so inline rename
+  // isn't mouse-only. The row carries the rename span; the Camera has none.
+  if (e.key === 'F2') {
+    const span = t.querySelector?.('[data-obj-rename]');
+    if (span) {
+      e.preventDefault();
+      beginObjectRename(span);
+    }
+    return;
+  }
+  if (e.key !== 'Enter' && e.key !== ' ') return;
   if (t.matches?.('[data-cam-select]')) {
     e.preventDefault();
     selectCamera();
@@ -4400,7 +6255,7 @@ inspectorEl.addEventListener('keydown', (e) => {
     selectGroupRow(t.dataset.groupSelect);
   } else if (t.matches?.('[data-obj-select]')) {
     e.preventDefault();
-    selectObjectRow(t.dataset.objSelect, e.shiftKey);
+    selectObjectRow(t.dataset.objSelect, { range: e.shiftKey, toggle: e.metaKey || e.ctrlKey });
   }
 });
 
@@ -4440,8 +6295,37 @@ function downloadName(disposition, name) {
   return `${name ?? 'campaign'}.emberforge.zip`;
 }
 
+// The archive filename to suggest in the desktop Save As dialog (#74). Mirrors
+// the server's safeDownloadName (server/transfer.js) so a native export and a
+// browser download name the file identically: any char outside [A-Za-z0-9-_ .]
+// becomes a dash, dash runs collapse, edges are trimmed, and an empty/all-unsafe
+// name falls back to `campaign`. The `.emberforge.zip` extension is appended here.
+function suggestedExportName(name) {
+  const base = String(name ?? '')
+    .replace(/[^A-Za-z0-9\-_ .]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-\s]+|[-\s]+$/g, '');
+  return `${base || 'campaign'}.emberforge.zip`;
+}
+
 // One delegated click handler for the whole library. Buttons carry a
 // data-action; a click on a scene row (but not its buttons) presents it.
+// Create a Scene in a Campaign after naming it. Shared by the sidebar's New scene
+// row and the home / campaign-empty CTA so the one flow is never duplicated.
+async function promptNewScene(campaignId) {
+  if (!campaignId) return;
+  const name = await promptDialog({
+    title: 'New scene',
+    label: 'Scene name',
+    value: 'Untitled scene',
+    placeholder: 'Untitled scene',
+    confirmLabel: 'Create',
+  });
+  if (name) sync.send({ type: 'scene/create', campaignId, name });
+}
+
+// The sidebar's only actions now are the Scene list ones: open a Scene for
+// editing, and add a new Scene. Campaign lifecycle moved to the File menu (below).
 libraryEl.addEventListener('click', async (e) => {
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl || !libraryEl.contains(actionEl)) return;
@@ -4451,93 +6335,123 @@ libraryEl.addEventListener('click', async (e) => {
     case 'edit':
       openForEditing(id);
       break;
-    case 'new-scene': {
-      const name = await promptDialog({
-        title: 'New scene',
-        label: 'Scene name',
-        value: 'Untitled scene',
-        placeholder: 'Untitled scene',
-        confirmLabel: 'Create',
-      });
-      if (name) sync.send({ type: 'scene/create', campaignId: campaign, name });
+    case 'new-scene':
+      promptNewScene(campaign);
       break;
-    }
-    case 'campaign-export': {
-      // A plain browser download: fetch the zip the server built, then hand it to
-      // the browser via a throwaway <a download>. Read-only — nothing modal, no
-      // options (ticket 01). The server names the file; we fall back to the
-      // campaign name if the header is missing.
-      const c = state.campaigns.find((x) => x.id === id);
-      // "Preparing…" spins while the server bundles the zip (the wait before the
-      // response headers arrive); once bytes flow it switches to a real download
-      // read-out against Content-Length.
-      const task = startProgress('Preparing export…', { icon: 'download' });
-      try {
-        const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
-        if (!res.ok) {
-          console.error('Campaign export failed:', res.status);
-          task.fail('Export failed');
-          break;
-        }
-        // Stay on the spinner until the first byte-count arrives; a progress
-        // event promotes the pill to a real bar (and if the server sends no
-        // Content-Length, it just keeps spinning rather than sticking at 0%).
-        task.indeterminate('Downloading export…');
-        const blob = await downloadWithProgress(res, (f) => task.fraction(f));
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = downloadName(res.headers.get('Content-Disposition'), c?.name);
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-        task.done();
-      } catch (err) {
-        console.error('Campaign export failed:', err);
-        task.fail('Export failed');
-      }
-      break;
-    }
-    case 'campaign-rename': {
-      const c = state.campaigns.find((x) => x.id === id);
-      const name = await promptDialog({
-        title: 'Rename campaign',
-        label: 'Campaign name',
-        value: c?.name ?? '',
-      });
-      if (name) sync.send({ type: 'campaign/rename', id, name });
-      break;
-    }
-    case 'campaign-delete': {
-      const c = state.campaigns.find((x) => x.id === id);
-      if (
-        c &&
-        (await confirmDialog({
-          title: 'Delete campaign?',
-          body: `“${c.name}” and its ${c.scenes.length} scene(s) will be permanently deleted. This can’t be undone.`,
-        }))
-      )
-        sync.send({ type: 'campaign/delete', id });
-      break;
-    }
   }
 });
 
-// The row-action buttons sit inside a <summary>; a click there would otherwise
-// toggle the <details>. Let the delegated handler run, then suppress the toggle.
-libraryEl.addEventListener('click', (e) => {
-  if (e.target.closest('summary .row-actions')) e.preventDefault();
+// A Scene row is a <div role="option"> (it select-drags), so Enter/Space needs an
+// explicit bridge to open it — without this the sidebar's primary action is
+// mouse-only (WCAG 2.1.1). New Scene is a real <button> and keeps its own keys.
+libraryEl.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target.closest('[data-action="edit"]');
+  if (!row || !libraryEl.contains(row)) return;
+  e.preventDefault();
+  openForEditing(row.dataset.id);
 });
 
-// Remember which campaigns the DM folds shut so a re-render doesn't reopen them.
-libraryEl.addEventListener('toggle', (e) => {
-  const details = e.target;
-  if (!details.matches?.('.campaign')) return;
-  const id = details.dataset.campaign;
-  if (details.open) collapsed.delete(id);
-  else collapsed.add(id);
-}, true);
+// Export the Campaign to a versioned .zip (ADR-0015). Native Save As in the
+// desktop shell (#74); a throwaway <a download> in a plain browser.
+async function exportCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+
+  // Desktop shell (#74): a native Save As dialog instead of a browser download.
+  // The main process shows the dialog, fetches the same server zip, and writes it
+  // to the chosen path — so no blob/<a download> here. The suggested filename
+  // matches the server's naming; folder memory is main's.
+  if (window.emberforge?.isDesktop) {
+    const task = startProgress('Preparing export…', { icon: 'download' });
+    try {
+      task.indeterminate('Saving export…');
+      const result = await window.emberforge.saveCampaignExport({
+        campaignId: id,
+        suggestedName: suggestedExportName(c?.name),
+      });
+      // A cancelled Save As is not a failure — just dismiss the pill.
+      if (result?.canceled) task.dismiss();
+      else task.done();
+    } catch (err) {
+      console.error('Campaign export failed:', err);
+      task.fail('Export failed');
+    }
+    return;
+  }
+
+  // A plain browser download: fetch the zip the server built, then hand it to the
+  // browser via a throwaway <a download>. Read-only — nothing modal, no options
+  // (ticket 01). The server names the file; we fall back to the campaign name if
+  // the header is missing. "Preparing…" spins while the server bundles the zip
+  // (the wait before the response headers arrive); once bytes flow it switches to
+  // a real download read-out against Content-Length.
+  const task = startProgress('Preparing export…', { icon: 'download' });
+  try {
+    const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}/export`);
+    if (!res.ok) {
+      console.error('Campaign export failed:', res.status);
+      task.fail('Export failed');
+      return;
+    }
+    // Stay on the spinner until the first byte-count arrives; a progress event
+    // promotes the pill to a real bar (and if the server sends no Content-Length,
+    // it just keeps spinning rather than sticking at 0%).
+    task.indeterminate('Downloading export…');
+    const blob = await downloadWithProgress(res, (f) => task.fraction(f));
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = downloadName(res.headers.get('Content-Disposition'), c?.name);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    task.done();
+  } catch (err) {
+    console.error('Campaign export failed:', err);
+    task.fail('Export failed');
+  }
+}
+
+// Rename the Campaign after prompting for a new name.
+async function renameCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+  const name = await promptDialog({
+    title: 'Rename campaign',
+    label: 'Campaign name',
+    value: c?.name ?? '',
+  });
+  if (name) sync.send({ type: 'campaign/rename', id, name });
+}
+
+// Delete the Campaign after a themed confirm — permanent, so it names the cost.
+async function deleteCampaign(id) {
+  const c = state.campaigns.find((x) => x.id === id);
+  if (
+    c &&
+    (await confirmDialog({
+      title: 'Delete campaign?',
+      body: `“${c.name}” and its ${c.scenes.length} scene(s) will be permanently deleted. This can’t be undone.`,
+    }))
+  )
+    sync.send({ type: 'campaign/delete', id });
+}
+
+// The Campaign-lifecycle bridge (ADR-0016): the File menu triggers Export / Rename
+// / Delete by clicking the hidden #campaign-bridge button that carries the Active
+// Campaign's id (renderCampaignBridge). This delegated handler dispatches them.
+campaignBridgeEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+  if (action === 'campaign-export') exportCampaign(id);
+  else if (action === 'campaign-rename') renameCampaign(id);
+  else if (action === 'campaign-delete') deleteCampaign(id);
+});
+
+// The library-level per-Campaign collapse state is retired (ADR-0018): the sidebar
+// shows one Campaign now, so there is nothing to fold between — it always renders
+// expanded (<details open>).
 
 document.querySelector('[data-action="new-campaign"]').addEventListener('click', async () => {
   const name = await promptDialog({
@@ -4547,17 +6461,124 @@ document.querySelector('[data-action="new-campaign"]').addEventListener('click',
     placeholder: 'Untitled campaign',
     confirmLabel: 'Create',
   });
-  if (name) sync.send({ type: 'campaign/create', name });
+  if (!name) return;
+  // The client mints the Campaign id and sends it (ADR-0018 §3.9), so the activation
+  // can key on a real id the moment the create lands. The server honours a well-formed,
+  // non-colliding id and otherwise echoes campaign/create-rejected (onCreateRejected).
+  const id = crypto.randomUUID();
+  sync.send({ type: 'campaign/create', id, name });
+  // Creating a Campaign makes it the Active Campaign — check-then-pend against the
+  // broadcast that will carry it (which stops any current presentation via the
+  // invariant, blanking the Viewer if a Scene was On Air).
+  activateOnceAvailable(id);
 });
+
+// Decode the base64 archive the desktop picker (#74) hands back into an
+// ArrayBuffer, the same shape the browser's file.arrayBuffer() yields — so the
+// import flow below is identical whichever way the bytes arrived.
+function base64ToArrayBuffer(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+// Run the all-or-nothing import for an archive's bytes (an ArrayBuffer): peek to
+// validate + detect a name collision, resolve Keep Both / Replace when one is
+// found, then commit. Shared verbatim by the browser file-input path and the
+// desktop native-Open path (#74) — the ONLY thing that differs between them is
+// how the bytes are acquired; this collision handling is never duplicated.
+async function runCampaignImport(bytes) {
+  // One pill spans the whole import: % while the archive uploads, then a spin
+  // through the server-side validate. Failures hand off to the modal below (it
+  // carries the server's specific reason), so the pill only shows progress and
+  // success — it dismisses without a failure flash when the modal takes over.
+  const task = startProgress('Uploading campaign…');
+  try {
+    // Peek first: the server validates the archive and reports whether the name
+    // collides with an existing campaign. Writes nothing.
+    const peek = await uploadWithProgress(
+      '/api/import/peek',
+      { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+      (f) => task.fraction(f),
+    );
+    task.indeterminate('Validating campaign…');
+    const peekData = peek.json();
+    if (!peek.ok) {
+      task.dismiss();
+      await importFailed(peekData.error);
+      return;
+    }
+    const { name, collisionId } = peekData;
+    let query = 'mode=new';
+    if (collisionId != null) {
+      const choice = await collisionDialog({ name });
+      if (choice === null) {
+        task.dismiss(); // Cancel — nothing written.
+        return;
+      }
+      if (choice === 'replace') {
+        query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
+      }
+    }
+    // Commit: send the same bytes. On success the WS broadcast re-renders the
+    // library (appended, or in the replaced campaign's slot) — nothing to do here.
+    // The upload fraction drives the pill first; once the bytes land the server
+    // generates each Scene's Pyramid and streams import/progress, which
+    // onImportProgress folds into this same pill via activeImportTask.
+    task.label('Importing campaign…').fraction(0);
+    activeImportTask = task;
+    const commit = await uploadWithProgress(
+      `/api/import?${query}`,
+      { headers: { 'Content-Type': 'application/zip' }, body: bytes },
+      (f) => task.fraction(f),
+    );
+    if (commit.ok) {
+      task.done();
+      // An import rewrites Scenes wholesale — in replace mode, over Scenes that
+      // may be sitting under a live Undo History. Every stack is stale against
+      // what just landed, so drop the lot (ADR-0021).
+      undoHistory.clearAll();
+      discardVisionStep();
+      pushEditMenuState();
+      // Importing a Campaign makes the resulting Campaign the Active Campaign (new and
+      // replace modes). Read the id from the response (index.js returns it after the
+      // commit's broadcast, so the broadcast may already have landed) and check-then-pend
+      // against it — race-free either ordering (ADR-0018 §3.9).
+      const { campaignId } = commit.json();
+      if (campaignId) activateOnceAvailable(campaignId);
+    } else {
+      task.dismiss();
+      await importFailed(commit.json().error);
+    }
+  } catch (err) {
+    console.error('Campaign import failed:', err);
+    task.dismiss();
+    await importFailed();
+  } finally {
+    activeImportTask = null;
+  }
+}
 
 // Import a campaign from an .emberforge.zip (ticket 03). Library-level: an import
 // always produces a NEW campaign, so it lives in the header beside New Campaign,
 // not on a row. The server does the work; we pick the file, peek for a name
 // collision, then commit (new / replace) — the state broadcast re-renders us.
-document.querySelector('[data-action="import-campaign"]').addEventListener('click', (e) => {
+document.querySelector('[data-action="import-campaign"]').addEventListener('click', async (e) => {
   // Blur on a pointer click so this header button can't trap a later Space+drag pan
   // (project button-focus ruling). A key-triggered click (detail 0) keeps focus.
   if (e.detail > 0) e.currentTarget.blur();
+
+  // Desktop shell (#74): a native Open dialog instead of a file <input>. The main
+  // process shows the dialog (remembered folder, campaign-archive filter) and
+  // returns the chosen file's bytes; feed them into the SAME import flow below.
+  if (window.emberforge?.isDesktop) {
+    const picked = await window.emberforge.pickCampaignImportFile();
+    if (picked?.canceled) return; // DM backed out of the Open dialog
+    await runCampaignImport(base64ToArrayBuffer(picked.data));
+    return;
+  }
+
   // A throwaway file input: opening the OS picker straight from the click keeps the
   // user gesture, so the browser doesn't block it.
   const picker = document.createElement('input');
@@ -4566,58 +6587,7 @@ document.querySelector('[data-action="import-campaign"]').addEventListener('clic
   picker.addEventListener('change', async () => {
     const file = picker.files?.[0];
     if (!file) return;
-    // One pill spans the whole import: % while the archive uploads, then a spin
-    // through the server-side validate. Failures hand off to the modal below (it
-    // carries the server's specific reason), so the pill only shows progress and
-    // success — it dismisses without a failure flash when the modal takes over.
-    const task = startProgress('Uploading campaign…');
-    try {
-      const bytes = await file.arrayBuffer();
-      // Peek first: the server validates the archive and reports whether the name
-      // collides with an existing campaign. Writes nothing.
-      const peek = await uploadWithProgress(
-        '/api/import/peek',
-        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
-        (f) => task.fraction(f),
-      );
-      task.indeterminate('Validating campaign…');
-      const peekData = peek.json();
-      if (!peek.ok) {
-        task.dismiss();
-        await importFailed(peekData.error);
-        return;
-      }
-      const { name, collisionId } = peekData;
-      let query = 'mode=new';
-      if (collisionId != null) {
-        const choice = await collisionDialog({ name });
-        if (choice === null) {
-          task.dismiss(); // Cancel — nothing written.
-          return;
-        }
-        if (choice === 'replace') {
-          query = `mode=replace&target=${encodeURIComponent(collisionId)}`;
-        }
-      }
-      // Commit: send the same bytes. On success the WS broadcast re-renders the
-      // library (appended, or in the replaced campaign's slot) — nothing to do here.
-      task.label('Importing campaign…').fraction(0);
-      const commit = await uploadWithProgress(
-        `/api/import?${query}`,
-        { headers: { 'Content-Type': 'application/zip' }, body: bytes },
-        (f) => task.fraction(f),
-      );
-      if (commit.ok) {
-        task.done();
-      } else {
-        task.dismiss();
-        await importFailed(commit.json().error);
-      }
-    } catch (err) {
-      console.error('Campaign import failed:', err);
-      task.dismiss();
-      await importFailed();
-    }
+    await runCampaignImport(await file.arrayBuffer());
   });
   picker.click();
 });
@@ -4629,6 +6599,26 @@ function importFailed(message) {
   return confirmDialog({
     title: 'Import failed',
     body: message || 'This campaign could not be imported.',
+    confirmLabel: 'OK',
+  });
+}
+
+// The server refused a client-minted create id (ADR-0018 §3.9) — a malformed or
+// colliding id, never a silent re-mint. The create never broadcasts, so clear the
+// pending activation it can no longer resolve (else it would strand), and surface the
+// failure through the same OK-only modal an import failure uses.
+function onCreateRejected({ id, reason }) {
+  if (pendingActivationCampaignId === id) pendingActivationCampaignId = null;
+  createFailed(reason);
+}
+
+// Surface a create failure in-band, reusing importFailed's OK-only-modal pattern (no
+// toast/notice system exists). The server sends one clear reason; show it, or a
+// fallback when we have none.
+function createFailed(message) {
+  return confirmDialog({
+    title: 'Couldn’t create campaign',
+    body: message || 'This campaign could not be created.',
     confirmLabel: 'OK',
   });
 }
@@ -4682,20 +6672,55 @@ async function imageSize(file) {
   }
 }
 
+// A pre-tiling ("legacy") Scene has a background but no Tile Pyramid. When the DM
+// opens one FOR EDITING — a prep action, never presenting — ask the server to
+// generate the Pyramid from the on-disk original (ADR-0017, legacy migration);
+// its broadcast then re-renders the stage from Tiles, so heavy legacy maps get
+// the same tiled treatment without a big-bang upgrade. Two guards keep this to a
+// single request: `preparingTiles` drops a re-render that fires mid-flight, and
+// `attemptedTiles` (keyed by the exact background) stops a retry storm once a
+// request has completed or failed — a reload (or a genuine background swap, which
+// mints a new filename → a new key) is what re-arms it. A pill reports the
+// "Preparing background…" wait and a clear "Couldn't prepare background" on error.
+const preparingTiles = new Set(); // sceneId with an ensure-tiles request in flight
+const attemptedTiles = new Set(); // `${sceneId}|${file}` already asked this session
+function ensureSceneTiles(sceneId) {
+  const found = findScene(sceneId);
+  const bg = found?.scene.background;
+  if (!bg || bg.tiles) return; // no background, or already tiled — nothing to prepare
+  const key = `${sceneId}|${bg.file}`;
+  if (preparingTiles.has(sceneId) || attemptedTiles.has(key)) return;
+  preparingTiles.add(sceneId);
+  attemptedTiles.add(key);
+  const task = startProgress('Preparing background…'); // starts as a sliding (indeterminate) bar
+  // Only ever `expectedFile`: this trigger fires solely for a legacy, tileless
+  // background (we returned above if it already had a Pyramid), so there is no
+  // baseId to send. The endpoint's race guard still refuses the apply if the
+  // background was replaced underneath while the server was generating.
+  fetch(`/api/scenes/${encodeURIComponent(sceneId)}/ensure-tiles`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedFile: bg.file }),
+  })
+    .then((res) => {
+      if (res.ok) task.done();
+      else task.fail("Couldn't prepare background");
+    })
+    .catch(() => task.fail("Couldn't prepare background"))
+    .finally(() => preparingTiles.delete(sceneId));
+}
+
 async function uploadBackground(sceneId, file) {
   if (!sceneId || !file || !file.type.startsWith('image/')) return;
-  let size;
-  try {
-    size = await imageSize(file);
-  } catch {
-    return; // an undecodable file just does nothing
-  }
-  // Map images run to many MB, so show a real upload read-out. No local state
-  // change: the server's broadcast re-renders the stage/thumb.
+  // The server is the sole source of Scene Space now (ADR-0017): it reads the
+  // native dimensions itself and builds the Tile Pyramid, so the client no longer
+  // probes the image — it just POSTs the original bytes. Map images run to many
+  // MB, so show a real upload read-out; the server's broadcast re-renders the
+  // stage/thumb once the Pyramid is published.
   const task = startProgress('Uploading background…');
   try {
     const res = await uploadWithProgress(
-      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${size.w}&h=${size.h}`,
+      `/api/scenes/${encodeURIComponent(sceneId)}/background`,
       { headers: { 'Content-Type': file.type }, body: file },
       (f) => task.fraction(f),
     );
@@ -4706,57 +6731,24 @@ async function uploadBackground(sceneId, file) {
   }
 }
 
-function loadImage(url) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
-    img.src = url;
-  });
-}
-
-// Rotate the Scene's background 90° (the pixels themselves, so Scene Space swaps to
-// match). The browser re-encodes the rotated image and re-POSTs it as the background,
-// reusing the upload path — so the server resizes the Fog mask and re-clamps the
-// Camera to the new dimensions for free (like any Replace). Overlays keep their
-// Scene-Space placement, as they do on any background swap.
+// Rotate the Scene's background 90°. The turn is entirely server-side now
+// (ADR-0017, issue #86): the browser POSTs a direction and the server rotates the
+// retained original and regenerates the Tile Pyramid — so no browser path decodes
+// the whole original. Reusing the set-background path server-side, the Scene Space
+// transposes and the Camera and Fog are re-clamped exactly as on any Replace;
+// Overlays keep their Scene-Space placement. `expectedFile` guards the rotate
+// against a background that was replaced underneath.
 async function rotateBackground(sceneId, dir) {
   const found = findScene(sceneId);
   const bg = found?.scene.background;
   if (!bg) return;
-  let img;
-  try {
-    img = await loadImage(bgUrl(found.campaign.id, sceneId, bg.file));
-  } catch {
-    return;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = bg.h; // dimensions swap on a 90° turn
-  canvas.height = bg.w;
-  const ctx = canvas.getContext('2d');
-  if (dir === 'cw') {
-    ctx.translate(canvas.width, 0);
-    ctx.rotate(Math.PI / 2);
-  } else {
-    ctx.translate(0, canvas.height);
-    ctx.rotate(-Math.PI / 2);
-  }
-  ctx.drawImage(img, 0, 0);
-  const type = bg.mime && bg.mime.startsWith('image/') ? bg.mime : 'image/png';
-  // The re-encode (toBlob) is the slow, unmeasurable part, so the pill spins
-  // through it, then switches to a real read-out while the bytes upload.
   const task = startProgress('Rotating background…');
-  const blob = await new Promise((res) => canvas.toBlob(res, type));
-  if (!blob) {
-    task.fail('Rotate failed');
-    return;
-  }
   try {
-    const res = await uploadWithProgress(
-      `/api/scenes/${encodeURIComponent(sceneId)}/background?w=${canvas.width}&h=${canvas.height}`,
-      { headers: { 'Content-Type': blob.type || type }, body: blob },
-      (f) => task.label('Uploading background…').fraction(f),
-    );
+    const res = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/rotate-background`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, expectedFile: bg.file }),
+    });
     if (res.ok) task.done();
     else task.fail('Rotate failed');
   } catch {
@@ -4796,6 +6788,26 @@ stageEl.addEventListener('click', (e) => {
   if (e.target.closest('[data-action="pick-bg"], [data-action="replace-bg"]')) filePicker.click();
   const live = e.target.closest('[data-action="go-live"]');
   if (live) sync.send({ type: 'present', sceneId: live.dataset.id });
+  // Home / campaign-empty affordances live on the stage (the sidebar is hidden in
+  // Landing). New / Import click the hidden #menu-bridge controls — the same DOM
+  // controls the File menu drives (ADR-0016) — so their flows are never
+  // duplicated; Open reactivates a Campaign; New scene reuses the shared prompt.
+  const home = e.target.closest('[data-action]');
+  if (!home || !stageEl.contains(home)) return;
+  switch (home.dataset.action) {
+    case 'new-campaign':
+      document.querySelector('#menu-bridge [data-action="new-campaign"]')?.click();
+      break;
+    case 'import-campaign':
+      document.querySelector('#menu-bridge [data-action="import-campaign"]')?.click();
+      break;
+    case 'open-campaign':
+      activateCampaign(home.dataset.id);
+      break;
+    case 'new-scene':
+      promptNewScene(home.dataset.campaign);
+      break;
+  }
 });
 stageEl.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-action="pick-bg"]')) {
@@ -4804,9 +6816,19 @@ stageEl.addEventListener('keydown', (e) => {
   }
 });
 
-// Drag-and-drop an image file anywhere on the stage to set/replace the Presented
-// Scene's background. Only reacts to a file drag (not internal library reorders)
-// and only when something is presented to receive it.
+// OS drag-and-drop image import (ticket #75). Only intercepts drops that carry
+// actual files from the OS — not the app's internal library / group reorders
+// (those set dataTransfer.types to ['text/plain'] or similar, never 'Files').
+//
+// Routing rule: if the Scene has no background yet, the first dropped image
+// becomes the background (so a DM can drop a map directly from the file manager).
+// Once a background exists every dropped image is added as an overlay instead,
+// so subsequent drops augment without clobbering the map the DM chose. Multiple
+// files dropped at once follow the same rule — at most one background per drop
+// (the first), then overlays.
+//
+// Unsupported types and files over 64 MB are rejected via a progress-pill
+// task.fail(), matching how the existing upload functions surface errors.
 function draggingFiles(e) {
   return [...(e.dataTransfer?.types ?? [])].includes('Files');
 }
@@ -4822,11 +6844,33 @@ stageEl.addEventListener('drop', (e) => {
   if (!editingSceneId || !draggingFiles(e)) return;
   e.preventDefault();
   stageEl.classList.remove('is-drop');
-  const file = e.dataTransfer.files[0];
-  if (!file) return;
-  // A drop on the stage sets/replaces the background — the map's primary image.
-  // Overlays are added deliberately from the inspector's Overlays section (+ Add).
-  uploadBackground(editingSceneId, file);
+
+  const raw = [...e.dataTransfer.files];
+  if (raw.length === 0) return;
+
+  const { accepted, rejected } = filterDropFiles(raw);
+
+  // Surface rejected files via the progress-pill error channel so feedback is
+  // consistent with the rest of the upload validation UI.
+  const msg = rejectionMessage(rejected);
+  if (msg) {
+    const task = startProgress('Drop rejected');
+    task.fail(msg);
+  }
+
+  if (accepted.length === 0) return;
+
+  const found = findScene(editingSceneId);
+  const hasBackground = Boolean(found?.scene.background);
+  const routed = dropRoute(accepted, hasBackground);
+
+  for (const { file, route } of routed) {
+    if (route === 'background') {
+      uploadBackground(editingSceneId, file);
+    } else {
+      uploadOverlay(editingSceneId, file);
+    }
+  }
 });
 
 // --- camera framing ---------------------------------------------------------
@@ -4958,19 +7002,88 @@ function resetView() {
   applyView();
 }
 
-// Paint the current transform onto the live canvas and refresh the zoom readout.
+// Write the current pan/zoom onto the live canvas and refresh the zoom readout.
 // `--zoom` is published so the chrome layered over the map (the Camera frame, its
 // grab handles, and Measurement rulers) can counter-scale by 1/zoom in CSS and
-// hold a constant on-screen size at any zoom.
-function applyView() {
+// hold a constant on-screen size at any zoom. Split out from applyView() so the
+// hot gesture path can write the transform without the label's forced reflow
+// (clampCamLabel reads getBoundingClientRect); the frame flush does the label
+// once. This function reads nothing — pure writes, no layout thrash.
+function writeViewTransform() {
   const c = stageEl.querySelector('[data-canvas]');
   if (c) {
     c.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
     c.style.setProperty('--zoom', String(view.zoom));
   }
   if (sbZoomEl) sbZoomEl.textContent = `${Math.round(view.zoom * 100)}%`;
+  invalidateCanvasRect(); // the canvas just moved/scaled; the cached rect is stale
+}
+
+// The transform plus the label clamp. Used by the one-shot callers (a fresh
+// stage rebuild, resetView, the +/- zoom buttons) where a single forced reflow
+// is fine. The continuous pan/wheel path goes through scheduleView() instead.
+function applyView() {
+  writeViewTransform();
+  cullBackgroundTiles();
   clampCamLabel();
 }
+
+// Pan and wheel fire far above the frame rate on high-Hz mice and trackpads;
+// writing the transform (and forcing the label's reflow) on every raw event
+// pegs the CPU. Coalesce to one visual update per frame: the handlers record
+// intent into `view` (a pan) or `pendingZoom` (a wheel burst), and this flush
+// applies it once. A wheel burst accumulates its factor onto the pending target
+// and pins the last cursor point, so N notches in a frame cost one zoom solve.
+let viewFlushQueued = false;
+let pendingZoom = null; // { x, y, zoom } target for a coalesced wheel/zoom burst
+function flushView() {
+  viewFlushQueued = false;
+  if (pendingZoom) {
+    const { x, y, zoom } = pendingZoom;
+    pendingZoom = null;
+    zoomAt(x, y, zoom); // synchronous pin math + its own single label clamp
+  } else {
+    applyView();
+  }
+}
+function scheduleView() {
+  if (viewFlushQueued) return;
+  viewFlushQueued = true;
+  requestAnimationFrame(flushView);
+}
+
+// Cached on-screen rect of the Scene canvas. The hover/move path reads it on
+// every pointermove — to map screen → Scene Space for the coordinate readout,
+// the fog-brush cursor, and wall/door snapping. Calling getBoundingClientRect
+// there forced a synchronous layout of the whole map DOM on every move, and
+// because Blink couples SVG layout with paint, that re-rasterised every full-
+// scene SVG layer (grid, walls, measures — all non-scaling-stroke). On a busy
+// Scene that is the "whole map flashes green on hover" jank; an empty Scene
+// barely notices. The rect only changes when the canvas moves or resizes, so
+// cache it and recompute lazily. (Firefox stayed smooth because it doesn't
+// couple the two the same way.)
+let canvasRectCache = null;
+function canvasRect() {
+  const c = stageEl.querySelector('[data-canvas]');
+  if (!c) return null;
+  if (!canvasRectCache) canvasRectCache = c.getBoundingClientRect();
+  return canvasRectCache;
+}
+function invalidateCanvasRect() {
+  canvasRectCache = null;
+}
+// The stage container is stable across scene rebuilds; observing it catches every
+// size change (window, library collapse, inspector) without enumerating them. A
+// scroll anywhere can shift the canvas's viewport position without resizing it,
+// so drop the cache on scroll too. Pan/zoom invalidate directly (writeViewTransform).
+// A resize changes which background Tiles are on screen (the viewport grew or
+// shrank), so re-cull too — through scheduleView so it's coalesced to one rAF and
+// never re-enters layout inside the observer callback.
+new ResizeObserver(() => {
+  invalidateCanvasRect();
+  scheduleView();
+}).observe(stageEl);
+window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true });
 
 // Keep the Camera label readable when the frame's top-left corner is panned or
 // zoomed out of view: nudge it along the inside of the frame so it hugs the
@@ -5006,11 +7119,13 @@ function zoomAt(clientX, clientY, nextZoom) {
   const fx = (clientX - before.left) / before.width;
   const fy = (clientY - before.top) / before.height;
   view.zoom = z;
-  applyView();
+  writeViewTransform();
   const after = c.getBoundingClientRect();
   view.panX += clientX - (after.left + fx * after.width);
   view.panY += clientY - (after.top + fy * after.height);
-  applyView();
+  writeViewTransform();
+  cullBackgroundTiles(); // re-cull the Tile layer to the new zoom/pan (rAF-throttled path)
+  clampCamLabel(); // one label reflow for the whole zoom step, not one per write
 }
 
 // Zoom by a factor about the viewport centre (used by the +/- buttons).
@@ -5048,7 +7163,11 @@ stageEl.addEventListener(
   (e) => {
     if (!stageEl.querySelector('[data-canvas]')) return;
     e.preventDefault();
-    zoomAt(e.clientX, e.clientY, view.zoom * Math.exp(-e.deltaY * 0.0015));
+    // Accumulate the notch onto any zoom already pending this frame, pinning the
+    // latest cursor point; the frame flush solves it once (see scheduleView).
+    const base = pendingZoom ? pendingZoom.zoom : view.zoom;
+    pendingZoom = { x: e.clientX, y: e.clientY, zoom: base * Math.exp(-e.deltaY * 0.0015) };
+    scheduleView();
     scheduleSaveViewState(); // coalesce a wheel burst into one write (ticket 08)
   },
   { passive: false },
@@ -5081,7 +7200,7 @@ function onPanMove(e) {
   if (!panDrag) return;
   view.panX = panDrag.panX + (e.clientX - panDrag.startX);
   view.panY = panDrag.panY + (e.clientY - panDrag.startY);
-  applyView();
+  scheduleView(); // coalesce high-Hz pointermove into one transform write per frame
 }
 function onPanUp() {
   window.removeEventListener('pointermove', onPanMove);
@@ -5246,13 +7365,12 @@ fogDisplayEl?.addEventListener('click', () => {
 // and drive the Fog brush ring (criterion 7).
 stageEl.addEventListener('pointermove', (e) => {
   const scene = editingScene()?.scene.background;
-  const canvas = stageEl.querySelector('[data-canvas]');
-  if (!scene || !canvas) {
+  const rect = canvasRect();
+  if (!scene || !rect) {
     if (sbPosEl) sbPosEl.textContent = '—';
     updateFogCursor(null);
     return;
   }
-  const rect = canvas.getBoundingClientRect();
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   if (sbPosEl) {
@@ -5322,7 +7440,7 @@ let objSendScheduled = false; // rAF-coalesced send, at most one per frame
 
 stageEl.addEventListener('pointerdown', (e) => {
   if (!isSelectTool() || isPanGesture(e) || e.button !== 0) return;
-  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-wall-vertex], .token-chip, .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
+  if (e.target.closest('.measure-handles, [data-rotate-grip], [data-light-grip], [data-effect-hit], [data-effect-grip], [data-wall-vertex], .token-chip, .tool-bar, .stage-badge, [data-action], button, input, a, label')) {
     return; // those surfaces run their own gestures
   }
   // A Token chip is SVG, not a <button> like a Light marker, so it isn't caught
@@ -5609,6 +7727,15 @@ function beginGroupMove(e, scene) {
                 },
     ),
   };
+  // Coalescing (ADR-0021): the whole drag is ONE Undo entry, so the pre-drag
+  // geometry is captured here at pointerdown and the entry is committed at
+  // pointerup — not per streamed frame, which would make Cmd-Z nudge the Object
+  // back a frame at a time. Only a move drag arms this; a resize or rotate drag
+  // builds its objDrag elsewhere and joins the rail in a later slice.
+  objDrag.undo = {
+    label: moveUndoLabel(movable),
+    before: objDrag.items.map((item) => ({ objectId: item.id, patch: dragPatch(item, 'start') })),
+  };
   canvas.setPointerCapture?.(e.pointerId);
   window.addEventListener('pointermove', onObjMove);
   window.addEventListener('pointerup', onObjUp, { once: true });
@@ -5716,9 +7843,76 @@ function snapOverlayScale(d, item) {
 
 function onObjUp() {
   window.removeEventListener('pointermove', onObjMove);
-  if (objDrag) sendObjDrag(); // flush the final geometry before releasing
+  if (objDrag) {
+    sendObjDrag(); // flush the final geometry before releasing
+    // The whole gesture lands on the stack as one step, against where it ended.
+    commitMoveUndo(objDrag, objDrag.items.map((item) => ({ objectId: item.id, patch: dragPatch(item, 'end') })));
+  }
   objDrag = null;
   render(); // rebuild from the (soon-to-be-echoed) authoritative state
+}
+
+// The action name a move drag shows in the Edit menu ("Undo Move Goblin"). One
+// Object reads by its display name — the DM's own label when it has one — so the
+// menu names the thing that actually moved.
+function moveUndoLabel(movable) {
+  if (selectedGroupId) return 'Move Group';
+  if (movable.length === 1) return `Move ${objectDisplayName(movable[0])}`;
+  return `Move ${movable.length} Objects`;
+}
+
+// Commit a finished move gesture to the Undo History as a single entry. `before`
+// (snapshotted at pointerdown, on the gesture's own `undo` descriptor) and
+// `after` are both lists of { objectId, patch }: both directions replay ordinary
+// object/update messages — the same ones the gesture itself streamed — so
+// undoing syncs to the Viewer with no new server contract (ADR-0021). A press
+// that selected without moving anything records nothing.
+function commitMoveUndo(d, after) {
+  if (!d?.undo || !after) return; // not a move gesture, or it never moved
+  const before = d.undo.before;
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const sceneId = d.sceneId;
+  const send = (patches) => () => {
+    for (const p of patches) sync.send({ type: 'object/update', id: sceneId, objectId: p.objectId, patch: p.patch });
+  };
+  // Dragging a Token, a Light, a Wall vertex or a Door moves what the party can
+  // see, and with Player Vision on the drag stamped Explored the whole way. The
+  // snapshot it is judged against was taken at the press, before the first frame
+  // (issue #107); a Group move counts if any member is one of those.
+  const vision =
+    stampingExplored(sceneId) && touchesVision(sceneObjects(findScene(sceneId)?.scene), before.map((p) => p.objectId));
+  pushUndoEntry(sceneId, { label: d.undo.label, undo: send(before), redo: send(after) }, vision);
+}
+
+// Where a single-Object gesture landed, in the same list form. A Token chip, a
+// Light marker, an Effect body and a Door line each run their own gesture loop
+// (each paints its own chrome in place) and stream one patch, held in `d.patch`
+// — the very message the gesture last sent. Null when it never moved.
+function pointMoveAfter(d) {
+  return d?.patch ? [{ objectId: d.id, patch: d.patch }] : null;
+}
+
+// The geometry patch for one dragged item, at the `'start'` snapshot taken at
+// pointerdown or where it stands at the `'end'`. One shape for both, so the Undo
+// entry replays exactly the message the drag streamed, just pointed the other way.
+function dragPatch(item, phase) {
+  const start = phase === 'start';
+  if (item.type === 'overlay') return { ...(start ? item.startRect : item.rect) };
+  if (item.type === 'text') {
+    const t = start ? item.startT : item.t;
+    return { x: t.x, y: t.y, w: t.w, size: t.size };
+  }
+  if (item.type === 'drawing') {
+    const dr = start ? item.startD : item.d;
+    return { strokes: dr.strokes, thickness: dr.thickness };
+  }
+  if (item.type === 'light' || item.type === 'token') {
+    const l = start ? item.startL : item.l;
+    return { x: l.x, y: l.y };
+  }
+  return start
+    ? { origin: { ...item.startOrigin }, end: { ...item.startEnd } }
+    : { origin: item.m.origin, end: item.m.end };
 }
 
 // Move each dragged element in place — no re-render, so the node under the
@@ -5967,15 +8161,24 @@ function onRotUp() {
 window.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isWallTool() || isDoorTool() || isTokenTool()) && selection.size) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && (isSelectTool() || isLightTool() || isEffectTool() || isWallTool() || isDoorTool() || isTokenTool()) && selection.size) {
     e.preventDefault();
     for (const o of selectedObjects()) {
       selection.delete(o.id);
       sendObject({ type: 'object/remove', objectId: o.id });
     }
-  } else if (e.key === 'Escape' && (selection.size || cameraSelected)) {
-    clearSelection();
-    render();
+  } else if (e.key === 'Escape') {
+    // Escape does the nearest thing: drop a live pick first; otherwise put the
+    // active tool away, back to the neutral Select pointer (the Figma/Excalidraw
+    // idiom). An in-progress gesture, wall/door trace, placement, or open variant
+    // dropdown consumes Escape through its own handler, so the tool only clears
+    // when the editor is otherwise idle — one press, one effect.
+    if (selection.size || cameraSelected) {
+      clearSelection();
+      render();
+    } else if (!isSelectTool() && !pointerGestureInFlight() && !wallDraw && !doorDraw && !effectTrace && !openToolMenu) {
+      setActiveTool('select');
+    }
   }
 });
 
@@ -6017,6 +8220,8 @@ window.addEventListener('keydown', (e) => {
       patch = { strokes: translateDrawing(o, dx, dy).strokes, thickness: o.thickness };
     } else if (o.type === 'light' || o.type === 'token') {
       patch = { x: o.x + dx, y: o.y + dy };
+    } else if (o.type === 'effect') {
+      patch = { shape: { x: o.shape.x + dx, y: o.shape.y + dy } };
     } else {
       // measurement
       patch = {
@@ -6242,9 +8447,46 @@ function dmLightTick() {
   lightClock = requestAnimationFrame(dmLightTick);
 }
 
+// The Effect shimmer's own clock: a second self-terminating rAF loop, alive only
+// while the edited Scene has a shown, animated Effect Region — a Scene without
+// one costs zero per-frame work (ADR-0019). Independent of the light loop
+// because an Effect paints its own canvas at its z-slot, not the illumination
+// buffer, and shows regardless of whether lighting is applied. Reduced motion
+// never starts it, so a region holds its still field — the required fallback;
+// and it yields during any drag (the light-loop rule), where the drag painter
+// repaints the region from its own patched state.
+let effectClock = null;
+function ensureDmEffectLoop() {
+  if (effectClock == null) effectClock = requestAnimationFrame(dmEffectTick);
+}
+function dmEffectTick() {
+  effectClock = null;
+  const scene = editingScene()?.scene;
+  if (!scene?.background || reducedMotion?.matches) return;
+  if (pointerGestureInFlight()) return;
+  // No canvas in the DOM means no shown region to animate (the layer() guard
+  // already dropped Hidden regions that aren't being placed).
+  if (!stageEl.querySelector('[data-effect]')) return;
+  if (!sceneEffects(scene).some((o) => effectShows(o) && effectAnimates(o))) return;
+  paintDmEffects(scene, performance.now() / 1000);
+  effectClock = requestAnimationFrame(dmEffectTick);
+}
+
 function ensureDmFog(scene, campaign) {
-  // Fog undo history belongs to one Scene; drop it when the presented Scene changes.
-  if (dmFog.sceneId !== scene.id) fogUndo = [];
+  // A Scene change clears nothing any more: a stroke's undo step lives in the
+  // shared per-Scene Undo History (issue #106), which deliberately survives
+  // switching Scenes and back, and it restores cells by index — so the mask this
+  // reloads from the PNG is a perfectly good target for it.
+  //
+  // A *reshaped* mask is the one exception. The Fog resolution follows the Scene
+  // Space, so this Scene's background has been swapped under us — an edit
+  // deliberately outside Undo (ADR-0021), and one that voids every Fog step in
+  // this Scene's history: they name cells in a mask that no longer exists. Rather
+  // than leave the DM pressing Cmd-Z through steps that quietly do nothing, the
+  // Scene's history goes, the same as when another window edits it.
+  if (dmFog.sceneId === scene.id && dmFog.mask && (dmFog.mask.w !== scene.fog.w || dmFog.mask.h !== scene.fog.h)) {
+    dropUndoHistoryForScene(scene.id);
+  }
   const fresh =
     dmFog.sceneId !== scene.id ||
     !dmFog.mask ||
@@ -6254,6 +8496,9 @@ function ensureDmFog(scene, campaign) {
     paintDmFogCanvas();
     return;
   }
+  // A mask is about to be replaced wholesale, so any pending Explored snapshot
+  // names cells of a mask that is going (issue #107).
+  discardVisionStep();
   const token = ++fogLoadToken;
   dmFog = { sceneId: scene.id, mask: null };
   const url = scene.fog.file
@@ -6295,7 +8540,13 @@ function paintDmFogCanvas(override = null) {
   // reveal, streamed and persisted (throttled) so the Viewer's Explored region
   // and a reload both keep it. The hide brush still wins: it runs on the same
   // mask and a later vision pass only re-reveals what is currently visible.
-  if (stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
+  //
+  // Permanent with one exception (issue #107): Undo of the edit that caused a
+  // reveal takes it back, and while such a step is settling the stamp is held
+  // off — the Scene here is the one the step just reverted *to*, but only once
+  // its echo has landed, and until then this pass would put the reveal straight
+  // back from the Wall it hasn't yet restored.
+  if (!visionStampHeld() && stampVisionReveal(dmFog.mask, visMask)) scheduleVisionPersist();
   drawFogMask(canvas, dmFog.mask, FOG_DM_VISION_STYLE, visMask);
 }
 
@@ -6391,8 +8642,18 @@ stageEl.addEventListener('pointerdown', (e) => {
   if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
     return; // only the map surface paints
   }
-  fogDrag = { sceneId: scene.id, scene: scene.background, campaign: presented.campaign, rect, last: null };
-  pushFogUndo(scene.id); // snapshot the pre-stroke mask so Ctrl-Z can undo this stroke
+  fogDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    campaign: presented.campaign,
+    rect,
+    last: null,
+    // The stroke's undo step (issue #106): the mask as it stands before the first
+    // stamp, and the brush the Edit menu will name. The entry itself is recorded
+    // on release, when the whole stroke is one step's worth of change.
+    before: captureFogMask(scene.id),
+    mode: fogBrush.mode,
+  };
   e.preventDefault();
   canvas.setPointerCapture?.(e.pointerId);
   paintFogAt(e.clientX, e.clientY);
@@ -6410,6 +8671,7 @@ function onFogUp() {
     flushFogStamps(); // send the tail before we tear down
     const drag = fogDrag;
     fogDrag = null;
+    commitFogStroke(drag); // the whole stroke, as one step on the Undo History
     persistFog(drag.sceneId, drag.campaign); // save the finished stroke's authoritative mask
   }
   render(); // rebuild the stage cleanly now the stroke is done
@@ -6429,45 +8691,60 @@ async function persistFog(sceneId, campaign) {
   });
 }
 
-// Snapshot the current mask before a stroke mutates it. Only meaningful once the
-// mask is loaded for the presented Scene; capped so history stays bounded.
-function pushFogUndo(sceneId) {
+// --- Fog on the Undo History (issue #106, ADR-0021) --------------------------
+// A stroke is the one edit with no message to invert, so its entry is a *snapshot
+// command*: the cells the stroke moved, restored on Undo and re-applied on Redo,
+// each PUT so the Viewer re-syncs (fog-undo.js explains why the record is the
+// changed cells and not two whole masks). The stack stores it exactly as it
+// stores a message replay, so a stroke, an Object move and a Grid tweak walk back
+// in the order the DM made them — and Fog gains a Redo it never had.
+
+// A copy of the live mask to compare a change against, or null when there is no
+// mask for this Scene to snapshot.
+function captureFogMask(sceneId) {
+  if (!dmFog.mask || dmFog.sceneId !== sceneId) return null;
+  return { w: dmFog.mask.w, h: dmFog.mask.h, data: dmFog.mask.data.slice() };
+}
+
+// Write one direction of a recorded change back into the live mask, show it, and
+// PUT it. The PUT bumps fog.rev and the server broadcasts, so every other window —
+// the Viewer above all — re-fetches the restored mask; we keep our own live one.
+// Does nothing when there is no mask of that shape to write to: the only way to
+// get here is a Cmd-Z landing in the moment between opening a Scene and its mask
+// finishing its load, since a reshaped mask takes the whole history with it
+// (ensureDmFog).
+function restoreFogCells(sceneId, campaign, diff, direction) {
   if (!dmFog.mask || dmFog.sceneId !== sceneId) return;
-  fogUndo.push({ sceneId, data: dmFog.mask.data.slice() });
-  if (fogUndo.length > FOG_UNDO_MAX) fogUndo.shift();
-}
-
-// Undo the last Fog stroke on the presented Scene: restore the snapshot, repaint,
-// and persist the restored mask so the Viewer re-syncs to it. Returns whether an
-// undo actually happened, so the key handler only swallows Ctrl-Z when it did.
-function undoFog() {
-  const presented = editingScene();
-  const scene = presented?.scene;
-  if (!scene?.fog || !dmFog.mask || dmFog.sceneId !== scene.id) return false;
-  let entry = null;
-  while (fogUndo.length) {
-    const candidate = fogUndo.pop();
-    if (candidate.sceneId === scene.id && candidate.data.length === dmFog.mask.data.length) {
-      entry = candidate;
-      break;
-    }
-  }
-  if (!entry) return false;
-  dmFog.mask.data.set(entry.data);
+  if (!applyMaskDiff(dmFog.mask, diff, direction)) return;
   paintDmFogCanvas();
-  persistFog(scene.id, presented.campaign); // broadcast the restored mask to the Viewer
-  return true;
+  persistFog(sceneId, campaign);
 }
 
-// Ctrl/Cmd-Z undoes the last Fog stroke. Ignored while typing in a field, and it
-// only consumes the shortcut when an undo actually fired.
-window.addEventListener('keydown', (e) => {
-  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
-  if (e.key !== 'z' && e.key !== 'Z') return;
-  const t = e.target;
-  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
-  if (undoFog()) e.preventDefault();
-});
+// The pair of commands that undo and redo a change already made to the live mask,
+// `before` being the snapshot taken ahead of it — or null when the mask didn't
+// actually move, which is a press that painted nothing and deserves no step.
+function fogSnapshotCommands(sceneId, campaign, before) {
+  if (!before || !dmFog.mask || dmFog.sceneId !== sceneId) return null;
+  const diff = maskDiff(before, dmFog.mask);
+  if (!diff) return null;
+  const restore = (direction) => () => restoreFogCells(sceneId, campaign, diff, direction);
+  return { undo: restore('undo'), redo: restore('redo') };
+}
+
+// Record a finished stroke as one step. Called on pointerup, not per frame: the
+// whole stroke is one gesture and one Cmd-Z, the same bargain a drag makes.
+//
+// The step covers whatever moved in the mask while the brush was down, which with
+// Player Vision on can include Explored a Token's Vision stamped mid-stroke
+// (paintDmFogCanvas stamps as it repaints). Undoing the stroke retracts that
+// sliver too — the direction ADR-0021 already takes for a vision-affecting edit,
+// and what issue #107 makes uniform; the repaint on the way back re-stamps
+// anything the party can still see.
+function commitFogStroke(drag) {
+  const commands = fogSnapshotCommands(drag.sceneId, drag.campaign, drag.before);
+  if (!commands) return;
+  pushUndoEntry(drag.sceneId, { label: fogStrokeLabel(drag.mode), ...commands });
+}
 
 // A Fog stroke relayed from another DM window (the server never echoes our own):
 // replay it into our live mask so both windows stay in step.
@@ -6475,6 +8752,9 @@ function onRelayedFogStroke(msg) {
   const presented = editingScene();
   if (!presented?.scene.background || msg.id !== presented.scene.id) return;
   if (!dmFog.mask || dmFog.sceneId !== presented.scene.id) return;
+  // Somebody else is about to write this mask: close our open Explored step
+  // first, so their stroke can't be folded into our step (issue #107).
+  sealVisionStep();
   for (const stamp of msg.stamps ?? []) {
     stampFog(dmFog.mask, sceneStampToMask(stamp, presented.scene.background, dmFog.mask));
   }
@@ -7180,6 +9460,9 @@ stageEl.addEventListener('pointerdown', (e) => {
     light: { ...o },
     mode: grip ? 'radius' : 'move',
     patch: null,
+    // A marker move is the Light gesture on the Undo rail this slice; a radius
+    // drag is a resize and joins later.
+    undo: grip ? null : { label: `Move ${objectDisplayName(o)}`, before: [{ objectId: id, patch: { x: o.x, y: o.y } }] },
   };
   // No pointer capture: the select render above already rebuilt the canvas
   // node (capturing on the detached one throws), and the window listeners
@@ -7261,7 +9544,445 @@ function onLightUp() {
   if (lightDrag?.patch) {
     sync.send({ type: 'object/update', id: lightDrag.sceneId, objectId: lightDrag.id, patch: lightDrag.patch });
   }
+  commitMoveUndo(lightDrag, pointMoveAfter(lightDrag)); // one drag, one step
   lightDrag = null;
+  render();
+}
+
+// --- effects (ADR-0019) ----------------------------------------------------
+
+// The object/add payload for a new Effect Region: the tool's current look knobs
+// (kind, colour, feather, density/speed) around the placed `shape` — a circle
+// from the press-drag or a polygon from the trace, the one thing the two
+// placement gestures differ on. Born Shared at the server (ADR-0019).
+function effectAddObject(shape) {
+  return {
+    type: 'effect',
+    kind: effectTool.kind,
+    shape,
+    color: effectTool.color,
+    feather: effectTool.feather,
+    density: effectTool.density,
+    speed: effectTool.speed,
+  };
+}
+
+// Place an Effect Region: press-drag on the map with the Effect tool. The circle
+// variant presses the centre and drags out to the radius (the Measurement-circle
+// idiom); the rectangle variant drags a bounding box corner to corner, born
+// un-rotated (#101). The preview canvas paints the real feathered glow as it
+// grows; the release commits it (object/add, born Shared). A press on an existing
+// region's body, rim grip or a rect handle picks/drags it instead (the handler
+// below takes it).
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isEffectTool() || isEffectPolygonTool() || isPanGesture(e)) return; // the polygon variant traces instead
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a placement
+  if (e.target.closest('[data-effect-hit], [data-effect-grip], [data-effect-handle], [data-effect-rotate]')) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface places an Effect
+  }
+  e.preventDefault();
+  if (selection.size) clearSelection(); // placing on the empty map drops a stale pick (the echo repaints)
+  const start = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  effectPlace = {
+    mode: isEffectRectTool() ? 'rect' : 'circle',
+    scene: scene.background,
+    rect,
+    centre: start, // the circle's centre / the rect's first corner
+    r: 0,
+    shape: null, // the live rect shape (rect mode)
+  };
+  canvas.setPointerCapture?.(e.pointerId);
+  window.addEventListener('pointermove', onEffectPlaceMove);
+  window.addEventListener('pointerup', onEffectPlaceUp, { once: true });
+});
+
+function onEffectPlaceMove(e) {
+  const d = effectPlace;
+  if (!d) return;
+  const p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  let shape;
+  if (d.mode === 'rect') {
+    // Bounding box from the pressed corner to the cursor, born un-rotated.
+    shape = { type: 'rect', x: Math.min(d.centre.x, p.x), y: Math.min(d.centre.y, p.y), w: Math.abs(p.x - d.centre.x), h: Math.abs(p.y - d.centre.y), rotation: 0 };
+    d.shape = shape;
+  } else {
+    d.r = Math.hypot(p.x - d.centre.x, p.y - d.centre.y);
+    shape = { type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r };
+  }
+  const canvas = stageEl.querySelector('[data-effect-preview]');
+  if (canvas) {
+    paintEffect(canvas, {
+      effect: { ...effectTool, shape, visible: true, shared: true },
+      background: d.scene,
+      onViewer: false,
+    });
+  }
+}
+
+function onEffectPlaceUp() {
+  window.removeEventListener('pointermove', onEffectPlaceMove);
+  const d = effectPlace;
+  effectPlace = null;
+  // Commit the region as a persisted Object — the server mints the id and the
+  // echo renders it into the stack on every window (ADR-0007). An empty region
+  // (a zero radius, or a rect with no extent on either axis) is a stray click,
+  // not a placement.
+  if (d && d.mode === 'rect' && d.shape && d.shape.w > 0 && d.shape.h > 0) {
+    sendObject({ type: 'object/add', object: effectAddObject(d.shape) });
+  } else if (d && d.mode !== 'rect' && d.r > 0) {
+    sendObject({ type: 'object/add', object: effectAddObject({ type: 'circle', x: d.centre.x, y: d.centre.y, r: d.r }) });
+  }
+  render(); // rebuild the stage cleanly now the placement is done
+}
+
+// Escape cancels an in-progress placement, dropping the preview without committing.
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && effectPlace) {
+    window.removeEventListener('pointermove', onEffectPlaceMove);
+    effectPlace = null;
+    render();
+  }
+});
+
+// Grab an Effect under Select or the Effect tool: its body moves it; a circle's
+// rim grip resizes it; a rect's Overlay handles resize it and its rotate arm
+// spins it (#101) — all live (chrome and glow repaint in place, rAF-coalesced
+// object/update stream), the light-drag idiom. Shift-click toggles membership in
+// a multi-selection instead of dragging; a locked Effect selects but never drags.
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!(isSelectTool() || isEffectTool()) || isPanGesture(e)) return;
+  const handleEl = e.target.closest('[data-effect-handle]'); // a rect resize handle
+  const rotateEl = e.target.closest('[data-effect-rotate]'); // a rect rotate grip
+  const grip = e.target.closest('[data-effect-grip]'); // a circle rim grip
+  const hitEl = e.target.closest('[data-effect-hit]'); // the region body / rect frame
+  if (!grip && !hitEl) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const scene = editingScene()?.scene;
+  if (!canvas || !scene?.background) return;
+  const id = grip ? grip.dataset.effectGrip : hitEl.dataset.effectHit;
+  const o = sceneEffects(scene).find((x) => x.id === id);
+  if (!o) return;
+  e.preventDefault();
+  // A press on a handle/rotate grip is a reshape of the already-selected region,
+  // not a pick — leave the selection be. Only a plain body press picks or toggles.
+  const bodyPress = hitEl && !handleEl && !rotateEl && !grip;
+  if (bodyPress && e.shiftKey) {
+    // Shift-click: toggle membership, no drag — the row/canvas idiom.
+    cameraSelected = false;
+    if (selection.has(id)) selection.delete(id);
+    else selection.add(id);
+    render();
+    return;
+  }
+  if (bodyPress) {
+    cameraSelected = false;
+    selection.clear();
+    selection.add(id);
+    render();
+  }
+  if (o.locked) return; // selected, but pinned — no drag
+  // Re-find the canvas: the select render above rebuilt the stage, and a
+  // detached node measures as a zero rect — the light-drag re-find rule.
+  const live = stageEl.querySelector('.scene-canvas');
+  if (!live) return;
+  const rect = live.getBoundingClientRect();
+  const start = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const pivot = o.shape.type === 'rect' ? { x: o.shape.x + o.shape.w / 2, y: o.shape.y + o.shape.h / 2 } : null;
+  effectDrag = {
+    sceneId: scene.id,
+    scene: scene.background,
+    grid: normalizeGrid(scene.grid),
+    rect,
+    id,
+    effect: { ...o },
+    origShape: o.shape, // the pristine geometry a polygon/rect move translates from
+    start, // the grab anchor (polygon/rect move, rect resize)
+    mode: handleEl ? 'scale' : rotateEl ? 'rotate' : grip ? 'radius' : 'move',
+    handle: handleEl?.dataset.effectHandle ?? null, // which rect resize handle
+    startRect: pivot ? { ...o.shape } : null, // the pristine rect a resize scales from
+    pivot, // the rect's centre, the rotate axis
+    startAngle: pivot ? (Math.atan2(start.y - pivot.y, start.x - pivot.x) * 180) / Math.PI : 0,
+    startRotation: pivot ? o.shape.rotation : 0,
+    patch: null,
+  };
+  // A body move is the Effect gesture on the Undo rail this slice (a resize,
+  // rotate or radius drag joins later): the pre-drag geometry is the pristine
+  // shape, in the same partial-`shape` form the move streams.
+  if (effectDrag.mode === 'move') {
+    effectDrag.undo = {
+      label: `Move ${objectDisplayName(o)}`,
+      before: [
+        {
+          objectId: id,
+          patch:
+            o.shape.type === 'polygon'
+              ? { shape: { points: o.shape.points } }
+              : { shape: { x: o.shape.x, y: o.shape.y } },
+        },
+      ],
+    };
+  }
+  window.addEventListener('pointermove', onEffectDrag);
+  window.addEventListener('pointerup', onEffectUp, { once: true });
+});
+
+function onEffectDrag(e) {
+  const d = effectDrag;
+  if (!d) return;
+  let p = scenePoint(d.rect, d.scene, e.clientX, e.clientY);
+  if (d.mode === 'scale') {
+    // Resize the rect by its handle: a rotated rect's handles sit rotated on
+    // screen, so un-rotate the drag into the rect's own frame first (the onObjMove
+    // idiom). A region free-stretches by default (w and h move independently —
+    // resizeEffectRect); holding the constrain modifier (Shift, the move/rotate
+    // snap key) falls back to the Overlay aspect-locked path verbatim (ADR-0019).
+    const dx = p.x - d.start.x;
+    const dy = p.y - d.start.y;
+    const local = d.startRect.rotation ? rotateAboutDeg({ x: dx, y: dy }, { x: 0, y: 0 }, -d.startRect.rotation) : { x: dx, y: dy };
+    const r = shouldSnap(e)
+      ? scaleOverlay(d.startRect, d.handle, local.x, local.y)
+      : resizeEffectRect(d.startRect, d.handle, local.x, local.y);
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, x: r.x, y: r.y, w: r.w, h: r.h } };
+    d.patch = { shape: { x: r.x, y: r.y, w: r.w, h: r.h } };
+  } else if (d.mode === 'rotate') {
+    // Spin the rect about its centre, the Overlay rotate path: the angle the
+    // pointer has swept about the pivot since the grab, added to the start spin.
+    // Shift snaps to 45° (or free when snapMode is on) — the onRotMove idiom.
+    const delta = (Math.atan2(p.y - d.pivot.y, p.x - d.pivot.x) * 180) / Math.PI - d.startAngle;
+    const rotation = shouldSnap(e) ? snapAngleDeg(d.startRotation + delta) : normalizeRotation(d.startRotation + delta);
+    if (rotation === d.effect.shape.rotation) return;
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, rotation } };
+    d.patch = { shape: { rotation } };
+  } else if (d.mode === 'move' && d.origShape.type !== 'circle') {
+    // A polygon or rect moves as a block: translate the whole region by the drag
+    // delta. Shift snaps the grab anchor to the Grid, so it steps in grid
+    // increments (the circle centre's snap, applied to the moved anchor).
+    if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+    const moved = translateEffectShape(d.origShape, p.x - d.start.x, p.y - d.start.y);
+    d.effect = { ...d.effect, shape: moved };
+    d.patch = { shape: moved.type === 'polygon' ? { points: moved.points } : { x: moved.x, y: moved.y } };
+  } else if (d.mode === 'move') {
+    if (shouldSnap(e)) p = snapPointToGrid(d.grid, p, snapFraction);
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, x: p.x, y: p.y } };
+    d.patch = { shape: { x: p.x, y: p.y } };
+  } else {
+    // The grip tracks the pointer's distance from the centre, in Scene-Space
+    // pixels — the region is drawn on the map, not sized in feet like a Light.
+    const r = Math.max(1, Math.round(Math.hypot(p.x - d.effect.shape.x, p.y - d.effect.shape.y)));
+    if (r === d.effect.shape.r) return;
+    d.effect = { ...d.effect, shape: { ...d.effect.shape, r } };
+    d.patch = { shape: { r } };
+  }
+  paintEffectChrome(d);
+  scheduleEffectSend();
+}
+
+// Reposition the dragged Effect's hit surface and grips in place, and repaint its
+// glow with the patched shape — no innerHTML rebuild mid-drag (the renderStage
+// guard holds; the paintLightChrome idiom for a region).
+function paintEffectChrome(d) {
+  const bg = d.scene;
+  const pct = (v, size) => (v / size) * 100;
+  // A rect's frame IS its hit surface: reposition the (possibly spun) box from
+  // its own dims; the handles and rotate arm are children and travel with it.
+  if (d.effect.shape.type === 'rect') {
+    const s = d.effect.shape;
+    const frame = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
+    if (frame) {
+      frame.style.left = `${pct(s.x, bg.w)}%`;
+      frame.style.top = `${pct(s.y, bg.h)}%`;
+      frame.style.width = `${pct(s.w, bg.w)}%`;
+      frame.style.height = `${pct(s.h, bg.h)}%`;
+      frame.style.transform = s.rotation ? `rotate(${s.rotation}deg)` : '';
+    }
+    const canvas = stageEl.querySelector(`[data-effect="${cssId(d.id)}"]`);
+    if (canvas) paintEffect(canvas, { effect: d.effect, background: bg, onViewer: false });
+    return;
+  }
+  const b = effectBounds(d.effect);
+  const hit = stageEl.querySelector(`[data-effect-hit="${cssId(d.id)}"]`);
+  if (hit) {
+    hit.style.left = `${pct(b.x, bg.w)}%`;
+    hit.style.top = `${pct(b.y, bg.h)}%`;
+    hit.style.width = `${pct(b.w, bg.w)}%`;
+    hit.style.height = `${pct(b.h, bg.h)}%`;
+  }
+  // Only a circle carries a rim grip (a polygon has none — it's move-only).
+  const grip = stageEl.querySelector(`[data-effect-grip="${cssId(d.id)}"]`);
+  if (grip && d.effect.shape.type === 'circle') {
+    grip.style.left = `${pct(d.effect.shape.x + d.effect.shape.r, bg.w)}%`;
+    grip.style.top = `${pct(d.effect.shape.y, bg.h)}%`;
+  }
+  const canvas = stageEl.querySelector(`[data-effect="${cssId(d.id)}"]`);
+  if (canvas) paintEffect(canvas, { effect: d.effect, background: bg, onViewer: false });
+}
+
+let effectSendScheduled = false;
+function scheduleEffectSend() {
+  if (effectSendScheduled) return;
+  effectSendScheduled = true;
+  requestAnimationFrame(() => {
+    effectSendScheduled = false;
+    if (effectDrag?.patch) {
+      sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
+    }
+  });
+}
+
+function onEffectUp() {
+  window.removeEventListener('pointermove', onEffectDrag);
+  if (effectDrag?.patch) {
+    sync.send({ type: 'object/update', id: effectDrag.sceneId, objectId: effectDrag.id, patch: effectDrag.patch });
+  }
+  commitMoveUndo(effectDrag, pointMoveAfter(effectDrag)); // one drag, one step
+  effectDrag = null;
+  render();
+}
+
+// --- polygon Effect trace (#100) --------------------------------------------
+//
+// Trace a freeform polygon Effect Region click by click, the Wall-tool idiom
+// (ADR-0010 / #95) narrowed to one closed region: click to add a vertex, click
+// the start dot or press Enter to finish, Backspace to undo the last vertex,
+// Escape to cancel. No fusing, welding or Doors — a polygon is a single closed
+// chain, committed as one Effect (born Shared, ADR-0019). The commit round-trips
+// through the same normalize gate as a circle, so persistence and export come
+// free (the pure core owns the shape).
+
+const EFFECT_SNAP_PX = 10; // close-the-region reach over the start dot, in screen px
+
+// Resolve a pointer event to the point the next vertex would take: the raw Scene
+// point, Grid-snapped under Shift, unless it lands within reach of the trace's
+// own start dot once the region can close (≥ 3 points) — then it snaps to the
+// start and marks the hover as closing.
+function resolveEffectTracePoint(e, rect, scene) {
+  const raw = scenePoint(rect, scene.background, e.clientX, e.clientY);
+  const tol = (EFFECT_SNAP_PX * scene.background.w) / rect.width;
+  if (effectTrace && effectTrace.points.length >= POLYGON_MIN_POINTS) {
+    const start = effectTrace.points[0];
+    if (Math.hypot(raw.x - start.x, raw.y - start.y) <= tol) return { p: start, closing: true };
+  }
+  const p = shouldSnap(e) ? snapPointToGrid(normalizeGrid(scene.grid), raw, snapFraction) : raw;
+  return { p, closing: false };
+}
+
+// The rubber band and start-dot highlight follow the bare pointer — no button
+// held (the wall-preview idiom).
+stageEl.addEventListener('pointermove', (e) => {
+  if (!isEffectPolygonTool()) return;
+  const scene = editingScene()?.scene;
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
+  const inside =
+    e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+  effectTraceHover = inside ? resolveEffectTracePoint(e, rect, scene) : null;
+  paintEffectTracePreview();
+});
+
+stageEl.addEventListener('pointerdown', (e) => {
+  if (!isEffectPolygonTool() || isPanGesture(e) || e.button !== 0) return;
+  if (e.target.closest('.tool-bar')) return; // a click on the floating toolbar isn't a vertex
+  if (e.target.closest('[data-effect-hit], [data-effect-grip]')) return; // a press on a region picks/moves it
+  const canvas = stageEl.querySelector('.scene-canvas');
+  if (!canvas || !stageEl.contains(canvas)) return;
+  const scene = editingScene()?.scene;
+  if (!scene?.background) return;
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface traces
+  }
+  e.preventDefault();
+  const hit = resolveEffectTracePoint(e, rect, scene);
+  if (!effectTrace) {
+    if (selection.size) {
+      // Tracing on the open map drops a stale pick — the chrome goes with it.
+      clearSelection();
+      renderStage();
+      renderInspector();
+    }
+    effectTrace = { sceneId: scene.id, points: [hit.p] };
+  } else if (hit.closing) {
+    finishEffectTrace();
+    return;
+  } else {
+    const last = effectTrace.points.at(-1);
+    // A re-click on or next to the last vertex places nothing — measured in
+    // screen pixels, because a double-click's two presses land a hair apart and
+    // the second must not inject a near-duplicate before the dblclick finishes.
+    const dupTol = (4 * scene.background.w) / rect.width;
+    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) effectTrace.points.push({ ...hit.p });
+  }
+  effectTraceHover = hit;
+  paintEffectTracePreview();
+});
+
+// Double-click finishes the region — its two presses ran through the handler
+// above (the first placed a vertex, the second was swallowed by the duplicate
+// guard), so this just closes what's traced (the wall dblclick idiom).
+stageEl.addEventListener('dblclick', (e) => {
+  if (!isEffectPolygonTool() || !effectTrace) return;
+  const canvas = stageEl.querySelector('.scene-canvas');
+  const rect = canvas?.getBoundingClientRect();
+  if (!rect || e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+    return; // only the map surface closes
+  }
+  e.preventDefault();
+  finishEffectTrace();
+});
+
+// Enter finishes the region; Escape drops it uncommitted; Backspace walks it
+// back one vertex at a time (traceRemoveLast, the Wall-tool helper — #95). Only
+// while a polygon trace is live, and ignored while typing, like the tool
+// hotkeys.
+window.addEventListener('keydown', (e) => {
+  if (!effectTrace || !isEffectPolygonTool()) return;
+  const t = e.target;
+  if (t && (t.matches?.('input, textarea, select') || t.isContentEditable)) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    finishEffectTrace();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    effectTrace = null;
+    effectTraceHover = null;
+    render();
+  } else if (e.key === 'Backspace') {
+    e.preventDefault();
+    const next = traceRemoveLast(effectTrace.points, []);
+    if (!next.points.length) {
+      // The last vertex removed drops the whole trace (a further Backspace then
+      // no-ops, since this handler bails with no effectTrace).
+      effectTrace = null;
+      effectTraceHover = null;
+      render();
+    } else {
+      effectTrace.points = next.points;
+      paintEffectTracePreview();
+    }
+  }
+});
+
+// Commit the traced polygon as a persisted Effect — the server mints the id and
+// the echo renders it into the stack on every window (ADR-0007). A trace below
+// the 3-point floor, or one whose Scene was switched out from under it, cancels
+// cleanly. The region is born Shared like a circle Effect and every look knob
+// rides the tool defaults.
+function finishEffectTrace() {
+  const d = effectTrace;
+  effectTrace = null;
+  effectTraceHover = null;
+  const scene = editingScene()?.scene;
+  if (!d || d.points.length < POLYGON_MIN_POINTS || !scene || scene.id !== d.sceneId) {
+    render();
+    return;
+  }
+  sendObject({ type: 'object/add', object: effectAddObject({ type: 'polygon', points: d.points }) });
   render();
 }
 
@@ -7332,6 +10053,8 @@ stageEl.addEventListener('pointerdown', (e) => {
     id,
     token: { ...o },
     patch: null,
+    // The pre-drag position, for the one Undo entry this whole gesture becomes.
+    undo: { label: `Move ${objectDisplayName(o)}`, before: [{ objectId: id, patch: { x: o.x, y: o.y } }] },
   };
   window.addEventListener('pointermove', onTokenDrag);
   window.addEventListener('pointerup', onTokenUp, { once: true });
@@ -7409,6 +10132,7 @@ function onTokenUp() {
   if (tokenDrag?.patch) {
     sync.send({ type: 'object/update', id: tokenDrag.sceneId, objectId: tokenDrag.id, patch: tokenDrag.patch });
   }
+  commitMoveUndo(tokenDrag, pointMoveAfter(tokenDrag)); // one drag, one step
   tokenDrag = null;
   render();
 }
@@ -7581,7 +10305,10 @@ function enableReorder(container, itemSelector, idAttr, onDrop, companions = nul
 // then any wall vertex (a weld — exact shared coordinates, separate Objects,
 // ticket 09), then the grid lattice when the gesture snaps (snap mode xor
 // Shift, ticket 01), then the raw point.
-let wallDraw = null; // { sceneId, points } while a chain is being traced
+let wallDraw = null; // { sceneId, points, mode, segTypes } while a chain is being traced
+// `mode` is the type ('wall'|'door') the next segment takes; the Wall/Door
+// hotkeys toggle it mid-trace so one path can interleave the two (ticket 96).
+// `segTypes[i]` is the type of the segment from points[i] to points[i+1].
 let wallHover = null; // { p, snap, closing } — the resolved cursor, for the preview
 
 const WALL_SNAP_PX = 10; // endpoint-snap reach in *screen* pixels, any zoom
@@ -7619,10 +10346,9 @@ function paintWallPreview() {
 // The rubber band and snap ring follow the bare pointer — no button held.
 stageEl.addEventListener('pointermove', (e) => {
   if (!isWallTool()) return;
-  const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
-  if (!canvas || !scene?.background) return;
-  const rect = canvas.getBoundingClientRect();
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   wallHover = inside ? resolveWallPoint(e, rect, scene) : null;
@@ -7677,7 +10403,7 @@ stageEl.addEventListener('pointerdown', (e) => {
       renderStage();
       renderInspector();
     }
-    wallDraw = { sceneId: scene.id, points: [hit.p] };
+    wallDraw = { sceneId: scene.id, points: [hit.p], mode: 'wall', segTypes: [] };
   } else if (hit.closing) {
     finishWallDraw(true);
     return;
@@ -7688,7 +10414,10 @@ stageEl.addEventListener('pointerdown', (e) => {
     // and the second must not inject a near-duplicate vertex before the
     // dblclick below closes the loop.
     const dupTol = (4 * scene.background.w) / rect.width;
-    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) wallDraw.points.push({ ...hit.p });
+    if (Math.hypot(hit.p.x - last.x, hit.p.y - last.y) > dupTol) {
+      wallDraw.points.push({ ...hit.p });
+      wallDraw.segTypes.push(wallDraw.mode); // the new segment takes the live type (ticket 96)
+    }
   }
   paintWallPreview();
 });
@@ -7721,7 +10450,8 @@ stageEl.addEventListener('dblclick', (e) => {
 });
 
 // Enter finishes the traced chain as an open run; Escape drops it without
-// committing. Ignored while typing, like the tool hotkeys.
+// committing; Backspace walks it back one vertex at a time (ticket 95).
+// Ignored while typing, like the tool hotkeys.
 window.addEventListener('keydown', (e) => {
   if (!wallDraw || !isWallTool()) return;
   const t = e.target;
@@ -7734,6 +10464,21 @@ window.addEventListener('keydown', (e) => {
     wallDraw = null;
     wallHover = null;
     render();
+  } else if (e.key === 'Backspace') {
+    // Remove the most recently placed vertex, leaving the rest of the trace
+    // intact; the last vertex removed drops the whole trace back to null (a
+    // further Backspace then no-ops, since this handler bails with no wallDraw).
+    e.preventDefault();
+    const next = traceRemoveLast(wallDraw.points, wallDraw.segTypes);
+    if (!next.points.length) {
+      wallDraw = null;
+      wallHover = null;
+      render();
+    } else {
+      wallDraw.points = next.points;
+      wallDraw.segTypes = next.segTypes;
+      paintWallPreview();
+    }
   }
 });
 
@@ -7755,7 +10500,20 @@ function finishWallDraw(closed) {
     render();
     return;
   }
-  if (closed) {
+  // A trace that interleaved Doors commits each run as its own Object (ticket
+  // 96): consecutive wall segments as Wall chains, each door segment as a Door.
+  // The closing segment (last point → first) takes the live mode. A pure-wall
+  // trace never enters here — it keeps the closed-loop and fuse paths below, so
+  // single-type drawing is unaffected.
+  if (d.segTypes.some((type) => type === 'door') || (closed && d.mode === 'door')) {
+    const segTypes = closed ? [...d.segTypes, d.mode] : d.segTypes;
+    // splitTrace already tags each part { type:'wall'|'door', points, closed },
+    // the object/add shape — a Door's stray closed:false is dropped at its
+    // normalize gate, so the part rides straight onto the socket.
+    for (const part of splitTrace(d.points, segTypes, closed)) {
+      sendObject({ type: 'object/add', object: part });
+    }
+  } else if (closed) {
     sendObject({ type: 'object/add', object: { type: 'wall', points: d.points, closed: true } });
   } else {
     const plan = fuseDraw(d.points, sceneObjects(scene));
@@ -7912,6 +10670,7 @@ function onWallEditUp() {
   if (!d) return;
   if (d.moved) {
     if (d.patch) sync.send({ type: 'object/update', id: d.sceneId, objectId: d.id, patch: d.patch });
+    commitMoveUndo(d, pointMoveAfter(d)); // one drag, one step (a Door body move)
     render();
     return;
   }
@@ -7984,10 +10743,9 @@ function paintDoorPreview() {
 // placement ring rests — one pointer, one promise at a time.
 stageEl.addEventListener('pointermove', (e) => {
   if (!isDoorTool() || doorDraw) return;
-  const canvas = stageEl.querySelector('.scene-canvas');
   const scene = editingScene()?.scene;
-  if (!canvas || !scene?.background) return;
-  const rect = canvas.getBoundingClientRect();
+  const rect = canvasRect();
+  if (!rect || !scene?.background) return;
   const inside =
     e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
   doorConvert = inside ? doorConvertTarget(e, rect, scene) : null;
@@ -8144,6 +10902,13 @@ function beginDoorLinePress(e, door) {
     moved: false,
     live: null,
     patch: null,
+    // A Door is the one chain that moves as a unit, so its line drag is a move
+    // like any other and joins the Undo rail (a Wall's vertex edit reshapes
+    // rather than moves, and waits for a later slice).
+    undo: {
+      label: `Move ${objectDisplayName(door)}`,
+      before: [{ objectId: door.id, patch: { points: door.points } }],
+    },
   };
   window.addEventListener('pointermove', onWallEditMove);
   window.addEventListener('pointerup', onWallEditUp, { once: true });
@@ -8228,19 +10993,37 @@ function paintWallObject(id, w) {
   }
 }
 
-// Back/forward navigation: the browser has already updated location, so we
-// read the hash and switch scenes without pushing another history entry.
-// Stale or unknown ids fall back to the existing reconcileEditing behaviour.
-window.addEventListener('popstate', (e) => {
-  const sceneId = e.state?.sceneId ?? parseHash(window.location.hash)?.sceneId ?? null;
-  if (!sceneId || !findScene(sceneId)) return; // stale id — reconcileEditing handles it on next render
-  if (editingSceneId === sceneId) return;
-  commitTextEdit();
-  drawPass = null;
-  editingSceneId = sceneId;
-  clearSelection();
-  activeTool = 'select';
-  resetView();
-  restoreViewState(); // remembered chrome for the Scene we navigated to (ticket 08)
-  render();
-});
+// The single hash-route application path (ADR-0018, issue #89/#90). The browser
+// has already updated location.hash, so we read the target from it and sync active
+// state through activateCampaign — the one primitive every switch routes through —
+// without pushing another history entry (canonicalizeHash replaceStates the
+// canonical form). A Scene-less Campaign route resolves to that Campaign's first
+// Scene (routeTargetScene); the Landing hash Closes to Landing; an unknown Campaign
+// id falls through to reconcileEditing on the next render.
+function applyRoute(route) {
+  if (!route) {
+    // Back/forward (or a menu nav) to the Landing hash → Close to Landing.
+    if (activeCampaignId !== null) activateCampaign(null);
+    return;
+  }
+  const campaign = state.campaigns.find((c) => c.id === route.campaignId);
+  if (!campaign) return; // unknown Campaign — reconcileEditing owns the fallback
+  const sceneId = routeTargetScene(route, state.campaigns);
+  if (campaign.id === activeCampaignId && sceneId === editingSceneId) return;
+  activateCampaign(campaign.id, sceneId);
+}
+
+// Wire applyRoute to BOTH events the route can change under: back/forward fires
+// popstate, but the native menu navigates by assigning location.hash — which
+// fires hashchange, not popstate. Listening only for popstate (the pre-#89 bug)
+// left menu-driven navigation a silent no-op.
+window.addEventListener('hashchange', () => applyRoute(parseHash(window.location.hash)));
+window.addEventListener('popstate', () => applyRoute(parseHash(window.location.hash)));
+
+// The native File → Close Campaign menu item (issue #92, ADR-0018 §6) drives this
+// directly rather than by assigning location.hash. The hash is canonicalized to #/
+// on every active-state change, so it can already be #/ while a Campaign is active —
+// assigning #/ would then fire no hashchange and the Close would silently no-op.
+// applyRoute(null) is the same Landing close handler back/forward uses; it reads the
+// live activeCampaignId, not the hash, so it always lands on Landing.
+window.emberforgeCloseCampaign = () => applyRoute(null);

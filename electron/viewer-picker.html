@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- Locked-down page: no remote content, so a strict CSP that forbids
+         everything but this document's own inline style/script. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'"
+    />
+    <title>Choose Viewer display</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #16181d;
+        --panel: #1e2129;
+        --panel-sel: #2b3550;
+        --border: #333844;
+        --accent: #6ea8fe;
+        --text: #e6e8ec;
+        --muted: #9aa0aa;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        display: flex;
+        flex-direction: column;
+        padding: 16px;
+        gap: 12px;
+        user-select: none;
+      }
+      h1 { font-size: 15px; margin: 0; font-weight: 600; }
+      p.lede { margin: 0; color: var(--muted); }
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        flex: 1;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      li {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: var(--panel);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      li[aria-selected="true"] {
+        border-color: var(--accent);
+        background: var(--panel-sel);
+      }
+      .badge {
+        flex: 0 0 auto;
+        width: 34px;
+        height: 34px;
+        border-radius: 6px;
+        background: #0d0f13;
+        border: 1px solid var(--border);
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+        font-size: 15px;
+        color: var(--accent);
+      }
+      .meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+      .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dims { color: var(--muted); font-size: 12px; }
+      .row {
+        display: flex;
+        gap: 8px;
+        justify-content: space-between;
+        align-items: center;
+      }
+      button {
+        font: inherit;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      button:hover { border-color: var(--accent); }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #0b1220;
+        font-weight: 600;
+      }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    </style>
+  </head>
+  <body>
+    <h1>Choose the Viewer display</h1>
+    <p class="lede">The Viewer fills the screen you pick. Use Identify to see which is which.</p>
+    <ul id="list" role="listbox" aria-label="Displays"></ul>
+    <div class="row">
+      <button id="identify" type="button">Identify displays</button>
+      <button id="open" class="primary" type="button">Open Viewer</button>
+    </div>
+
+    <script>
+      const api = window.viewerPicker;
+      const displays = api?.displays ?? [];
+      let selected = api?.preselect ?? 0;
+      if (selected < 0 || selected >= displays.length) selected = 0;
+
+      const list = document.getElementById('list');
+
+      function render() {
+        list.replaceChildren();
+        displays.forEach((d, i) => {
+          const li = document.createElement('li');
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', String(i === selected));
+          li.tabIndex = i === selected ? 0 : -1;
+
+          const badge = document.createElement('div');
+          badge.className = 'badge';
+          badge.textContent = String(i + 1);
+
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          const name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = d.label + (d.primary ? ' (primary)' : '');
+          const dims = document.createElement('span');
+          dims.className = 'dims';
+          dims.textContent = `${d.width} × ${d.height}`;
+          meta.append(name, dims);
+
+          li.append(badge, meta);
+          li.addEventListener('click', () => {
+            selected = i;
+            render();
+          });
+          li.addEventListener('dblclick', confirm);
+          list.append(li);
+        });
+        const sel = list.children[selected];
+        if (sel) sel.focus();
+      }
+
+      function confirm() {
+        api?.confirm(selected);
+      }
+
+      document.getElementById('open').addEventListener('click', confirm);
+      document.getElementById('identify').addEventListener('click', () => api?.identify());
+
+      // Arrow-key navigation and Enter to confirm, so the picker is usable
+      // without a mouse (the shared-screen setup often has neither hand free).
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown') {
+          selected = Math.min(selected + 1, displays.length - 1);
+          render();
+          e.preventDefault();
+        } else if (e.key === 'ArrowUp') {
+          selected = Math.max(selected - 1, 0);
+          render();
+          e.preventDefault();
+        } else if (e.key === 'Enter') {
+          confirm();
+          e.preventDefault();
+        }
+      });
+
+      render();
+    </script>
+  </body>
+</html>

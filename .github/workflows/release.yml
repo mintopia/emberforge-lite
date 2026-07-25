@@ -1,0 +1,224 @@
+# Tag-triggered release (ADR-0016, #77).
+#
+# On a version tag (v1.2.3) this builds one artifact per platform on its own
+# runner — macOS DMGs can only be produced on macOS, so arm64 and x64 are split
+# across macos-14 and macos-13 — uploads each to Cloudflare R2 under
+# releases/<semver>/, then cuts a GitHub Release whose body links to the
+# R2-hosted binaries. R2 is the single source of truth; nothing is attached to
+# the Release itself.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Least privilege: only the release job writes (to create the GitHub Release).
+# The build jobs need nothing beyond the default read.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Don't cancel the other three artifacts if one platform fails to build.
+      fail-fast: false
+      matrix:
+        # sharp_pkgs: the native prebuild(s) this runner must install so the
+        # packaged app ships libvips for ITS platform/arch (ADR-0017, #87). On
+        # Windows libvips is bundled inside @img/sharp-win32-x64, so that leg
+        # installs only the one package; the others also need the separate
+        # @img/sharp-libvips-<platform>-<arch>. Versions are not pinned here —
+        # the install step reads the exact versions from sharp's own
+        # optionalDependencies so they can never drift from the sharp we ship.
+        # smoke_prefix: wraps the packaged-app smoke run; Linux Electron needs a
+        # display even though the smoke opens no window, so it runs under xvfb.
+        include:
+          - name: linux-appimage-x64
+            os: ubuntu-latest
+            args: --linux AppImage --x64
+            pattern: dist/*.AppImage
+            sharp_pkgs: '@img/sharp-linux-x64 @img/sharp-libvips-linux-x64'
+            smoke_prefix: 'xvfb-run -a'
+          - name: win-nsis-x64
+            os: windows-latest
+            args: --win nsis --x64
+            pattern: dist/*.exe
+            sharp_pkgs: '@img/sharp-win32-x64'
+            smoke_prefix: ''
+          - name: mac-dmg-arm64
+            os: macos-14
+            args: --mac dmg --arm64
+            pattern: dist/*.dmg
+            sharp_pkgs: '@img/sharp-darwin-arm64 @img/sharp-libvips-darwin-arm64'
+            smoke_prefix: ''
+          - name: mac-dmg-x64
+            os: macos-13
+            args: --mac dmg --x64
+            pattern: dist/*.dmg
+            sharp_pkgs: '@img/sharp-darwin-x64 @img/sharp-libvips-darwin-x64'
+            smoke_prefix: ''
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Explicitly install THIS runner's sharp native prebuild (ADR-0017, #87).
+      # npm ci already resolves the matching optional @img package from the
+      # lockfile, but the packaged app crashing on first tile generation is
+      # release blast radius, so we belt-and-braces it: install the exact
+      # platform/arch package(s) at the exact version sharp pins, so the native
+      # libvips prebuild is guaranteed present in the packaged output. Reading the
+      # version from sharp's own optionalDependencies keeps it from ever drifting
+      # from the sharp we ship; --no-save leaves package.json/lockfile untouched.
+      - name: Install platform sharp prebuild
+        shell: bash
+        env:
+          SHARP_PKGS: ${{ matrix.sharp_pkgs }}
+        run: |
+          set -euo pipefail
+          spec="$(node -e 'const o=require("sharp/package.json").optionalDependencies; const list=(process.env.SHARP_PKGS||"").split(" ").filter(Boolean); for (const p of list){ if(!o[p]){ console.error("sharp has no optional dependency "+p); process.exit(1);} } console.log(list.map(p=>p+"@"+o[p]).join(" "))')"
+          echo "installing platform prebuild(s): $spec"
+          npm install --no-save $spec
+
+      # electron-builder derives the artifact filename from package.json version.
+      # Stamp it from the tag (strip the leading v) so the produced files carry
+      # the released semver rather than the repo's dev 0.1.0.
+      - name: Set version from tag
+        shell: bash
+        run: |
+          SEMVER="${GITHUB_REF_NAME#v}"
+          echo "SEMVER=$SEMVER" >> "$GITHUB_ENV"
+          npm version "$SEMVER" --no-git-tag-version --allow-same-version
+
+      - name: Build artifact
+        shell: bash
+        # electron-builder reads platform config from electron-builder.yml
+        # (asar, maximum compression, en-US locale strip); the CLI flags here
+        # only narrow it to this runner's single platform+arch. --publish never
+        # keeps electron-builder from touching GitHub Releases; we ship to R2
+        # ourselves in the next step.
+        run: npx electron-builder ${{ matrix.args }} --publish never
+
+      # Packaged-app smoke test (ADR-0017, #87). Run the REAL packaged main
+      # process electron-builder just produced (app.asar + app.asar.unpacked)
+      # with EMBERFORGE_SMOKE set: it must load the unpacked sharp/libvips
+      # prebuild for THIS platform/arch and run a metadata op, or the whole leg
+      # fails before anything reaches R2. This is what stops a bad asarUnpack or a
+      # missing per-runner @img install from shipping an app that crashes on first
+      # tile generation. Runs per target — linux x64, win x64, mac x64, mac arm64
+      # — with Linux wrapped in xvfb because Electron wants a display even though
+      # the smoke opens no window.
+      - name: Smoke test packaged sharp
+        shell: bash
+        run: ${{ matrix.smoke_prefix }} node scripts/smoke/run-packaged.mjs
+
+      # Capture the real produced filename rather than predicting electron-builder's
+      # naming (productName has spaces, arch suffixes vary). Upload only that file
+      # to R2 — not the whole dist/ (no blockmaps, unpacked dirs, or latest*.yml).
+      - name: Upload to R2 and record filename
+        id: publish
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_S3_API: ${{ secrets.R2_S3_API }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          # Exactly one artifact of this type is produced per matrix leg.
+          shopt -s nullglob
+          files=(${{ matrix.pattern }})
+          if [ ${#files[@]} -ne 1 ]; then
+            echo "expected exactly one artifact matching ${{ matrix.pattern }}, found ${#files[@]}: ${files[*]:-<none>}" >&2
+            exit 1
+          fi
+          artifact="${files[0]}"
+          filename="$(basename "$artifact")"
+          echo "uploading $artifact -> s3://$R2_BUCKET/releases/$SEMVER/$filename"
+          aws s3 cp "$artifact" "s3://$R2_BUCKET/releases/$SEMVER/$filename" \
+            --endpoint-url "$R2_S3_API"
+          # Stash the basename in a per-leg file. Matrix job outputs race (all legs
+          # share one output map, last writer wins), so fan the filenames into the
+          # release job through per-leg artifacts instead.
+          mkdir -p filename
+          printf '%s\n' "$filename" > "filename/${{ matrix.name }}.txt"
+
+      - name: Publish filename for release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: filename-${{ matrix.name }}
+          path: filename/${{ matrix.name }}.txt
+          retention-days: 1
+
+  release:
+    name: create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Collect every leg's recorded filename (filename-<leg>/<leg>.txt).
+      - name: Download filenames
+        uses: actions/download-artifact@v4
+        with:
+          pattern: filename-*
+          path: filenames
+
+      - name: Build release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          SEMVER="${GITHUB_REF_NAME#v}"
+          base="https://files.emberforge.mintopia.net/releases/$SEMVER"
+          # Read a leg's recorded basename, or empty if that leg didn't upload.
+          read_name() {
+            local f="filenames/filename-$1/$1.txt"
+            [ -f "$f" ] && tr -d '\r\n' < "$f" || true
+          }
+          # URL-encode the filename for the link target (productName has spaces)
+          # while keeping the raw name as the visible link text.
+          link() {
+            local name="$1"
+            [ -n "$name" ] || return 0
+            local enc
+            enc="$(jq -rn --arg s "$name" '$s|@uri')"
+            echo "- [$name]($base/$enc)"
+          }
+          {
+            echo "## EmberForge Lite $SEMVER"
+            echo
+            echo "Desktop builds are hosted on Cloudflare R2:"
+            echo
+            link "$(read_name linux-appimage-x64)"
+            link "$(read_name win-nsis-x64)"
+            link "$(read_name mac-dmg-arm64)"
+            link "$(read_name mac-dmg-x64)"
+            echo
+            echo "macOS and Windows builds are unsigned in v1: on macOS right-click → Open; on Windows SmartScreen → Run anyway. Linux AppImage needs no bypass."
+          } > notes.md
+          echo "notes written:"
+          cat notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # No binaries attached: the Release carries notes + R2 links only.
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "EmberForge Lite ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md

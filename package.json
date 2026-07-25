@@ -1,18 +1,29 @@
 {
   "name": "emberforge-lite",
+  "productName": "EmberForge Lite",
   "version": "0.1.0",
   "description": "A local, account-free virtual tabletop for in-person tabletop RPGs.",
   "private": true,
+  "license": "MIT",
   "type": "module",
+  "main": "electron/main.js",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test"
+    "electron": "electron .",
+    "test": "node --test",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
   },
   "dependencies": {
     "adm-zip": "^0.6.0",
+    "sharp": "^0.33.5",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^43.2.0",
+    "electron-builder": "^25.1.8"
   }
 }

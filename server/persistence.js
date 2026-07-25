@@ -11,8 +11,8 @@
 // truncated, unparseable library, and they are serialised through a single
 // promise chain so overlapping autosaves land in order without clobbering.
 
-import { cp, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, sep } from 'node:path';
+import { cp, mkdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
 
 import { emptyLibrary } from './store.js';
 
@@ -80,10 +80,32 @@ export function createAssetStore(dir) {
     return join(base, seg(campaignId), 'scenes', seg(sceneId));
   }
 
+  // The absolute path an asset filename maps to inside its Scene folder — the one
+  // place the server reads a background back off disk (the `sharp` Tile pipeline
+  // runs file-to-file, ADR-0017, so it needs the original's path, not its bytes).
+  function pathOf(campaignId, sceneId, filename) {
+    return join(sceneDir(campaignId, sceneId), seg(filename));
+  }
+
+  // The per-attempt Tile Pyramid directory for a background (ADR-0017):
+  // <scene>/tiles/<baseId>. `baseId` is a server-minted token, but seg() guards
+  // it anyway so a stray value can never climb out of the Scene folder.
+  function tilesDir(campaignId, sceneId, baseId) {
+    return join(sceneDir(campaignId, sceneId), 'tiles', seg(baseId));
+  }
+
   async function save(campaignId, sceneId, filename, bytes) {
     const folder = sceneDir(campaignId, sceneId);
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, seg(filename)), bytes);
+  }
+
+  // Retire a whole Tile Pyramid — its <baseId> directory and every Level under
+  // it. Used to roll back a failed generation's partial output and to remove the
+  // previous background's Pyramid after a replacement fully lands. `force` makes a
+  // never-generated (missing) dir a no-op, like the file removers here.
+  async function removeTiles(campaignId, sceneId, baseId) {
+    await rm(tilesDir(campaignId, sceneId, baseId), { recursive: true, force: true });
   }
 
   // Read an asset's bytes back for export — the one place the server reads a
@@ -130,16 +152,48 @@ export function createAssetStore(dir) {
     await rm(join(base, seg(campaignId)), { recursive: true, force: true });
   }
 
-  // Absolute path to an asset for serving, or null if `filename` tries to escape
-  // the Scene's folder. Callers still handle a missing file (a 404) themselves.
-  function resolve(campaignId, sceneId, filename) {
-    const folder = sceneDir(campaignId, sceneId);
-    const full = join(folder, filename);
-    if (full !== join(folder, seg(filename)) || !full.startsWith(folder + sep)) return null;
-    return full;
+  // Promote a fully-staged campaign tree to its final id (ADR-0017 import): an
+  // atomic rename of the whole `<from>` folder onto `<to>`. Import unpacks
+  // originals and generates every Scene's Tile Pyramid under a throwaway staging
+  // id, then promotes here — so the library is only ever pointed at assets that
+  // are already complete on disk under their FINAL id. `to` is a fresh, unused
+  // campaign id, so the rename lands on nothing; a same-filesystem rename is
+  // atomic, so a reader never sees a half-populated final folder.
+  async function promoteCampaign(fromId, toId) {
+    const src = join(base, seg(fromId));
+    const dst = join(base, seg(toId));
+    await mkdir(dirname(dst), { recursive: true });
+    await rename(src, dst);
   }
 
-  return { base, sceneDir, save, read, remove, copyScene, removeCampaign, resolve };
+  // Absolute path to an asset for serving, or null if `relPath` tries to escape
+  // the Scene's folder. `relPath` is a client-supplied relative sub-path from an
+  // asset URL — a single filename for the background/overlay/fog, or a nested
+  // Tile path (`tiles/<baseId>/<level>/<col>_<row>.webp`; ADR-0017) — so the
+  // guard must survive multiple segments while never letting one out of the
+  // Scene dir. Two layers (ADR-0017): a lexical check that rejects absolute
+  // paths, `..`, and empty segments before touching disk, then a realpath check
+  // that rejects symlinks whose target lands outside the Scene dir. Returns null
+  // for a missing/broken/escaping path; callers turn that into a 404.
+  async function resolve(campaignId, sceneId, relPath) {
+    const folder = sceneDir(campaignId, sceneId);
+    const lexical = safeJoin(folder, relPath);
+    if (!lexical) return null;
+    // The lexical path is contained, but a symlink could still point out of the
+    // tree — so resolve real paths and re-check containment. The Scene dir is
+    // realpathed too: the data dir itself may sit under a symlink (e.g. macOS
+    // /tmp -> /private/tmp), which would otherwise fail a legitimate file.
+    try {
+      const realFolder = await realpath(folder);
+      const realFull = await realpath(lexical);
+      if (realFull !== realFolder && !realFull.startsWith(realFolder + sep)) return null;
+      return realFull;
+    } catch {
+      return null; // missing file, broken/dangling symlink, unreadable
+    }
+  }
+
+  return { base, sceneDir, pathOf, tilesDir, save, read, remove, removeTiles, copyScene, removeCampaign, promoteCampaign, resolve };
 }
 
 // Collapse a path segment to something that can't traverse the tree: no
@@ -147,4 +201,22 @@ export function createAssetStore(dir) {
 // (an asset filename) that originates from a client-controlled URL.
 function seg(value) {
   return String(value).replace(/[/\\]/g, '').replace(/\.\.+/g, '.');
+}
+
+// Lexically join a client-supplied relative sub-path onto `folder`, or null if
+// it could escape. Rejects absolute paths and any empty (`//`, leading/trailing
+// slash), `.`, or `..` segment — split on both separators so a Windows-style
+// `..\` is caught too. A final containment check is belt-and-braces after the
+// per-segment rejection. This is the lexical half of the resolver guard; the
+// symlink half lives in `resolve`.
+function safeJoin(folder, relPath) {
+  const rel = String(relPath);
+  if (rel === '' || isAbsolute(rel)) return null;
+  const segments = rel.split(/[/\\]/);
+  for (const s of segments) {
+    if (s === '' || s === '.' || s === '..') return null;
+  }
+  const full = normalize(join(folder, ...segments));
+  if (full !== folder && !full.startsWith(folder + sep)) return null;
+  return full;
 }

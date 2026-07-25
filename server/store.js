@@ -19,6 +19,7 @@ import { defaultOverlay } from '../public/overlays.js';
 import { measurementPixels } from '../public/measure.js';
 import { fogMaskSize } from '../public/fog.js';
 import { defaultLighting, normalizeLighting, normalizeLight } from '../public/light.js';
+import { effectShapePixels } from '../public/effect.js';
 import {
   normalizeObject,
   isFogLayer,
@@ -111,6 +112,28 @@ function validBackground(bg) {
   );
 }
 
+// Validate a Tile Pyramid descriptor (ADR-0017) before it enters the background.
+// The server writes every Tile to disk and only then publishes this block, so the
+// reducer just checks the shape is sane — the fixed scheme fields plus a positive
+// Level count and a real baseId — and, crucially, PRESERVES it rather than
+// dropping it (a dropped descriptor would strand a Scene's Pyramid, forcing a
+// re-upload). A missing or malformed block simply isn't stored (a pre-tiling
+// background has none), never a reason to reject the whole background.
+function validTiles(tiles) {
+  return (
+    tiles &&
+    typeof tiles === 'object' &&
+    Number.isFinite(tiles.size) &&
+    tiles.size > 0 &&
+    Number.isFinite(tiles.overlap) &&
+    tiles.overlap >= 0 &&
+    isNonEmptyString(tiles.format) &&
+    Number.isInteger(tiles.levels) &&
+    tiles.levels >= 1 &&
+    isNonEmptyString(tiles.baseId)
+  );
+}
+
 // Locate a scene and the campaign that owns it. Scene ids are globally unique,
 // so a scene-scoped message need only carry the scene id.
 function locateScene(campaigns, sceneId) {
@@ -160,6 +183,31 @@ function locateObject(objects, id) {
     };
   }
   return null;
+}
+
+// Whether a normalized Object came out empty — a shape with no substance, which
+// would sit in the stack invisible and unpickable. Each type has its own idea of
+// "nothing", and `object/add` applies these per type as it builds; the two
+// commands that take a whole descriptor on trust (`paste` and `restore`) check
+// the finished Object against all of them here.
+function normalizesToNothing(object) {
+  switch (object.type) {
+    case 'overlay':
+      return !isNonEmptyString(object.file);
+    case 'measurement':
+      return measurementPixels(object) <= 0;
+    case 'text':
+      return object.text.trim() === '';
+    case 'drawing':
+      return object.strokes.length === 0;
+    case 'wall':
+    case 'door':
+      return object.points.length === 0;
+    case 'effect':
+      return effectShapePixels(object) <= 0;
+    default:
+      return false;
+  }
 }
 
 // Drop every id in `movingIds` out of the stack in one pass — from its
@@ -262,6 +310,42 @@ export class Store {
     return structuredClone(this.#state);
   }
 
+  // Restore a previously captured snapshot as the current state. Used only by the
+  // import path's rollback: when a post-apply durability step (flush) fails, the
+  // in-memory library must return to exactly what getState() returned before the
+  // apply, so an aborted import is truly all-or-nothing (disk, memory, and any
+  // never-yet-broadcast clients all stay on the pre-import library). Deep-cloned
+  // and re-migrated like the constructor so the snapshot can't alias the caller.
+  restore(state) {
+    this.#state = migrateLibrary(structuredClone(state));
+  }
+
+  // Why a client-minted `campaign/create` id would be rejected, or null if the
+  // create would be honoured (ADR-0018 §3.9): no id → server mints (ok); a
+  // well-formed, non-colliding id → honoured (ok); a malformed or colliding id →
+  // a human reason. Shared by the reducer (which returns null to reject) and the
+  // public createRejectionReason below (which lets the socket layer echo the reason
+  // back — the reducer's bare null is indistinguishable from any other no-op).
+  #createIdError(message) {
+    if (message.id === undefined) return null;
+    if (typeof message.id !== 'string' || !UUID_PATTERN.test(message.id)) {
+      return 'That campaign id is not valid.';
+    }
+    if (this.#state.campaigns.some((c) => c.id === message.id)) {
+      return 'That campaign id is already in use.';
+    }
+    return null;
+  }
+
+  // The reason a `campaign/create` would be rejected, or null when it would be
+  // honoured. Exposed so the socket layer can send `campaign/create-rejected` to the
+  // sender: apply() signals a rejection only by returning null, which a stray/no-op
+  // message also does, so the create path checks this first (ADR-0018 §3.9).
+  createRejectionReason(message) {
+    if (message?.type !== 'campaign/create') return null;
+    return this.#createIdError(message);
+  }
+
   // Apply an inbound change message and return the new state. Unknown, malformed
   // or no-op messages are ignored (null is returned, state unchanged) so a stray
   // client can never crash the server or trigger an empty broadcast.
@@ -284,9 +368,15 @@ export class Store {
 
     switch (message.type) {
       case 'campaign/create': {
+        // The client may mint the Campaign id and send it (ADR-0018 §3.9), so
+        // create/import activation can key on a real id. Honour a well-formed,
+        // non-colliding provided id verbatim; REJECT (return null) an invalid or
+        // colliding one rather than silently minting a different id — a re-mint
+        // would strand the client's pending activation. No id → server mints (legacy).
+        if (this.#createIdError(message)) return null;
         const name = isNonEmptyString(message.name) ? message.name.trim() : 'Untitled campaign';
-        const campaign = { id: this.#newId(), name, scenes: [] };
-        return { ...state, campaigns: [...campaigns, campaign] };
+        const id = message.id !== undefined ? message.id : this.#newId();
+        return { ...state, campaigns: [...campaigns, { id, name, scenes: [] }] };
       }
 
       case 'campaign/rename': {
@@ -410,8 +500,13 @@ export class Store {
         if (!validBackground(message.background)) return null;
         const found = locateScene(campaigns, message.id);
         if (!found) return null;
-        const { file, w, h, mime } = message.background;
+        const { file, w, h, mime, tiles } = message.background;
         const background = { file, w: w | 0, h: h | 0, mime: mime ?? '' };
+        // A new background's Tile Pyramid descriptor rides along (ADR-0017): the
+        // server has already written every Tile and hands it here so it lands
+        // atomically with the Scene Space it belongs to. Kept only when
+        // well-formed; a pre-tiling upload carries none and simply has no `tiles`.
+        if (validTiles(tiles)) background.tiles = tiles;
         // The Camera is bounded by Scene Space, so a new background sets it. With
         // no Camera yet, frame the whole Scene; when replacing, keep the existing
         // framing but re-clamp it to the new dimensions so it can never point off
@@ -424,6 +519,36 @@ export class Store {
         const fog = initFog(background);
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], background, camera, fog };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'scene/set-tiles': {
+        // Attach a freshly-generated Tile Pyramid to an EXISTING background
+        // (ADR-0017, legacy migration): the server tiled a pre-tiling Scene's
+        // original on edit-open and publishes the descriptor here. Unlike
+        // scene/set-background this is not a new background — it must leave the
+        // Camera and Fog exactly as they are; only `background.tiles` is added.
+        //
+        // The race guard is the whole point: apply ONLY if the Scene's current
+        // background still matches what the caller generated against, so a
+        // background that was replaced (or a Pyramid that appeared) underneath the
+        // async generation is never clobbered. The match is the current filename
+        // plus the current Pyramid identity — `expectedBaseId` when the caller saw
+        // one, and its absence meaning "I saw a legacy, tileless background". A
+        // legacy background has no baseId, so null-expected vs null-current lines
+        // up for free; a concurrent generation that already landed a baseId makes
+        // current ≠ null-expected and is refused (its Tiles are not orphaned).
+        if (!validTiles(message.tiles)) return null;
+        const found = locateScene(campaigns, message.id);
+        if (!found || !found.scene.background) return null;
+        const bg = found.scene.background;
+        if (bg.file !== message.expectedFile) return null; // background replaced underneath
+        const currentBaseId = bg.tiles?.baseId ?? null;
+        const expectedBaseId = message.expectedBaseId ?? null;
+        if (currentBaseId !== expectedBaseId) return null; // Pyramid changed/appeared underneath
+        const background = { ...bg, tiles: message.tiles };
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], background };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
       }
 
@@ -603,6 +728,22 @@ export class Store {
             shared: desc.shared !== false,
           });
           at = objects.length;
+        } else if (desc.type === 'effect') {
+          // An Effect Region is a shape-clipped atmosphere Object (ADR-0019).
+          // Born Shared like a Light — it is stagecraft aimed at the players'
+          // screen, so one placed DM-only by default would read as broken —
+          // unless the message opts out. A zero-size region is nothing, refused
+          // here like a shapeless Wall. Its z-slot is LIVE (above/below Fog
+          // matters), but a freshly placed one just lands on top; the DM
+          // re-orders it into the cake.
+          object = normalizeObject({
+            ...desc,
+            id: this.#newId(),
+            type: 'effect',
+            shared: desc.shared !== false,
+          });
+          if (effectShapePixels(object) <= 0) return null;
+          at = objects.length;
         } else if (desc.type === 'wall') {
           // A Wall is a point chain in Scene Space (ADR-0010). The
           // normalizeWall gate drops junk points and empties a chain below
@@ -702,12 +843,66 @@ export class Store {
         const object = normalizeObject({ ...pasteDesc, id, locked: false });
         // Refuse a shape that normalized to nothing — the same emptiness gates
         // object/add enforces per type, so a paste can't wedge an unpickable Object.
-        if (object.type === 'overlay' && !isNonEmptyString(object.file)) return null;
-        if (object.type === 'measurement' && measurementPixels(object) <= 0) return null;
-        if (object.type === 'text' && object.text.trim() === '') return null;
-        if (object.type === 'drawing' && object.strokes.length === 0) return null;
-        if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
+        if (normalizesToNothing(object)) return null;
         const nextObjects = [...objects, object];
+        const scenes = found.campaign.scenes.slice();
+        scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+        return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+      }
+
+      case 'object/restore': {
+        // Put a removed Object back *exactly* as it was — the inverse a delete
+        // needs once deleting is undoable (issue #104, ADR-0021). Neither of the
+        // two commands that create an Object can do it: `object/add` mints a
+        // fresh id, re-derives an overlay's placement and applies each type's
+        // birth defaults, and `object/paste` forces unlocked, lands on top, and
+        // re-mints a Group's children. Id churn is the real damage — every older
+        // entry in the client's Undo History names the ids it edited, so a
+        // restore that renames them quietly kills the rest of the stack.
+        //
+        // So a restore trusts the descriptor whole (one pass through the shared
+        // normalizeObject gate, no defaults layered on): its id, its children's
+        // ids, its lock, every axis, at the index it came from. The reducer stays
+        // pure and history-free — this is an ordinary message that happens to be
+        // the one an Undo sends.
+        const desc = message.object;
+        if (!desc || typeof desc !== 'object') return null;
+        if (!OBJECT_TYPES.includes(desc.type)) return null; // an unknown type is nothing
+        if (isFogLayer(desc) || desc.id === FOG_LAYER_ID) return null; // Fog is a layer, never restored
+        const found = locateScene(campaigns, message.id);
+        if (!found) return null;
+        const objects = found.scene.objects ?? [];
+        const object = normalizeObject(desc);
+        // The same emptiness gate paste enforces, so an Undo can't wedge an
+        // invisible, unpickable Object into the stack.
+        if (normalizesToNothing(object)) return null;
+        // Sweep away any live copy of what we're restoring — the Object itself
+        // and, for a Group, each of its members. That is what lets a single
+        // restore undo an *ungroup*: the members are sitting loose at the top
+        // level, and they leave it as the Group they belong to comes back.
+        const sweeping = new Set([object.id, ...(object.children ?? []).map((c) => c.id)]);
+        const rest = liftObjects(objects, sweeping);
+        const toGroupId = message.toGroupId ?? null;
+        if (toGroupId === null) {
+          // A stale index (the Object stack shifted under the Undo History) clamps rather
+          // than refusing: getting the Object back matters more than its slot.
+          const at = Math.max(0, Math.min(rest.length, message.toIndex | 0));
+          const nextObjects = rest.slice();
+          nextObjects.splice(at, 0, object);
+          const scenes = found.campaign.scenes.slice();
+          scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
+          return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
+        }
+        // Restoring a member back inside its Group (deleting one member leaves
+        // the Group standing, so undo has to reach in). One level only: a Group
+        // never nests inside a Group.
+        if (object.type === 'group') return null;
+        const gi = rest.findIndex((o) => o.id === toGroupId && o.type === 'group');
+        if (gi === -1) return null;
+        const children = (rest[gi].children ?? []).slice();
+        children.splice(Math.max(0, Math.min(children.length, message.toIndex | 0)), 0, object);
+        const nextObjects = rest.slice();
+        nextObjects[gi] = normalizeObject({ ...rest[gi], children });
         const scenes = found.campaign.scenes.slice();
         scenes[found.si] = { ...scenes[found.si], objects: nextObjects };
         return { ...state, campaigns: withScenes(campaigns, found.ci, scenes) };
@@ -800,6 +995,22 @@ export class Store {
           // same patch (ticket 05).
           if (Array.isArray(patch.points)) merged.points = patch.points;
           if (typeof patch.open === 'boolean') merged.open = patch.open;
+        } else if (current.type === 'effect') {
+          // The region's Scene-Space geometry (a circle's centre and radius,
+          // sent as a whole-or-partial `shape` patch — a move sends {x,y}, a
+          // resize {r}) merges onto the current shape; the edge feather, the
+          // colour and the density/speed knobs ride the same patch (ADR-0019).
+          // Each is type-checked here, value-checked by the normalizeObject gate
+          // below (a junk colour/kind or out-of-range knob falls back there).
+          if (patch.shape && typeof patch.shape === 'object') {
+            merged.shape = { ...current.shape, ...patch.shape };
+          }
+          for (const k of ['feather', 'density', 'speed']) {
+            if (Number.isFinite(patch[k])) merged[k] = patch[k];
+          }
+          for (const k of ['color', 'kind']) {
+            if (typeof patch[k] === 'string') merged[k] = patch[k];
+          }
         } else if (current.type === 'token') {
           // Position (a chip drag), the 1–2 char label, the chip colour, and
           // the darkvision Vision — each type-checked here, value-checked by
@@ -835,6 +1046,10 @@ export class Store {
         // collapse a Wall into nothing (the client deletes it instead). A
         // Door's gate is the same shape — fewer than its two points empties.
         if ((object.type === 'wall' || object.type === 'door') && object.points.length === 0) return null;
+        // The same emptiness gate as object/add: a patch (say, radius set to 0)
+        // must not collapse the region into an unpickable Object — the client
+        // deletes it instead.
+        if (object.type === 'effect' && effectShapePixels(object) <= 0) return null;
         if (JSON.stringify(object) === JSON.stringify(current)) return null;
         const nextObjects = located.apply(object);
         const scenes = found.campaign.scenes.slice();

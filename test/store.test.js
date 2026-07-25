@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -52,6 +52,67 @@ test('a blank campaign name falls back to a default', () => {
   const store = seededStore();
   const state = store.apply({ type: 'campaign/create', name: '   ' });
   assert.equal(state.campaigns[0].name, 'Untitled campaign');
+});
+
+// --- Client-minted Campaign id: honour, or reject (ADR-0018 §3.9) -----------
+// create/import activation keys on a real Campaign id, so New Campaign has the
+// client mint the id and send it. The server HONOURS a well-formed, non-colliding
+// id verbatim, and otherwise REJECTS the create (returns null) — it must never
+// silently mint a different id, which would strand the client's pending activation.
+
+const UUID_A = '11111111-2222-4333-8444-555555555555';
+const UUID_B = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+test('a well-formed, non-colliding client-minted id is honoured verbatim', () => {
+  const store = seededStore();
+  const state = store.apply({ type: 'campaign/create', id: UUID_A, name: 'Ashfall' });
+  assert.equal(state.campaigns[0].id, UUID_A);
+  assert.equal(state.campaigns[0].name, 'Ashfall');
+});
+
+test('an omitted id still mints server-side (legacy create path)', () => {
+  const store = seededStore();
+  const state = store.apply({ type: 'campaign/create', name: 'Legacy' });
+  assert.equal(state.campaigns[0].id, 'id1');
+});
+
+test('a malformed client-minted id is rejected, not silently re-minted', () => {
+  const store = seededStore();
+  // No-op (null), and crucially the library stays empty — a re-mint would append a
+  // campaign under a server id and strand the client's pending activation.
+  assert.equal(store.apply({ type: 'campaign/create', id: 'not-a-uuid', name: 'Bad' }), null);
+  assert.equal(store.getState().campaigns.length, 0);
+});
+
+test('a non-string client-minted id is rejected', () => {
+  const store = seededStore();
+  assert.equal(store.apply({ type: 'campaign/create', id: 42, name: 'Bad' }), null);
+  assert.equal(store.getState().campaigns.length, 0);
+});
+
+test('a colliding client-minted id is rejected, leaving the existing campaign intact', () => {
+  const store = seededStore();
+  store.apply({ type: 'campaign/create', id: UUID_A, name: 'First' });
+  // Same id again → rejected; the first campaign is untouched, no duplicate lands.
+  assert.equal(store.apply({ type: 'campaign/create', id: UUID_A, name: 'Second' }), null);
+  const campaigns = store.getState().campaigns;
+  assert.equal(campaigns.length, 1);
+  assert.equal(campaigns[0].name, 'First');
+});
+
+test('createRejectionReason: null when honoured, a reason string when rejected', () => {
+  const store = seededStore();
+  // A well-formed id on an empty library is honoured → no reason.
+  assert.equal(store.createRejectionReason({ type: 'campaign/create', id: UUID_A, name: 'Ok' }), null);
+  // An omitted id is honoured (server mints) → no reason.
+  assert.equal(store.createRejectionReason({ type: 'campaign/create', name: 'Ok' }), null);
+  // Malformed → a reason.
+  assert.equal(typeof store.createRejectionReason({ type: 'campaign/create', id: 'nope' }), 'string');
+  // Colliding → a reason.
+  store.apply({ type: 'campaign/create', id: UUID_B, name: 'Taken' });
+  assert.equal(typeof store.createRejectionReason({ type: 'campaign/create', id: UUID_B }), 'string');
+  // A non-create message is never a create-rejection.
+  assert.equal(store.createRejectionReason({ type: 'campaign/rename', id: UUID_B, name: 'X' }), null);
 });
 
 test('renaming a campaign changes only its name', () => {
@@ -243,6 +304,60 @@ test('replacing a background overwrites the previous descriptor', () => {
   });
 });
 
+test('setting a background preserves its Tile Pyramid descriptor', () => {
+  const store = storeWithOneScene();
+  const tiles = { size: 512, overlap: 1, format: 'webp', levels: 4, baseId: 'abc12345' };
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-abc.png', w: 4096, h: 4096, mime: 'image/png', tiles },
+  });
+  assert.deepEqual(state.campaigns[0].scenes[0].background.tiles, tiles, 'the reducer keeps the descriptor');
+});
+
+test('a malformed Tile Pyramid descriptor is dropped, not stored', () => {
+  const store = storeWithOneScene();
+  const state = store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg.png', w: 100, h: 100, mime: 'image/png', tiles: { size: 512 } },
+  });
+  assert.ok(state.campaigns[0].scenes[0].background, 'the background still lands');
+  assert.equal(state.campaigns[0].scenes[0].background.tiles, undefined, 'the junk descriptor is not stored');
+});
+
+test('a saved library keeps its Tile Pyramid descriptor through migration on load', () => {
+  const tiles = { size: 512, overlap: 1, format: 'webp', levels: 7, baseId: 'deadbeef' };
+  const saved = {
+    campaigns: [
+      {
+        id: 'c1',
+        name: 'Ashfall',
+        scenes: [
+          {
+            id: 's1',
+            name: 'Map',
+            background: { file: 'bg-1.png', w: 8000, h: 6000, mime: 'image/png', tiles },
+            camera: { x: 0, y: 0, w: 8000, h: 4500, rotation: 0 },
+            grid: { type: 'square', cell: 64 },
+            objects: [],
+            fog: null,
+          },
+        ],
+      },
+    ],
+    presentedSceneId: null,
+    customColors: [],
+    rev: 3,
+  };
+  // A pre-tiling save has no `tiles`; a post-tiling save carries one. Neither may
+  // be dropped by the load-time migration (migrateSceneObjects preserves the
+  // background verbatim), so a Scene reloaded after a restart still renders from
+  // its Pyramid without re-uploading (ADR-0017).
+  const store = new Store(saved, { newId: () => 'idX' });
+  assert.deepEqual(store.getState().campaigns[0].scenes[0].background.tiles, tiles);
+});
+
 test('setting a background on a missing scene is ignored', () => {
   const store = storeWithOneScene();
   assert.equal(
@@ -268,6 +383,167 @@ test('duplicating a scene carries its background descriptor to the copy', () => 
   const state = store.apply({ type: 'scene/duplicate', id: 'id2' });
   const copy = state.campaigns[0].scenes[1];
   assert.deepEqual(copy.background, { file: 'bg.png', w: 100, h: 50, mime: 'image/png' });
+});
+
+// --- Legacy tile migration: scene/set-tiles race guard (issue #84, ADR-0017) -
+//
+// A pre-tiling Scene gets its Tile Pyramid generated on edit-open. The endpoint
+// generates from the original, then applies the descriptor through this reducer
+// — but ONLY if the Scene's current background still matches what the client saw
+// when it asked, so a racing background replace (or a concurrent generation) is
+// never clobbered. This message attaches tiles to the existing background; it
+// must NOT re-derive the Camera or reset the Fog the way scene/set-background does.
+
+const TILES_84 = { size: 512, overlap: 1, format: 'webp', levels: 4, baseId: 'newbase12345' };
+
+// A store whose one scene carries a LEGACY background — a real file and Scene
+// Space but NO Tile Pyramid (the pre-tiling shape a saved library.json holds).
+function storeWithLegacyBackground() {
+  const store = storeWithOneScene();
+  store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-legacy.png', w: 1600, h: 1000, mime: 'image/png' },
+  });
+  return store;
+}
+
+test('set-tiles attaches a Pyramid to a legacy background when the file still matches', () => {
+  const store = storeWithLegacyBackground();
+  const before = store.getState().campaigns[0].scenes[0];
+  assert.equal(before.background.tiles, undefined, 'legacy background starts tileless');
+
+  const state = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  assert.ok(state, 'the change applied');
+  const after = state.campaigns[0].scenes[0];
+  assert.deepEqual(after.background.tiles, TILES_84, 'the Pyramid is now attached');
+  // Everything else about the background is untouched.
+  assert.equal(after.background.file, before.background.file);
+  assert.equal(after.background.w, before.background.w);
+  assert.equal(after.background.h, before.background.h);
+});
+
+test('set-tiles preserves the Camera and Fog (it is not a background replace)', () => {
+  const store = storeWithLegacyBackground();
+  // Give the Scene a moved Camera and a painted Fog mask, so a naive reset would
+  // be visible.
+  store.apply({ type: 'scene/set-camera', id: 'id2', camera: { x: 100, y: 80, w: 800, h: 500 } });
+  store.apply({ type: 'fog/touch', id: 'id2', file: 'fog.png' });
+  const before = store.getState().campaigns[0].scenes[0];
+
+  const state = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  const after = state.campaigns[0].scenes[0];
+  assert.deepEqual(after.camera, before.camera, 'the Camera framing is left exactly as it was');
+  assert.deepEqual(after.fog, before.fog, 'the Fog mask (file + rev) is left exactly as it was');
+});
+
+test('set-tiles is refused when the background was replaced underneath (file no longer matches)', () => {
+  const store = storeWithLegacyBackground();
+  // A racing Replace mints a brand-new filename (and its own Pyramid).
+  store.apply({
+    type: 'scene/set-background',
+    id: 'id2',
+    background: { file: 'bg-new.jpg', w: 900, h: 600, mime: 'image/jpeg', tiles: { ...TILES_84, baseId: 'replacement99' } },
+  });
+  const before = store.getState().campaigns[0].scenes[0].background;
+
+  // The stale generation still points at the OLD file — it must not clobber.
+  const result = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: TILES_84,
+  });
+  assert.equal(result, null, 'a stale set-tiles is a no-op');
+  assert.deepEqual(
+    store.getState().campaigns[0].scenes[0].background,
+    before,
+    'the replacement background is untouched — not clobbered',
+  );
+});
+
+test('set-tiles from a legacy caller is refused if a Pyramid appeared underneath (concurrent generation)', () => {
+  const store = storeWithLegacyBackground();
+  // A concurrent generation already attached a Pyramid to the SAME file.
+  store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 });
+  const winner = store.getState().campaigns[0].scenes[0].background.tiles;
+
+  // A second legacy caller (it saw no tiles, so sends no expectedBaseId) must not
+  // overwrite the winner and orphan its Tiles on disk.
+  const result = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    tiles: { ...TILES_84, baseId: 'loserbase999' },
+  });
+  assert.equal(result, null, 'the second legacy set-tiles is a no-op');
+  assert.deepEqual(
+    store.getState().campaigns[0].scenes[0].background.tiles,
+    winner,
+    'the first generation stays; the loser never lands',
+  );
+});
+
+test('set-tiles matches on baseId when tiles already existed', () => {
+  const store = storeWithLegacyBackground();
+  store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 });
+
+  // A caller that saw the existing Pyramid names its baseId; a matching one applies.
+  const regenerated = { ...TILES_84, baseId: 'regenerated22' };
+  const ok = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    expectedBaseId: TILES_84.baseId,
+    tiles: regenerated,
+  });
+  assert.ok(ok, 'a matching-baseId caller may regenerate');
+  assert.deepEqual(ok.campaigns[0].scenes[0].background.tiles, regenerated);
+
+  // A caller naming a stale baseId is refused.
+  const stale = store.apply({
+    type: 'scene/set-tiles',
+    id: 'id2',
+    expectedFile: 'bg-legacy.png',
+    expectedBaseId: TILES_84.baseId, // now out of date — current is 'regenerated22'
+    tiles: { ...TILES_84, baseId: 'another33' },
+  });
+  assert.equal(stale, null, 'a stale-baseId caller is refused');
+});
+
+test('set-tiles is a no-op on a scene with no background', () => {
+  const store = storeWithOneScene(); // scene id2 has no background
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: TILES_84 }),
+    null,
+  );
+});
+
+test('set-tiles is a no-op on a missing scene', () => {
+  const store = storeWithLegacyBackground();
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'ghost', expectedFile: 'bg-legacy.png', tiles: TILES_84 }),
+    null,
+  );
+});
+
+test('set-tiles refuses a malformed Pyramid descriptor', () => {
+  const store = storeWithLegacyBackground();
+  assert.equal(
+    store.apply({ type: 'scene/set-tiles', id: 'id2', expectedFile: 'bg-legacy.png', tiles: { size: 512 } }),
+    null,
+  );
+  assert.equal(store.getState().campaigns[0].scenes[0].background.tiles, undefined, 'nothing was stored');
 });
 
 // --- Camera (per-Scene 16:9 framing) ----------------------------------------
@@ -1573,6 +1849,34 @@ test('presenting null clears the Viewer', () => {
   assert.equal(state.presentedSceneId, null);
 });
 
+test('the present reducer is synchronous and pure — it never generates tiles', () => {
+  // The present/startup gate (ADR-0017, issue #88) lives in the request/socket
+  // HANDLER, never here: Tile generation is async, so the reducer must stay
+  // synchronous and side-effect-free. Presenting a legacy (tileless) background
+  // only flips presentedSceneId — it must not turn async and must not attach a
+  // Pyramid. The handler ensures the Pyramid BEFORE this reducer applies.
+  const store = seededStore();
+  drive(store, [
+    { type: 'campaign/create', name: 'A' }, // id1
+    { type: 'scene/create', campaignId: 'id1', name: 'Cave' }, // id2
+    {
+      type: 'scene/set-background',
+      id: 'id2',
+      background: { file: 'bg-legacy.png', w: 1600, h: 1000, mime: 'image/png' },
+    },
+  ]);
+  const legacyBefore = store.getState().campaigns[0].scenes[0].background;
+  assert.equal(legacyBefore.tiles, undefined, 'seeded background is legacy (tileless)');
+
+  const result = store.apply({ type: 'present', sceneId: 'id2' });
+  // Synchronous: apply returns the next state object directly, not a thenable.
+  assert.equal(typeof result?.then, 'undefined', 'apply returns a plain state, not a Promise');
+  assert.equal(result.presentedSceneId, 'id2', 'the reducer flipped the Presented Scene');
+  const legacyAfter = store.getState().campaigns[0].scenes[0].background;
+  assert.equal(legacyAfter.tiles, undefined, 'the reducer attached no Pyramid — generation is the handler\'s job');
+  assert.equal(legacyAfter.file, 'bg-legacy.png', 'the background is otherwise untouched');
+});
+
 test('every applied change bumps rev; ignored ones do not', () => {
   const store = seededStore();
   const created = store.apply({ type: 'campaign/create', name: 'A' });
@@ -1630,7 +1934,7 @@ test('an asset saved for a scene lands in that scene\'s folder and reads back', 
   try {
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'bg-abc.png', Buffer.from('PNGDATA'));
-    const path = assets.resolve('c1', 's1', 'bg-abc.png');
+    const path = await assets.resolve('c1', 's1', 'bg-abc.png');
     assert.equal(await readFile(path, 'utf8'), 'PNGDATA');
     assert.ok(path.includes(join('campaigns', 'c1', 'scenes', 's1')), 'nested under campaign/scene');
   } finally {
@@ -1638,12 +1942,22 @@ test('an asset saved for a scene lands in that scene\'s folder and reads back', 
   }
 });
 
-test('resolve refuses a filename that escapes the scene folder', async () => {
+test('resolve refuses paths that escape the scene folder but allows a nested one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ef-asset-'));
   try {
     const assets = createAssetStore(dir);
-    assert.equal(assets.resolve('c1', 's1', '../../secret.json'), null);
-    assert.equal(assets.resolve('c1', 's1', 'sub/evil.png'), null);
+    // Escapes are refused: absolute, `..` traversal, and empty segments.
+    assert.equal(await assets.resolve('c1', 's1', '/etc/passwd'), null, 'absolute');
+    assert.equal(await assets.resolve('c1', 's1', '../../secret.json'), null, 'traversal');
+    assert.equal(await assets.resolve('c1', 's1', 'tiles//0_0.webp'), null, 'empty segment');
+    assert.equal(await assets.resolve('c1', 's1', ''), null, 'empty path');
+    // A nested Tile path (ADR-0017) that exists on disk resolves, since the
+    // resolver now serves multi-segment sub-paths — not just single filenames.
+    const folder = assets.sceneDir('c1', 's1');
+    await mkdir(join(folder, 'tiles', 'b', '0'), { recursive: true });
+    await writeFile(join(folder, 'tiles', 'b', '0', '0_0.webp'), Buffer.from('T'));
+    const nested = await assets.resolve('c1', 's1', 'tiles/b/0/0_0.webp');
+    assert.ok(nested?.endsWith(join('tiles', 'b', '0', '0_0.webp')), 'nested path resolves');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1655,7 +1969,7 @@ test('copyScene duplicates a scene\'s asset folder for the new scene id', async 
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'bg.png', Buffer.from('MAP'));
     await assets.copyScene('c1', 's1', 's2');
-    assert.equal(await readFile(assets.resolve('c1', 's2', 'bg.png'), 'utf8'), 'MAP');
+    assert.equal(await readFile(await assets.resolve('c1', 's2', 'bg.png'), 'utf8'), 'MAP');
     // Copying a scene with no assets is a no-op, not an error.
     await assets.copyScene('c1', 'has-nothing', 's3');
   } finally {
@@ -1669,7 +1983,9 @@ test('remove deletes one asset and is idempotent', async () => {
     const assets = createAssetStore(dir);
     await assets.save('c1', 's1', 'old.png', Buffer.from('OLD'));
     await assets.remove('c1', 's1', 'old.png');
-    assert.equal(await readFile(assets.resolve('c1', 's1', 'old.png'), 'utf8').catch((e) => e.code), 'ENOENT');
+    // After removal the path no longer resolves (realpath of a missing file
+    // returns null), which is the resolver's own not-found signal.
+    assert.equal(await assets.resolve('c1', 's1', 'old.png'), null);
     await assets.remove('c1', 's1', 'old.png'); // removing again is fine
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1912,6 +2228,167 @@ test('litBy opts a Text or Drawing into scene lighting; default is exempt', () =
   assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: tId, patch: { litBy: 'yes' } }), null);
 });
 
+// --- Effect Regions (ADR-0019) -----------------------------------------------
+
+function addEffect(store, sceneId, e = {}) {
+  return store.apply({
+    type: 'object/add',
+    id: sceneId,
+    object: { type: 'effect', shape: { type: 'circle', x: 400, y: 300, r: 120 }, ...e },
+  });
+}
+
+test('a placed Effect persists as an Object, born Shared and visible (ADR-0019)', () => {
+  const store = storeWithBackground();
+  const state = addEffect(store, 'id2', { color: '#7C4DFF', feather: 0.4 });
+  const effect = objectsOf(state)[0];
+  assert.equal(effect.type, 'effect');
+  assert.equal(effect.shared, true, 'born Shared, like a Light — stagecraft aimed at the players');
+  assert.equal(effect.visible, true);
+  assert.equal(effect.locked, false);
+  assert.equal(effect.kind, 'arcane', 'the flagship kind by default');
+  assert.deepEqual(effect.shape, { type: 'circle', x: 400, y: 300, r: 120 });
+  assert.equal(effect.color, '#7c4dff');
+  assert.equal(effect.feather, 0.4);
+  // A freshly placed Effect lands on top of the stack; the DM re-orders it.
+  assert.deepEqual(objectsOf(state).length, 1);
+  assert.deepEqual(state.campaigns[0].scenes[0].objects.map((o) => o.type), ['fog', 'effect']);
+  // The message can still opt an Effect out of Shared.
+  const dmOnly = objectsOf(addEffect(store, 'id2', { shared: false }))[1];
+  assert.equal(dmOnly.shared, false);
+});
+
+test('an Effect needs Scene Space and a non-empty region', () => {
+  const noBackground = storeWithOneScene();
+  assert.equal(addEffect(noBackground, 'id2'), null, 'no background, no Scene Space');
+  const store = storeWithBackground();
+  // A zero-radius circle is nothing — refused like a shapeless Wall.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'circle', x: 10, y: 10, r: 0 } }), null);
+});
+
+test('object/update moves, resizes and retunes an Effect through the gate; a no-op returns null', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addEffect(store, 'id2'))[0].id;
+
+  // A move sends a partial shape patch — the untouched radius survives the merge.
+  const moved = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { shape: { x: 500, y: 250 } } });
+  assert.deepEqual(objectsOf(moved)[0].shape, { type: 'circle', x: 500, y: 250, r: 120 });
+
+  // A resize sends {r}; the look knobs ride the same message shape.
+  const tuned = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: id,
+    patch: { shape: { r: 200 }, feather: 0.6, color: '#00FF88' },
+  });
+  const e = objectsOf(tuned)[0];
+  assert.deepEqual([e.shape.r, e.feather, e.color], [200, 0.6, '#00ff88']);
+
+  // Junk falls back through the gate; a radius of 0 is refused (an empty region).
+  const gated = store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { color: 'violet', feather: 9 } });
+  assert.equal(objectsOf(gated)[0].color, '#7c4dff', 'a junk colour reverts to the default');
+  assert.equal(objectsOf(gated)[0].feather, 1, 'feather clamps into 0..1');
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { shape: { r: 0 } } }), null);
+  // Re-sending the same values changes nothing.
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: id, patch: { feather: 1 } }), null);
+});
+
+test('an Effect is placed with a chosen kind, and object/update switches it (#102)', () => {
+  const store = storeWithBackground();
+  // A region placed with the embers kind persists it (the tool picks the kind).
+  const embers = objectsOf(addEffect(store, 'id2', { kind: 'embers' }))[0];
+  assert.equal(embers.kind, 'embers');
+
+  // Switching kind rides the same patch shape as colour/feather; a junk kind
+  // falls back through the gate to the flagship, never a shape the renderer
+  // can't paint.
+  const toMist = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'mist' } });
+  assert.equal(objectsOf(toMist)[0].kind, 'mist', 'the kind switch persists');
+  const toGlow = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'glow' } });
+  assert.equal(objectsOf(toGlow)[0].kind, 'glow', 'a static kind persists too');
+  const junk = store.apply({ type: 'object/update', id: 'id2', objectId: embers.id, patch: { kind: 'wildfire' } });
+  assert.equal(objectsOf(junk)[0].kind, 'arcane', 'an unknown kind reverts to the flagship');
+});
+
+test('a polygon Effect persists, gates emptiness, and moves through the update gate (#100)', () => {
+  const store = storeWithBackground();
+  // A traced polygon lands as its own Object, born Shared like a circle Effect.
+  const tri = [{ x: 100, y: 100 }, { x: 300, y: 120 }, { x: 200, y: 320 }];
+  const state = addEffect(store, 'id2', { shape: { type: 'polygon', points: tri } });
+  const poly = objectsOf(state)[0];
+  assert.equal(poly.type, 'effect');
+  assert.equal(poly.shared, true);
+  assert.equal(poly.shape.type, 'polygon');
+  assert.deepEqual(poly.shape.points, tri);
+
+  // A chain below the 3-point floor is nothing — refused like a shapeless Wall.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'polygon', points: [{ x: 0, y: 0 }, { x: 5, y: 5 }] } }), null);
+
+  // A move replaces the whole point chain (the shape patch merges wholesale).
+  const shifted = tri.map((p) => ({ x: p.x + 40, y: p.y - 10 }));
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: poly.id,
+    patch: { shape: { points: shifted } },
+  });
+  assert.deepEqual(objectsOf(moved)[0].shape.points, shifted);
+});
+
+test('a rect Effect persists, gates emptiness, and resizes/rotates through the update gate (#101)', () => {
+  const store = storeWithBackground();
+  // A dragged-out rect lands as its own Object, born Shared like a circle Effect.
+  const state = addEffect(store, 'id2', { shape: { type: 'rect', x: 100, y: 80, w: 240, h: 160, rotation: 30 } });
+  const rect = objectsOf(state)[0];
+  assert.equal(rect.type, 'effect');
+  assert.equal(rect.shared, true);
+  assert.deepEqual(rect.shape, { type: 'rect', x: 100, y: 80, w: 240, h: 160, rotation: 30 });
+
+  // A zero-thickness rect is nothing — refused like a lineless polygon.
+  assert.equal(addEffect(store, 'id2', { shape: { type: 'rect', x: 0, y: 0, w: 200, h: 0, rotation: 0 } }), null);
+
+  // A resize sends a partial {w,h} shape patch; the untouched x/y/rotation survive.
+  const resized = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { w: 300, h: 120 } },
+  });
+  assert.deepEqual(objectsOf(resized)[0].shape, { type: 'rect', x: 100, y: 80, w: 300, h: 120, rotation: 30 });
+
+  // A rotate sends just {rotation}; it merges and wraps into [0, 360).
+  const spun = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { rotation: 400 } },
+  });
+  assert.equal(objectsOf(spun)[0].shape.rotation, 40, 'a 400° spin wraps to 40°');
+
+  // A move sends {x,y}; w/h/rotation ride through untouched.
+  const moved = store.apply({
+    type: 'object/update',
+    id: 'id2',
+    objectId: rect.id,
+    patch: { shape: { x: 150, y: 90 } },
+  });
+  assert.deepEqual(objectsOf(moved)[0].shape, { type: 'rect', x: 150, y: 90, w: 300, h: 120, rotation: 40 });
+
+  // A patch that collapses the rect to a zero side is refused (an empty region).
+  assert.equal(store.apply({ type: 'object/update', id: 'id2', objectId: rect.id, patch: { shape: { w: 0 } } }), null);
+});
+
+test('the common axes and list plumbing treat an Effect like any Object', () => {
+  const store = storeWithBackground();
+  const id = objectsOf(addEffect(store, 'id2'))[0].id;
+  const dmOnly = store.apply({ type: 'object/set-shared', id: 'id2', objectId: id, shared: false });
+  assert.equal(objectsOf(dmOnly)[0].shared, false, 'an Effect carries the Shared axis');
+  const named = store.apply({ type: 'object/rename', id: 'id2', objectId: id, name: 'Faerie mist' });
+  assert.equal(objectsOf(named)[0].name, 'Faerie mist');
+  const removed = store.apply({ type: 'object/remove', id: 'id2', objectId: id });
+  assert.equal(objectsOf(removed).length, 0);
+});
+
 // --- Walls (ADR-0010) ---------------------------------------------------------
 
 const WALL_POINTS = [
@@ -2115,4 +2592,170 @@ test('a hand-edited save with shared on a Wall loses it on load (migration re-no
   const wall = store.getState().campaigns[0].scenes[0].objects.find((o) => o.type === 'wall');
   assert.equal('shared' in wall, false);
   assert.deepEqual(wall.points, WALL_POINTS);
+});
+
+// --- object/restore (issue #104, ADR-0021) -----------------------------------
+// Undo of a delete has to put an Object back *exactly*: same id, same slot, same
+// axes, and — for a Group — the same child ids. object/add mints a fresh id and
+// re-derives placement; object/paste forces unlocked, lands on top, and re-mints
+// a Group's children. Neither is an inverse, and a restore that churns ids
+// silently kills every older stack entry that names one. Hence a restore that
+// trusts the descriptor whole.
+
+// Restore ids, in the UUID shape the store accepts from a client.
+const R1 = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+const R2 = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+const R3 = 'cccccccc-3333-4333-8333-cccccccccccc';
+const RG = 'dddddddd-4444-4444-8444-dddddddddddd';
+
+function threeLights(store) {
+  return drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+    { type: 'object/paste', id: 'id2', object: { id: R3, type: 'light', x: 3, y: 3 } },
+  ]);
+}
+
+test('object/restore puts an Object back at its exact slot, id and axes intact', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const before = objectsOf(store.getState());
+  const victim = { ...before[1], locked: true, name: 'Brazier' };
+  // The slot is the real one, Fog counted — that is the index the client's undo
+  // entry snapshots off the live stack.
+  const raw = store.getState().campaigns[0].scenes[0].objects;
+  const slot = raw.findIndex((o) => o.id === R2);
+  // Lock it, then delete it — the pair an Undo of a delete has to reverse.
+  store.apply({ type: 'object/update', id: 'id2', objectId: R2, patch: { name: 'Brazier' } });
+  store.apply({ type: 'object/set-lock', id: 'id2', objectId: R2, locked: true });
+  store.apply({ type: 'object/remove', id: 'id2', objectId: R2 });
+  assert.equal(objectsOf(store.getState()).length, 2, 'the delete landed');
+
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: victim, toIndex: slot });
+  const objects = objectsOf(state);
+  assert.deepEqual(objects.map((o) => o.id), [R1, R2, R3], 'it lands back in its old slot, not on top');
+  const o = objects[1];
+  assert.equal(o.id, R2, 'the id survives — older stack entries still name it');
+  assert.equal(o.locked, true, 'a restore keeps the lock a paste would have stripped');
+  assert.equal(o.name, 'Brazier', 'every other axis rides the descriptor');
+});
+
+test('a restored Group keeps its own id and every child id', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+  ]);
+  const group = {
+    id: RG,
+    type: 'group',
+    name: 'Braziers',
+    children: [
+      { id: R1, type: 'light', x: 1, y: 1 },
+      { id: R2, type: 'light', x: 2, y: 2 },
+    ],
+  };
+  // Delete both members, as deleting the Group would.
+  drive(store, [
+    { type: 'object/remove', id: 'id2', objectId: R1 },
+    { type: 'object/remove', id: 'id2', objectId: R2 },
+  ]);
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: group, toIndex: 0 });
+  const g = objectsOf(state)[0];
+  assert.equal(g.id, RG, 'the Group id survives, so an entry that moved the Group still names it');
+  assert.deepEqual(g.children.map((c) => c.id), [R1, R2], 'child ids survive — a paste would have re-minted them');
+});
+
+test('a restore sweeps the loose copies of what it restores — undo of an ungroup in one message', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+    { type: 'object/paste', id: 'id2', object: { id: R3, type: 'light', x: 3, y: 3 } },
+  ]);
+  // R1 and R2 sit loose at the top level, exactly as an ungroup left them.
+  const group = {
+    id: RG,
+    type: 'group',
+    children: [
+      { id: R1, type: 'light', x: 1, y: 1 },
+      { id: R2, type: 'light', x: 2, y: 2 },
+    ],
+  };
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: group, toIndex: 0 });
+  const objects = objectsOf(state);
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['group', 'light'],
+    'the loose members are swept back into the Group, leaving the bystander',
+  );
+  assert.equal(objects[1].id, R3, 'the object that was never in the Group is untouched');
+  assert.deepEqual(objects[0].children.map((c) => c.id), [R1, R2]);
+});
+
+test('a restore can put a member back inside its Group', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+  ]);
+  const grouped = store.apply({ type: 'object/group', id: 'id2', objectIds: [R1, R2] });
+  const gid = objectsOf(grouped)[0].id;
+  // Deleting a member leaves the Group in place (ADR-0011); undo must put it back.
+  store.apply({ type: 'object/remove', id: 'id2', objectId: R1 });
+  const state = store.apply({
+    type: 'object/restore',
+    id: 'id2',
+    object: { id: R1, type: 'light', x: 1, y: 1 },
+    toGroupId: gid,
+    toIndex: 0,
+  });
+  const g = objectsOf(state)[0];
+  assert.deepEqual(g.children.map((c) => c.id), [R1, R2], 'the member lands back at its own index inside');
+});
+
+test('object/restore refuses junk, Fog, a nested Group and a shape that normalizes to nothing', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const ok = { id: R1, type: 'light', x: 1, y: 1 };
+  assert.equal(store.apply({ type: 'object/restore', id: 'nope', object: ok, toIndex: 0 }), null, 'unknown scene');
+  assert.equal(store.apply({ type: 'object/restore', id: 'id2', toIndex: 0 }), null, 'no descriptor');
+  assert.equal(store.apply({ type: 'object/restore', id: 'id2', object: {}, toIndex: 0 }), null, 'no type');
+  assert.equal(
+    store.apply({ type: 'object/restore', id: 'id2', object: { id: 'fog', type: 'fog' }, toIndex: 0 }),
+    null,
+    'Fog is a layer, never restored',
+  );
+  assert.equal(
+    store.apply({ type: 'object/restore', id: 'id2', object: { id: R1, type: 'drawing', strokes: [] }, toIndex: 0 }),
+    null,
+    'a strokeless Drawing is nothing, the same gate add and paste enforce',
+  );
+  // One level only: a Group never lands inside a Group.
+  const grouped = store.apply({ type: 'object/group', id: 'id2', objectIds: [R1, R2] });
+  const gid = objectsOf(grouped)[0].id;
+  assert.equal(
+    store.apply({
+      type: 'object/restore',
+      id: 'id2',
+      object: { id: RG, type: 'group', children: [] },
+      toGroupId: gid,
+      toIndex: 0,
+    }),
+    null,
+    'a Group can never nest inside a Group',
+  );
+});
+
+test('a restore clamps a stale index instead of refusing the undo', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const state = store.apply({
+    type: 'object/restore',
+    id: 'id2',
+    object: { id: RG, type: 'light', x: 9, y: 9 },
+    toIndex: 99,
+  });
+  const objects = objectsOf(state);
+  assert.equal(objects.at(-1).id, RG, 'an index past the end lands on top rather than dropping the restore');
 });

@@ -173,8 +173,17 @@ export function paintIllumination(
     ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
     ctx.restore();
   }
-  ctx.globalCompositeOperation = 'source-over';
+  // 'lighten' (per-channel max), not source-over: the exemption's white Explored
+  // cells still lift the illumination to identity — max(L, 255) is 255, exactly
+  // what painting white over produced — while its grey currently-visible cells
+  // raise only the ground the live lighting leaves below the Explored
+  // brightness (fog.js visionLightExemption), leaving every brighter pixel
+  // untouched. Painting those over would wash the lighting out; max only floors
+  // it. The buffer is opaque everywhere (the Ambient fill), so the blend is the
+  // plain per-channel max the maths above assumes.
+  ctx.globalCompositeOperation = exempt ? 'lighten' : 'source-over';
   if (exempt) ctx.drawImage(exempt, 0, 0, buf.w, buf.h);
+  ctx.globalCompositeOperation = 'source-over';
 }
 
 // Darkvision's brightness envelope: a plateau dimmer than any real light at

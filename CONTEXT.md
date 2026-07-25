@@ -40,6 +40,18 @@ _Avoid_: item, element, shape, entity
 The coordinate system for a Scene, defined as the background image's native pixel dimensions. Overlays, the grid, the fog mask, and the Camera are all expressed in these pixels; the Camera is bounded within them.
 _Avoid_: world space, canvas coords, map coordinates
 
+**Tile**:
+A single square piece of a Scene's background image that the DM View and Viewer load and decode independently of the rest, so neither ever handles the whole background at once. Every Tile is positioned in Scene Space. Tiles are never authored or hand-edited — they are generated from the background original (see Tile Pyramid).
+_Avoid_: chunk, block, square (the Grid owns "cell")
+
+**Tile Pyramid**:
+The complete set of a Scene background's Tiles across a stack of Pyramid Levels, each Level half the resolution of the one below, all derived from the background original. A per-Scene derived cache: it is regenerated from the original whenever missing — on background upload, on Campaign import, or the first time a pre-tiling Scene is opened to edit — is never authored by hand, and is never carried in a Campaign Export (an Export ships the background original alone; the Pyramid is rebuilt on import). The DM View and Viewer always render a Scene's background from its Tile Pyramid, drawing Tiles from the Pyramid Level that matches the current Camera zoom.
+_Avoid_: mipmap, LOD, tileset
+
+**Pyramid Level**:
+One resolution tier of a Tile Pyramid — the whole background at a given scale, cut into Tiles. The top Level is the background's native resolution; each Level below halves it, down to the Level at which the whole background fits a single Tile. The renderer picks the Level whose resolution matches what is on screen, so it decodes roughly one screen's worth of pixels at any zoom.
+_Avoid_: zoom level (ambiguous with the Camera's zoom %), mip, LOD
+
 **Grid**:
 The cell overlay on a Scene. Square or hex (hex carries an orientation); configurable cell size and offset, all in Scene Space pixels. Also defines the Scene's measurement scale: one cell equals a configurable real-world distance (default 5 ft).
 _Avoid_: mesh, tiles, squares
@@ -89,11 +101,11 @@ What a Token currently sees: every point with an unobstructed line of sight from
 _Avoid_: line of sight (only the occlusion half), sight radius, field of view
 
 **Player Vision**:
-A per-Scene setting (default off, set in the Lighting tab) that puts the party's Vision in charge of what players see. Off: the Viewer behaves classically — painted Fog, lighting, and wall shadows only; Tokens don't gate visibility (their light still shines) and nothing is stamped Explored. On: players see only what Tokens currently see — unexplored areas solid black, Explored-but-unseen areas semi-opaque, currently visible areas clear; with no visible Token, nothing is currently visible.
+A per-Scene setting (default off, set in the Lighting tab) that puts the party's Vision in charge of what players see. Off: the Viewer behaves classically — painted Fog, lighting, and wall shadows only; Tokens don't gate visibility (their light still shines) and nothing is stamped Explored. On: players see only what Tokens currently see — unexplored areas solid black, Explored-but-unseen areas semi-opaque, currently visible areas clear; with no visible Token, nothing is currently visible. On the Viewer the three bands are dimmed by different layers, and one rule keeps them in order: ground the party can see right now never renders darker than ground it merely remembers. Without it the falloff rim of every pool of light — currently visible, but lit by almost nothing — meets the fixed brightness of the Explored band at a cliff, drawing a dark ring around the party.
 _Avoid_: fog of war mode, vision mode, visibility toggle
 
 **Explored**:
-The parts of a Scene that have ever been inside any Token's Vision while Player Vision is on. Entering a Token's Vision stamps reveal into the Scene's Fog mask permanently — the same mask the DM paints — the moment the Vision reaches it (a drag, a Door opening, a Light turning on). The hide brush re-hides Explored areas; manual paint always wins over history.
+The parts of a Scene that have ever been inside any Token's Vision while Player Vision is on. Entering a Token's Vision stamps reveal into the Scene's Fog mask — the same mask the DM paints — the moment the Vision reaches it (a drag, a Door opening, a Light turning on). Explored reveal is permanent, with one exception: Undo of the edit that caused a reveal also retracts the Explored it stamped (a vision-affecting edit snapshots the mask into its undo entry while Player Vision is on). The hide brush also re-hides Explored areas; manual paint always wins over history.
 _Avoid_: discovered, memory, seen (ambiguous with currently visible)
 
 **Group**:
@@ -105,5 +117,17 @@ An ephemeral attention marker the DM drops on a point to draw players' eyes — 
 _Avoid_: marker, beacon, pointer
 
 **Presented Scene**:
-The one Scene currently pushed to the Viewer. The DM can edit other scenes without changing what players see.
+The one Scene currently pushed to the Viewer. The DM can edit other Scenes without changing what players see. From the DM View, the Presented Scene always belongs to the Active Campaign: leaving that Campaign — Closing it or switching to another — ends the presentation and blanks the Viewer, and deleting the Campaign or Scene that holds it does the same. Editing other Scenes *within* the Active Campaign never changes what players see.
 _Avoid_: active scene, live scene
+
+**Active Campaign**:
+The one Campaign the DM View currently has open. The sidebar shows only its Scenes; every other Campaign is reachable only through the application menu (Open Campaign / Recent Campaigns), never a sidebar switcher. Exactly one Campaign is active at a time, or none (the Landing state). Which Campaign is active is DM-View-local — it is never shared and never changes what players see — but it is remembered across launches, and on launch a surviving Presented Scene forces its own Campaign active so players' view is never interrupted.
+_Avoid_: open campaign, current campaign, selected campaign
+
+**Landing**:
+The neutral state of the DM View when no Campaign is active: no sidebar Scenes and no stage, only the affordances to create, Open, Import, or reopen a Recent Campaign. Where Closing a Campaign leaves the DM, and where launch lands when there is no Presented Scene and no remembered Active Campaign to resume.
+_Avoid_: home, dashboard, empty state, start screen
+
+**Undo History**:
+The per-Scene record of the DM's own edits to the Scene being edited, walked back by Undo and forward by Redo (standard hotkeys; an Edit entry in the application menu). It covers edits to the Scene document — Objects (add, remove, move, resize, rotate, edit, reorder, group, ungroup, paste, and the Visible / Shared / Locked axes), the Grid, the Lighting, Player Vision, and Fog (painted strokes and the Explored a vision-affecting edit stamped) — as one interleaved timeline in the order the edits happened. It does **not** cover the Camera (pan, zoom, 90° rotate, lock — that is navigation, not an edit), a background image swap, or any library-structural action (create / delete / rename / reorder a Campaign or Scene, Present, Import, palette — those keep their own confirmations). It is DM-View-local (the family of ADR-0012 state) and lives only in memory: it survives switching Scenes and back, and is dropped on reload, on Scene delete or reimport, on a background swap, and when another window changes the Scene's Objects or settings. A Fog stroke from another window is the one foreign change it survives — a Fog step puts back the cells it painted, not the whole mask, so it stays valid alongside somebody else's painting. Undo/Redo apply live and without ceremony even to the Presented Scene.
+_Avoid_: history (ambiguous), version history, revisions, timeline (the Object stack owns "order")

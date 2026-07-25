@@ -19,6 +19,7 @@ function noopTask() {
     dismiss: () => self,
     done: () => self,
     fail: () => self,
+    note: () => self,
   };
   return self;
 }
@@ -29,6 +30,7 @@ function noopTask() {
 //   .label(txt)         change the label without touching the bar
 //   .done()             fill, flash, and retire after a beat
 //   .fail(message)      turn the bar to a warning, show the message, retire slower
+//   .note(message)      a neutral transient notice (no bar), retire after a read
 export function startProgress(text, { icon = 'upload' } = {}) {
   const host = document.getElementById('progress-stack');
   if (!host) return noopTask();
@@ -97,6 +99,19 @@ export function startProgress(text, { icon = 'upload' } = {}) {
       el.classList.remove('is-indeterminate');
       el.classList.add('is-fail');
       fillEl.style.transform = 'scaleX(1)';
+      pctEl.textContent = '';
+      if (message) labelEl.textContent = message;
+      retire(3200);
+      return handle;
+    },
+    // A standalone transient notice, not tied to any file operation — the progress
+    // pill doubling as the app's transient status surface (e.g. the Viewer-blanked
+    // announcement, ADR-0018). No bar: it drops the track and lingers long enough
+    // to read before retiring.
+    note(message) {
+      el.classList.remove('is-indeterminate');
+      el.classList.add('is-note');
+      fillEl.style.transform = '';
       pctEl.textContent = '';
       if (message) labelEl.textContent = message;
       retire(3200);

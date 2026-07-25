@@ -1,0 +1,89 @@
+# electron-builder configuration (ADR-0016 size-trimming strategy).
+#
+# The whole game here is "as small as a Chromium app reasonably gets": asar the
+# bundle, ship a files allowlist that excludes test/docs/local data, prune to the
+# two runtime deps (ws, adm-zip — electron-builder drops devDeps automatically),
+# strip non-en-US Chromium locales, and compress maximally. One architecture per
+# artifact — never a universal build. Windows/macOS targets are produced in CI
+# (#77); locally we prove the config with the Linux AppImage.
+
+appId: net.mintopia.emberforge-lite
+productName: EmberForge Lite
+copyright: Copyright © 2026 Mintopia
+
+# Ship the packaged app under dist/ (git-ignored). buildResources defaults to
+# build/, which is also where the placeholder icons live (icon.png/.ico/.icns),
+# so electron-builder auto-detects them per platform with no per-target path.
+directories:
+  output: dist
+  buildResources: build
+
+# asar-pack the app (ADR-0016). The app's own JS is read fine from inside the
+# archive, but sharp's native libvips binary (ADR-0017) cannot be dlopen'd from
+# within an asar, so its module trees are unpacked to app.asar.unpacked. sharp
+# resolves its platform prebuild through @img/sharp-<platform>-<arch>, which in
+# turn loads @img/sharp-libvips-<platform>-<arch> (on Windows libvips is bundled
+# into @img/sharp-win32-x64, so there is no separate libvips package there — the
+# glob simply matches nothing on that runner). The three patterns are spelled out
+# explicitly (rather than a broad @img/**) so the native trees that MUST leave
+# the asar are named and reviewable; #87 pins them to the release matrix.
+asar: true
+asarUnpack:
+  - '**/node_modules/sharp/**'
+  - '**/node_modules/@img/sharp-*/**'
+  - '**/node_modules/@img/sharp-libvips-*/**'
+
+# Maximum compression: smaller artifacts at the cost of build time (fine for a
+# release build).
+compression: maximum
+
+# Runtime allowlist. Include ONLY what the app loads at runtime:
+#   electron/**  the main process + preload + native windows
+#   server/**    the http+ws backend booted in the main process
+#   public/**    the web client the renderers load (served by the backend)
+#   package.json  needed by Electron to resolve "main"
+# Everything dev-only is excluded. node_modules is pulled in automatically with
+# devDependencies pruned, so only ws + adm-zip (the two prod deps) ship.
+files:
+  - electron/**
+  - server/**
+  - public/**
+  - package.json
+  # Belt-and-braces excludes: even if a future glob widens, these never ship.
+  - '!test/**'
+  - '!docs/**'
+  - '!data/**'
+  - '!.scratch/**'
+  - '!.impeccable/**'
+  - '!.codex/**'
+  - '!.playwright-cli/**'
+  - '!**/.git*'
+  - '!**/*.md'
+  - '!.env'
+  - '!.env.*'
+  - '!electron-builder.yml'
+
+# Strip every Chromium locale except en-US. ADR-0016 calls this out explicitly;
+# electronLanguages is the supported, robust way (no afterPack .pak surgery).
+electronLanguages:
+  - en-US
+
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+  category: Game
+  # icon resolves to build/icon.png (512x512 placeholder — swap the file, no
+  # config change).
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  # icon resolves to build/icon.ico (placeholder). Produced in CI (#77).
+
+mac:
+  category: public.app-category.role-playing-games
+  # icon resolves to build/icon.icns (placeholder). Produced in CI (#77).

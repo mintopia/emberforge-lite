@@ -56,6 +56,13 @@ function objectRegion(o) {
   if (o.type === 'token') {
     return { kind: 'rect', x: o.x, y: o.y, w: 0, h: 0, bbox: [o.x, o.y, o.x, o.y] };
   }
+  // An Effect Region is its shape — a circle here (ADR-0019) — so a marquee
+  // picks it by real geometry (sweeping the glow selects it) and a selection
+  // outline wraps the circle, not a point.
+  if (o.type === 'effect') {
+    const { x, y, r } = o.shape;
+    return { kind: 'circle', cx: x, cy: y, r, bbox: [x - r, y - r, x + r, y + r] };
+  }
   // A Wall is its chain's extent — an infinitely thin line has no thickness
   // to pad, and walls never rotate at all (user decision, ticket 04) — their
   // orientation is their points. A Door is a 2-point chain to this module
@@ -105,6 +112,20 @@ export function groupBounds(objects) {
       : { x: b.x, y: b.y, x1: b.x + b.w, y1: b.y + b.h };
   }
   return box ? { x: box.x, y: box.y, w: box.x1 - box.x, h: box.y1 - box.y } : null;
+}
+
+// The inclusive run of ids between two endpoints in a displayed order — the set
+// a shift-click picks in a list box (ticket 03). `order` is the ids as shown
+// (front to back); `anchor` is where the range originates and `target` is the
+// clicked row. Returns [] when either endpoint isn't in the order, so a stale
+// anchor or an off-screen row falls back to a plain pick. Direction-agnostic:
+// dragging the range up or down spans the same rows.
+export function rangeBetween(order, anchor, target) {
+  const from = (order ?? []).indexOf(anchor);
+  const to = (order ?? []).indexOf(target);
+  if (from === -1 || to === -1) return [];
+  const [lo, hi] = from < to ? [from, to] : [to, from];
+  return order.slice(lo, hi + 1);
 }
 
 // The ids a marquee rect selects, in stack order: every visible, unlocked

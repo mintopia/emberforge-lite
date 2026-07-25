@@ -107,7 +107,7 @@ test('junk input and an unknown type coerce to a sane overlay', () => {
 });
 
 test('the advertised Object types each have a geometry gate', () => {
-  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'wall', 'door', 'token', 'group']);
+  assert.deepEqual(OBJECT_TYPES, ['overlay', 'measurement', 'text', 'drawing', 'light', 'effect', 'wall', 'door', 'token', 'group']);
 });
 
 // --- Group: the one-level nested stack (ADR-0011, ticket 05) ------------------
@@ -334,6 +334,41 @@ test('a token child in a group is stripped of Shared through the same gate', () 
     children: [{ id: 'tk', type: 'token', x: 1, y: 2, shared: true }],
   });
   assert.equal('shared' in g.children[0], false, 'a token child keeps no shared axis');
+});
+
+test('an effect Object carries the Shared axis and its atmosphere slice (ADR-0019)', () => {
+  const e = normalizeObject({
+    id: 'e1',
+    type: 'effect',
+    shared: true, // unlike a Wall/Door/Token, an Effect DOES carry Shared
+    locked: true,
+    kind: 'arcane',
+    shape: { type: 'circle', x: 300, y: 400, r: 120 },
+    feather: 0.25,
+    color: '#7C4DFF',
+    density: 0.6,
+    speed: 0.4,
+  });
+  assert.deepEqual(e, {
+    id: 'e1',
+    type: 'effect',
+    name: '',
+    visible: true,
+    shared: true,
+    locked: true,
+    kind: 'arcane',
+    shape: { type: 'circle', x: 300, y: 400, r: 120 },
+    feather: 0.25,
+    color: '#7c4dff',
+    density: 0.6,
+    speed: 0.4,
+  });
+  // Junk geometry falls back field by field through the Effect core, and an
+  // unknown shape coerces to a circle (circle/rect/polygon are the wired shapes).
+  const junk = normalizeObject({ type: 'effect', kind: 'wildfire', shape: { type: 'sphere' }, color: 'violet' });
+  assert.equal(junk.kind, 'arcane');
+  assert.equal(junk.shape.type, 'circle');
+  assert.equal(junk.color, '#7c4dff');
 });
 
 test('a text Object keeps its words, box and formatting through the gate (ticket 04)', () => {

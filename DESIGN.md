@@ -37,6 +37,7 @@ All colors are OKLCH so lightness is perceptually even across the ramp.
 | `--surface` | `0.205 0.006 45` | Panels (library, inspector, top bar) |
 | `--surface-2` | `0.245 0.007 45` | Inputs, raised rows |
 | `--surface-3` | `0.295 0.008 45` | Hover |
+| `--surface-glass` | `surface / 0.85` | Translucent chips/bars floating over the map |
 | `--border` | `0.33 0.008 45` | Hairlines, dividers |
 | `--border-strong` | `0.44 0.010 45` | Emphasised borders, scrollbars |
 | `--ink` | `0.965 0.004 60` | Primary text |

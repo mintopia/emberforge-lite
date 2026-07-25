@@ -86,6 +86,20 @@ export function buildEnvelope(campaign, exportedAt) {
   };
 }
 
+// Return a copy of a campaign subtree with every Scene's Tile Pyramid descriptor
+// removed (ADR-0017). The Pyramid is a purely-local derived cache, never carried
+// in a Campaign Export: export ships the background original alone and import
+// rebuilds the Pyramid from it. Used on both ends — export strips the descriptor
+// it would otherwise embed, and import discards any `tiles` block an older or
+// tampered archive carries before regenerating. Pure: the input is untouched.
+export function stripTiles(campaign) {
+  const out = structuredClone(campaign);
+  for (const scene of out?.scenes ?? []) {
+    if (scene?.background?.tiles) delete scene.background.tiles;
+  }
+  return out;
+}
+
 // Turn a campaign name into a filesystem-safe download base (NO extension — the
 // caller appends `.emberforge.zip`). The campaign name inside the JSON stays
 // exact; this only sanitises the suggested filename. Any char outside the
