@@ -128,6 +128,39 @@ the Fog resolution follows the Scene Space, so a background swap (itself outside
 Undo) leaves every Fog step naming cells of a mask that has gone; that Scene's
 history is dropped, exactly as it is when another window edits it.
 
+**Amendment (issue #107): a vision step is snapshotted on the press and sealed
+after the fact.** "A vision-affecting edit snapshots the Fog mask into its undo
+entry" reads as one moment; it is two, and neither is the moment the entry is
+recorded. *Before* the edit is earlier than that: a gesture stamps Explored as it
+runs — a Token drag reveals frame by frame — so by the time the drag commits its
+single step on pointerup the mask has long since moved. The snapshot is taken on
+the pointerdown instead, for whatever edit the press turns out to make. *After*
+the edit is later than that: a discrete edit (a Door, a slider) stamps nothing
+until it has been to the server and back and the vision pass has re-run. So the
+entry goes on the stack holding an empty box, and the box is sealed the moment
+something *else* is about to write the mask — the next edit, the next press, a
+replay, another window's stroke. Sealing there rather than on a timer is what
+keeps a step to the Explored its own edit stamped: the DM's next Fog stroke is
+its own step, and manual paint is never folded into history (CONTEXT.md).
+
+Three consequences fall out. **Explored is held off while a step settles.** Undo
+sends the inverse message and restores the mask immediately, but the Scene it
+restored against is only true once the echo lands — repaint before that and the
+vision pass would put the reveal straight back, from a Wall the server has not
+yet restored. Stamping therefore pauses from the replay until the echo (a
+loopback round trip), with a timed backstop so a dropped link cannot switch
+Explored off for good. **"Vision-affecting" is decided by Object type, not by the
+fields a patch names** — the four kinds the solve reads (a Token sees and emits,
+a Light lights, a Wall and a closed Door block) plus the two Scene settings.
+Asking which fields matter would mean tracking every key of every type and going
+quietly wrong the day one is added; the type rule over-captures instead, and a
+Token rename takes a snapshot that diffs to nothing. A wrong yes costs one mask
+copy; a wrong no leaves Explored that Undo cannot reach. **The Player Vision
+toggle is judged on its own message.** Every entry is recorded on the outbound
+path, so when the toggle turns Player Vision *on* the Scene still reads off —
+and skipping the snapshot on that reading would skip it for the edit that reveals
+the most.
+
 **Menu and hotkeys.** An **Edit** menu carries **Undo** / **Redo** with dynamic
 labels ("Undo Move Token") and a greyed-out disabled state when there is nothing to
 undo/redo, fed by a small web→native bridge that pushes the top-of-stack action name
