@@ -7,6 +7,11 @@
 > has since rewritten, which macOS rejects as *damaged* with no bypass available.
 > macOS builds are now ad-hoc signed and verified in CI. Notarization, and the
 > auto-update it unblocks, remain deferred exactly as described below.
+>
+> **Status:** Also amended by ADR-0023 on the build matrix. The `macos-13`→x64 DMG
+> leg is withdrawn — macOS ships Apple Silicon only, because the retiring Intel
+> runner never scheduled and, via `needs: build`, blocked the Release entirely.
+> The other three legs and the R2 publishing model are unchanged.
 
 EmberForge Lite ships as a native desktop app for Windows, macOS, and Linux
 built on **Electron**, running the existing Node `http`+`ws` server **in the
