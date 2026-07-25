@@ -1,5 +1,13 @@
 # Package EmberForge Lite as an Electron desktop app, loopback-only, with the existing server in the main process
 
+> **Status:** Amended by ADR-0022 on macOS release mechanics. Everything below
+> stands except "v1 ships **unsigned**" and its documented macOS bypass (right-click
+> → Open). Skipping macOS signing does not produce an unsigned app — it leaves the
+> prebuilt Electron binary's linker signature describing a bundle electron-builder
+> has since rewritten, which macOS rejects as *damaged* with no bypass available.
+> macOS builds are now ad-hoc signed and verified in CI. Notarization, and the
+> auto-update it unblocks, remain deferred exactly as described below.
+
 EmberForge Lite ships as a native desktop app for Windows, macOS, and Linux
 built on **Electron**, running the existing Node `http`+`ws` server **in the
 main process** and pointing two `BrowserWindow`s (DM View, Viewer) at it over
