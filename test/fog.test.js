@@ -196,10 +196,43 @@ test('visionLightExemption is white over the Explored band only', () => {
   vis.data[3] = 0;
   const rgba = visionLightExemption(mask, vis);
   assert.equal(rgba[3], 0, 'unexplored → no exemption (solid fog covers it)');
-  assert.equal(rgba[7], 0, 'currently visible → no exemption');
   assert.equal(rgba[11], 255, 'Explored-unseen → full exemption (native pixels under the semi-opaque fog)');
   assert.equal(rgba[15], 127, 'soft edge → interpolated, mirroring fogToRGBA');
-  assert.deepEqual([rgba[8], rgba[9], rgba[10]], [255, 255, 255], 'exemption is white (multiply identity)');
+  assert.deepEqual([rgba[8], rgba[9], rgba[10]], [255, 255, 255], 'exemption is white (max identity)');
+  // With no Explored band declared the floor is 0, so the 'lighten' composite
+  // leaves currently-visible ground exactly as the lighting painted it.
+  assert.deepEqual(
+    [rgba[4], rgba[5], rgba[6], rgba[7]],
+    [0, 0, 0, 255],
+    'currently visible, no exploredAlpha → a zero floor (max leaves live lighting alone)',
+  );
+});
+
+test('visionLightExemption floors currently-visible ground at the Explored brightness', () => {
+  // The dark-ring regression: Vision counts a Light's full radius as lit, so the
+  // rim of every pool of light is currently-visible ground with almost no
+  // illumination on it. Composited with 'lighten', the floor stops that rim
+  // rendering darker than the Explored band it borders.
+  const mask = createFogMask(2, 1);
+  mask.data[0] = REVEALED; // visible
+  mask.data[1] = REVEALED; // Explored-unseen
+  const vis = createFogMask(2, 1);
+  vis.data[0] = 255;
+  vis.data[1] = 0;
+  const exploredAlpha = 130; // FOG_VIEWER_VISION_STYLE
+  const rgba = visionLightExemption(mask, vis, { exploredAlpha });
+  const floor = 255 - exploredAlpha;
+  assert.deepEqual([rgba[0], rgba[1], rgba[2], rgba[3]], [floor, floor, floor, 255], 'visible → opaque grey floor');
+  assert.deepEqual([rgba[4], rgba[5], rgba[6], rgba[7]], [255, 255, 255, 255], 'Explored-unseen → white, unchanged');
+  // The two bands are dimmed by different layers; the floor is what makes them
+  // meet. Visible: illumination floored, no fog. Explored: identity
+  // illumination, semi-opaque fog. Both land on the same fraction of the map.
+  const visibleBrightness = (floor / 255) * 1;
+  const exploredBrightness = 1 * (1 - exploredAlpha / 255);
+  assert.ok(
+    Math.abs(visibleBrightness - exploredBrightness) < 1 / 255,
+    `no cliff across the boundary (${visibleBrightness} vs ${exploredBrightness})`,
+  );
 });
 
 test('visionLightExemption with no buffer reads unseen everywhere (the no-visible-Token rule)', () => {

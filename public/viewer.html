@@ -157,9 +157,17 @@
         if (!exemptCanvas) exemptCanvas = document.createElement("canvas");
         exemptCanvas.width = mask.w;
         exemptCanvas.height = mask.h;
+        // The same style the fog layer renders with: its `exploredAlpha` fixes
+        // how bright remembered ground reads, and the exemption floors visible
+        // ground at exactly that, so the pool of light and the Explored band
+        // meet without a seam (fog.js visionLightExemption).
         exemptCanvas
           .getContext("2d")
-          .putImageData(new ImageData(visionLightExemption(mask, visMask), mask.w, mask.h), 0, 0);
+          .putImageData(
+            new ImageData(visionLightExemption(mask, visMask, FOG_VIEWER_VISION_STYLE), mask.w, mask.h),
+            0,
+            0,
+          );
         lightExempt = exemptCanvas;
         return visMask;
       }
