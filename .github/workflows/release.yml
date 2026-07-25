@@ -1,11 +1,15 @@
 # Tag-triggered release (ADR-0016, #77).
 #
 # On a version tag (v1.2.3) this builds one artifact per platform on its own
-# runner — macOS DMGs can only be produced on macOS, so arm64 and x64 are split
-# across macos-14 and macos-13 — uploads each to Cloudflare R2 under
-# releases/<semver>/, then cuts a GitHub Release whose body links to the
-# R2-hosted binaries. R2 is the single source of truth; nothing is attached to
-# the Release itself.
+# runner — macOS DMGs can only be produced on macOS, hence the macos-14 leg —
+# uploads each to Cloudflare R2 under releases/<semver>/, then cuts a GitHub
+# Release whose body links to the R2-hosted binaries. R2 is the single source of
+# truth; nothing is attached to the Release itself.
+#
+# macOS is Apple Silicon only (ADR-0023). The Intel leg ran on macos-13, which
+# GitHub is retiring: it sat queued for 30+ minutes on three consecutive v0.1.0
+# runs and, because `release` needs every build leg, blocked the Release from
+# ever being cut. Restore it if users ask — see the ADR for how.
 name: release
 
 on:
@@ -23,7 +27,7 @@ jobs:
     name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
-      # Don't cancel the other three artifacts if one platform fails to build.
+      # Don't cancel the other artifacts if one platform fails to build.
       fail-fast: false
       matrix:
         # sharp_pkgs: the native prebuild(s) this runner must install so the
@@ -53,12 +57,6 @@ jobs:
             args: --mac dmg --arm64
             pattern: dist/*.dmg
             sharp_pkgs: '@img/sharp-darwin-arm64 @img/sharp-libvips-darwin-arm64'
-            smoke_prefix: ''
-          - name: mac-dmg-x64
-            os: macos-13
-            args: --mac dmg --x64
-            pattern: dist/*.dmg
-            sharp_pkgs: '@img/sharp-darwin-x64 @img/sharp-libvips-darwin-x64'
             smoke_prefix: ''
     steps:
       - name: Checkout
@@ -116,7 +114,7 @@ jobs:
       # prebuild for THIS platform/arch and run a metadata op, or the whole leg
       # fails before anything reaches R2. This is what stops a bad asarUnpack or a
       # missing per-runner @img install from shipping an app that crashes on first
-      # tile generation. Runs per target — linux x64, win x64, mac x64, mac arm64
+      # tile generation. Runs per target — linux x64, win x64, mac arm64
       # — with Linux wrapped in xvfb because Electron wants a display even though
       # the smoke opens no window.
       - name: Smoke test packaged sharp
@@ -205,7 +203,8 @@ jobs:
             link "$(read_name linux-appimage-x64)"
             link "$(read_name win-nsis-x64)"
             link "$(read_name mac-dmg-arm64)"
-            link "$(read_name mac-dmg-x64)"
+            echo
+            echo "The macOS build is Apple Silicon only; there is no Intel Mac build."
             echo
             echo "### Opening the download"
             echo

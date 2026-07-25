@@ -13,7 +13,7 @@
 // tests the packaged bits (main.js, asar layout, unpacked native module) without
 // mounting a DMG / running an NSIS installer / FUSE-mounting an AppImage. Runs
 // under plain node; the release workflow invokes it once per matrix target
-// (linux x64, win x64, mac x64, mac arm64), wrapping Linux in xvfb.
+// (linux x64, win x64, mac arm64), wrapping Linux in xvfb.
 
 import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
