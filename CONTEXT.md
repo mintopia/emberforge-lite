@@ -101,7 +101,7 @@ What a Token currently sees: every point with an unobstructed line of sight from
 _Avoid_: line of sight (only the occlusion half), sight radius, field of view
 
 **Player Vision**:
-A per-Scene setting (default off, set in the Lighting tab) that puts the party's Vision in charge of what players see. Off: the Viewer behaves classically — painted Fog, lighting, and wall shadows only; Tokens don't gate visibility (their light still shines) and nothing is stamped Explored. On: players see only what Tokens currently see — unexplored areas solid black, Explored-but-unseen areas semi-opaque, currently visible areas clear; with no visible Token, nothing is currently visible.
+A per-Scene setting (default off, set in the Lighting tab) that puts the party's Vision in charge of what players see. Off: the Viewer behaves classically — painted Fog, lighting, and wall shadows only; Tokens don't gate visibility (their light still shines) and nothing is stamped Explored. On: players see only what Tokens currently see — unexplored areas solid black, Explored-but-unseen areas semi-opaque, currently visible areas clear; with no visible Token, nothing is currently visible. On the Viewer the three bands are dimmed by different layers, and one rule keeps them in order: ground the party can see right now never renders darker than ground it merely remembers. Without it the falloff rim of every pool of light — currently visible, but lit by almost nothing — meets the fixed brightness of the Explored band at a cliff, drawing a dark ring around the party.
 _Avoid_: fog of war mode, vision mode, visibility toggle
 
 **Explored**:

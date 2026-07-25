@@ -129,10 +129,12 @@ test('the single-Object move gestures (Token chip, Light marker, Effect body, Do
   for (const name of ['onTokenUp', 'onLightUp', 'onEffectUp', 'onWallEditUp']) {
     assert.match(fn(name), /commitMoveUndo\(\w+, pointMoveAfter\(/, `${name} commits its gesture`);
   }
-  // A Light's radius grip and an Effect's resize/rotate are not moves — they arm
-  // no entry, so they stay off the stack until a later slice.
-  assert.match(src, /undo: grip \? null :/, 'a radius drag records nothing');
-  assert.match(src, /if \(effectDrag\.mode === 'move'\)/, 'only an Effect body move records');
+  // A Light's radius grip and an Effect's resize/rotate are not moves, so they
+  // arm no *gesture* entry. Since #104 they are recorded anyway — by the generic
+  // recorder, which coalesces their streamed updates — so what these pin is that
+  // the gesture path still leaves them alone, and the two never both record.
+  assert.match(src, /undo: grip \? null :/, 'a radius drag arms no gesture entry');
+  assert.match(src, /if \(effectDrag\.mode === 'move'\)/, 'only an Effect body move arms one');
 });
 
 test('the menu label names the Object that moved', () => {
@@ -199,4 +201,141 @@ test('the preload and the main process agree on the Edit-menu channel name', () 
   assert.match(preload, /setEditMenuState: \(state\) => ipcRenderer\.send\(IPC_EDIT_MENU_STATE, state\)/);
   assert.match(appMenu, /ipcMain\.on\(IPC_EDIT_MENU_STATE/);
   assert.match(appMenu, /event\.sender !== dmWindow\.webContents/, 'only the DM window drives the menu');
+});
+
+// --- every Object edit on the rail (issue #104) -------------------------------
+// #103 hung one action (a move) off the stack with bespoke wiring. #104 puts the
+// rest on it generically: the inverse of an edit is derivable from the message
+// plus the pre-edit Scene, so a single hook on the outbound path records add,
+// delete, resize, rotate, update, reorder, group, ungroup, paste and the three
+// state axes. These pin the seams that make that safe.
+
+test('app.js derives inverses from the pure core rather than hand-rolling them', () => {
+  assert.match(src, /from\s*'\.\/object-undo\.js'/, 'the inverse core is imported');
+  for (const fnName of ['inverseFor', 'createdEntry', 'mergeEntries', 'isCreate', 'coalesceKey']) {
+    assert.match(src, new RegExp(fnName), `${fnName} is used, not reimplemented`);
+  }
+});
+
+test('the recorder reads the Scene before the edit touches it', () => {
+  // The inverse is the *old* value, so recording has to happen ahead of the
+  // optimistic layer — which is the edit already half-applied.
+  const idx = src.indexOf('sync.send = (message) =>');
+  const body = src.slice(idx, src.indexOf('function scheduleStateRender'));
+  assert.ok(
+    body.indexOf('recordObjectEdit(message)') < body.indexOf('recordOptimistic(message)'),
+    'recordObjectEdit runs before recordOptimistic',
+  );
+});
+
+test('the recorder ignores replays, non-Object messages and other Scenes', () => {
+  const body = fn('recordObjectEdit');
+  assert.match(body, /if \(undoReplaying\) return/, 'a replay is the stack walking itself, not a new edit');
+  assert.match(body, /startsWith\('object\/'\)/);
+  assert.match(body, /sceneId !== editingSceneId/, 'the stack is per-Scene');
+});
+
+test('a move drag still records itself once — the generic recorder stands off it', () => {
+  // #103's drags stream object/update per frame and commit one entry on
+  // pointerup. Without this guard the generic recorder would fold the same
+  // stream into a second entry, and one drag would take two Cmd-Z.
+  const body = fn('recordObjectEdit');
+  assert.match(body, /gestureRecordsItself\(\)/);
+  const guard = fn('gestureRecordsItself');
+  for (const drag of ['objDrag', 'tokenDrag', 'lightDrag', 'effectDrag', 'wallEdit']) {
+    assert.match(guard, new RegExp(`${drag}\\?\\.undo`), `${drag} commits its own entry`);
+  }
+});
+
+test('a create waits for the echo, because the server mints the id', () => {
+  const body = fn('recordObjectEdit');
+  assert.match(body, /isCreate\(message\)/);
+  assert.match(body, /pendingCreates\.push/);
+  const resolve = fn('resolvePendingCreates');
+  assert.match(resolve, /createdEntry\(/);
+  assert.match(resolve, /claimed\.add/, 'a batch of creates must not all claim the same new Object');
+  assert.match(resolve, /mergeEntries\(/, 'a paste of three is one Cmd-Z');
+  assert.match(resolve, /UNDO_CREATE_TTL_MS/, 'a create the server refused is dropped, not held for ever');
+  // Wired into the snapshot path, ahead of the staleness check.
+  const onState = src.slice(src.indexOf('onState(next)'), src.indexOf('onStatus(link)'));
+  assert.match(onState, /resolvePendingCreates\(\)/);
+  assert.ok(
+    onState.indexOf('resolvePendingCreates()') < onState.indexOf('dropStaleUndoHistory()'),
+    'the entry it records is already under the guard when staleness is judged',
+  );
+});
+
+test('one DM action is one step, whether it streams or loops', () => {
+  const body = fn('recordEntry');
+  // A stream: same Object, same fields, frame after frame.
+  assert.match(body, /openUndoEntry\.key === key/);
+  assert.match(body, /UNDO_COALESCE_MS/);
+  assert.match(body, /openUndoEntry\.messages\.redo = derived\.redo/, 'the newest after-state wins');
+  // A burst: many Objects, one type, one synchronous loop (a multi-delete).
+  assert.match(body, /undoBurst\.type === type/);
+  assert.match(body, /queueMicrotask/, 'the tick closes the burst, so the next action is its own step');
+  assert.match(body, /\[\.\.\.derived\.undo, \.\.\.undoBurst\.messages\.undo\]/, 'undo unwinds newest-first');
+});
+
+test('a coalescing gesture rewrites its own entry in place, and the stack never knows', () => {
+  // The stack stores opaque commands (undo.js). Folding works by mutating the
+  // message lists the commands read, so an entry can grow without being re-pushed.
+  const body = fn('commandEntry');
+  assert.match(body, /for \(const m of messages\[side\]\) sync\.send\(m\)/, 'a command re-sends ordinary messages');
+});
+
+test('no undo-specific server contract was invented', () => {
+  // Which messages an inverse is built from is asserted where it can be run,
+  // in object-undo.test.js. What only app.js can answer is that nothing here
+  // reaches for an undo/redo message of its own (ADR-0021).
+  assert.doesNotMatch(src, /type: 'undo'/);
+  assert.doesNotMatch(src, /type: 'redo'/);
+});
+
+test('deleting a Group no longer asks — it is undoable now', () => {
+  const from = src.indexOf("btn.dataset.groupAction === 'ungroup'");
+  // To the end of this listener — the next one begins the following block.
+  const body = src.slice(from, src.indexOf('inspectorEl.addEventListener', from));
+  assert.doesNotMatch(body, /confirmDialog/, 'a confirm on a reversible action is the ceremony Undo removes');
+  assert.doesNotMatch(body, /can’t be undone/);
+  assert.match(body, /sendObject\(\{ type: 'object\/remove', objectId: id \}\)/, 'the delete is immediate');
+  // The genuinely permanent deletes keep theirs.
+  assert.match(src, /“\$\{scene\.name\}” and its fog will be permanently deleted/);
+  assert.match(src, /will be permanently deleted\. This can’t be undone/);
+});
+
+test('a gesture holds its own entry open, and every press starts a fresh one', () => {
+  const body = fn('recordEntry');
+  assert.match(body, /pointerGestureInFlight\(\)/, 'a rest mid-drag must not split the drag in two');
+  // The other half of that bargain: without a reset on press, an in-flight
+  // gesture could adopt the entry a previous one left open and weld two
+  // separate edits into a single Cmd-Z.
+  assert.match(
+    src,
+    /window\.addEventListener\('pointerdown', closeOpenUndoEntry, true\)/,
+    'a press closes the open entry, in capture phase ahead of any handler',
+  );
+  const close = fn('closeOpenUndoEntry');
+  assert.match(close, /openUndoEntry = null/);
+  assert.match(close, /undoBurst = null/, 'a burst ends with the action too');
+  // And walking the stack ends it: the open entry is a reference *into* the
+  // stack, so folding a fresh edit into one that Cmd-Z has just moved to the
+  // redo side would lose the edit outright when clearRedo fires.
+  assert.match(fn('replayStep'), /closeOpenUndoEntry\(\)/);
+});
+
+test('one stuck create cannot block recording in another Scene', () => {
+  // A create the server refused never answers. Draining only the Scene at the
+  // head of the queue would let it sit there for its whole TTL, silently
+  // dropping every add/paste/group in whatever Scene the DM has opened since.
+  const body = fn('resolvePendingCreates');
+  assert.match(body, /new Set\(pendingCreates\.map\(\(p\) => p\.sceneId\)\)/, 'every waiting Scene is drained');
+  assert.doesNotMatch(body, /pendingCreates\[0\]/, 'not just the head of the queue');
+});
+
+test('the menu label comes from the derived verb, not from re-reading the label', () => {
+  // The inverse core knows the verb it chose; parsing it back out of the
+  // display string would break the moment a label is worded differently.
+  assert.doesNotMatch(src, /label\.split\(' '\)\[0\]/);
+  assert.match(fn('recordEntry'), /verb: derived\.verb/);
 });

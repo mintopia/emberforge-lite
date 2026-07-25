@@ -2593,3 +2593,169 @@ test('a hand-edited save with shared on a Wall loses it on load (migration re-no
   assert.equal('shared' in wall, false);
   assert.deepEqual(wall.points, WALL_POINTS);
 });
+
+// --- object/restore (issue #104, ADR-0021) -----------------------------------
+// Undo of a delete has to put an Object back *exactly*: same id, same slot, same
+// axes, and — for a Group — the same child ids. object/add mints a fresh id and
+// re-derives placement; object/paste forces unlocked, lands on top, and re-mints
+// a Group's children. Neither is an inverse, and a restore that churns ids
+// silently kills every older stack entry that names one. Hence a restore that
+// trusts the descriptor whole.
+
+// Restore ids, in the UUID shape the store accepts from a client.
+const R1 = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+const R2 = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+const R3 = 'cccccccc-3333-4333-8333-cccccccccccc';
+const RG = 'dddddddd-4444-4444-8444-dddddddddddd';
+
+function threeLights(store) {
+  return drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+    { type: 'object/paste', id: 'id2', object: { id: R3, type: 'light', x: 3, y: 3 } },
+  ]);
+}
+
+test('object/restore puts an Object back at its exact slot, id and axes intact', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const before = objectsOf(store.getState());
+  const victim = { ...before[1], locked: true, name: 'Brazier' };
+  // The slot is the real one, Fog counted — that is the index the client's undo
+  // entry snapshots off the live stack.
+  const raw = store.getState().campaigns[0].scenes[0].objects;
+  const slot = raw.findIndex((o) => o.id === R2);
+  // Lock it, then delete it — the pair an Undo of a delete has to reverse.
+  store.apply({ type: 'object/update', id: 'id2', objectId: R2, patch: { name: 'Brazier' } });
+  store.apply({ type: 'object/set-lock', id: 'id2', objectId: R2, locked: true });
+  store.apply({ type: 'object/remove', id: 'id2', objectId: R2 });
+  assert.equal(objectsOf(store.getState()).length, 2, 'the delete landed');
+
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: victim, toIndex: slot });
+  const objects = objectsOf(state);
+  assert.deepEqual(objects.map((o) => o.id), [R1, R2, R3], 'it lands back in its old slot, not on top');
+  const o = objects[1];
+  assert.equal(o.id, R2, 'the id survives — older stack entries still name it');
+  assert.equal(o.locked, true, 'a restore keeps the lock a paste would have stripped');
+  assert.equal(o.name, 'Brazier', 'every other axis rides the descriptor');
+});
+
+test('a restored Group keeps its own id and every child id', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+  ]);
+  const group = {
+    id: RG,
+    type: 'group',
+    name: 'Braziers',
+    children: [
+      { id: R1, type: 'light', x: 1, y: 1 },
+      { id: R2, type: 'light', x: 2, y: 2 },
+    ],
+  };
+  // Delete both members, as deleting the Group would.
+  drive(store, [
+    { type: 'object/remove', id: 'id2', objectId: R1 },
+    { type: 'object/remove', id: 'id2', objectId: R2 },
+  ]);
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: group, toIndex: 0 });
+  const g = objectsOf(state)[0];
+  assert.equal(g.id, RG, 'the Group id survives, so an entry that moved the Group still names it');
+  assert.deepEqual(g.children.map((c) => c.id), [R1, R2], 'child ids survive — a paste would have re-minted them');
+});
+
+test('a restore sweeps the loose copies of what it restores — undo of an ungroup in one message', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+    { type: 'object/paste', id: 'id2', object: { id: R3, type: 'light', x: 3, y: 3 } },
+  ]);
+  // R1 and R2 sit loose at the top level, exactly as an ungroup left them.
+  const group = {
+    id: RG,
+    type: 'group',
+    children: [
+      { id: R1, type: 'light', x: 1, y: 1 },
+      { id: R2, type: 'light', x: 2, y: 2 },
+    ],
+  };
+  const state = store.apply({ type: 'object/restore', id: 'id2', object: group, toIndex: 0 });
+  const objects = objectsOf(state);
+  assert.deepEqual(
+    objects.map((o) => o.type),
+    ['group', 'light'],
+    'the loose members are swept back into the Group, leaving the bystander',
+  );
+  assert.equal(objects[1].id, R3, 'the object that was never in the Group is untouched');
+  assert.deepEqual(objects[0].children.map((c) => c.id), [R1, R2]);
+});
+
+test('a restore can put a member back inside its Group', () => {
+  const store = storeWithBackground();
+  drive(store, [
+    { type: 'object/paste', id: 'id2', object: { id: R1, type: 'light', x: 1, y: 1 } },
+    { type: 'object/paste', id: 'id2', object: { id: R2, type: 'light', x: 2, y: 2 } },
+  ]);
+  const grouped = store.apply({ type: 'object/group', id: 'id2', objectIds: [R1, R2] });
+  const gid = objectsOf(grouped)[0].id;
+  // Deleting a member leaves the Group in place (ADR-0011); undo must put it back.
+  store.apply({ type: 'object/remove', id: 'id2', objectId: R1 });
+  const state = store.apply({
+    type: 'object/restore',
+    id: 'id2',
+    object: { id: R1, type: 'light', x: 1, y: 1 },
+    toGroupId: gid,
+    toIndex: 0,
+  });
+  const g = objectsOf(state)[0];
+  assert.deepEqual(g.children.map((c) => c.id), [R1, R2], 'the member lands back at its own index inside');
+});
+
+test('object/restore refuses junk, Fog, a nested Group and a shape that normalizes to nothing', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const ok = { id: R1, type: 'light', x: 1, y: 1 };
+  assert.equal(store.apply({ type: 'object/restore', id: 'nope', object: ok, toIndex: 0 }), null, 'unknown scene');
+  assert.equal(store.apply({ type: 'object/restore', id: 'id2', toIndex: 0 }), null, 'no descriptor');
+  assert.equal(store.apply({ type: 'object/restore', id: 'id2', object: {}, toIndex: 0 }), null, 'no type');
+  assert.equal(
+    store.apply({ type: 'object/restore', id: 'id2', object: { id: 'fog', type: 'fog' }, toIndex: 0 }),
+    null,
+    'Fog is a layer, never restored',
+  );
+  assert.equal(
+    store.apply({ type: 'object/restore', id: 'id2', object: { id: R1, type: 'drawing', strokes: [] }, toIndex: 0 }),
+    null,
+    'a strokeless Drawing is nothing, the same gate add and paste enforce',
+  );
+  // One level only: a Group never lands inside a Group.
+  const grouped = store.apply({ type: 'object/group', id: 'id2', objectIds: [R1, R2] });
+  const gid = objectsOf(grouped)[0].id;
+  assert.equal(
+    store.apply({
+      type: 'object/restore',
+      id: 'id2',
+      object: { id: RG, type: 'group', children: [] },
+      toGroupId: gid,
+      toIndex: 0,
+    }),
+    null,
+    'a Group can never nest inside a Group',
+  );
+});
+
+test('a restore clamps a stale index instead of refusing the undo', () => {
+  const store = storeWithBackground();
+  threeLights(store);
+  const state = store.apply({
+    type: 'object/restore',
+    id: 'id2',
+    object: { id: RG, type: 'light', x: 9, y: 9 },
+    toIndex: 99,
+  });
+  const objects = objectsOf(state);
+  assert.equal(objects.at(-1).id, RG, 'an index past the end lands on top rather than dropping the restore');
+});

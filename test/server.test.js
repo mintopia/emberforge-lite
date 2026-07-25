@@ -1422,7 +1422,11 @@ test('toggling an Object visible broadcasts the change live to the Viewer', asyn
   }
 });
 
-test('removing an Object drops it from state and deletes its file from disk', async () => {
+test('removing an Object drops it from state but keeps its file, so Undo can restore it', async () => {
+  // The removal used to unlink the image here. It can't any more: a delete is
+  // undoable (issue #104, ADR-0021), and the restore brings back a descriptor
+  // naming this file — retiring it would leave a permanently broken Overlay.
+  // The bytes outlive the removal and go with the Campaign folder instead.
   const ctx = await startWithAssets();
   const dm = new Client(ctx.url);
   try {
@@ -1431,14 +1435,22 @@ test('removing an Object drops it from state and deletes its file from disk', as
     await dm.next();
     await uploadOverlay(ctx.base, 's1', { w: 400, h: 200 });
     const object = sceneObjects((await dm.next()).state)[0];
-    // The file exists before removal.
     assert.equal((await fetch(`${ctx.base}/assets/c/s1/${object.file}`)).status, 200);
 
     dm.send({ type: 'object/remove', id: 's1', objectId: object.id });
-    const msg = await dm.next();
-    assert.deepEqual(sceneObjects(msg.state), []);
-    // The file is gone from disk.
-    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${object.file}`)).status, 404);
+    assert.deepEqual(sceneObjects((await dm.next()).state), []);
+    assert.equal(
+      (await fetch(`${ctx.base}/assets/c/s1/${object.file}`)).status,
+      200,
+      'the image survives the delete — an Undo away from being needed again',
+    );
+
+    // And the round trip really works: restoring the descriptor renders a live
+    // Overlay, not a hole where an image used to be.
+    dm.send({ type: 'object/restore', id: 's1', object, toIndex: 0 });
+    const restored = sceneObjects((await dm.next()).state)[0];
+    assert.equal(restored.id, object.id, 'the same Object comes back, id and all');
+    assert.equal((await fetch(`${ctx.base}/assets/c/s1/${restored.file}`)).status, 200);
   } finally {
     dm.close();
     await ctx.cleanup();
