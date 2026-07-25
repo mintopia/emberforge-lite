@@ -207,7 +207,15 @@ jobs:
             link "$(read_name mac-dmg-arm64)"
             link "$(read_name mac-dmg-x64)"
             echo
-            echo "macOS and Windows builds are unsigned in v1: on macOS right-click → Open; on Windows SmartScreen → Run anyway. Linux AppImage needs no bypass."
+            echo "### Opening the download"
+            echo
+            echo "macOS and Windows builds are not signed with a paid developer certificate in v1, so each OS warns on first launch."
+            echo
+            echo "**macOS** — the app is ad-hoc signed but not notarized. Double-click it, accept that macOS blocks it, then go to System Settings → Privacy & Security, scroll to the message naming EmberForge Lite, and click **Open Anyway**. (On macOS 14 and earlier you can instead Control-click the app → Open.) If macOS calls the app *damaged* rather than unverified, the download is broken — re-download rather than working around it."
+            echo
+            echo "**Windows** — SmartScreen → More info → Run anyway."
+            echo
+            echo "**Linux** — the AppImage needs no bypass; \`chmod +x\` it and run."
           } > notes.md
           echo "notes written:"
           cat notes.md

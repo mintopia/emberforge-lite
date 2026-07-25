@@ -87,3 +87,11 @@ win:
 mac:
   category: public.app-category.role-playing-games
   # icon resolves to build/icon.icns (placeholder). Produced in CI (#77).
+
+# Ad-hoc sign the macOS bundle before the DMG is assembled. CI has no Developer
+# ID certificate, so electron-builder skips signing and the .app is left holding
+# the stock Electron linker signature over a bundle it no longer describes —
+# which macOS rejects as "damaged" and refuses to open at all. The hook is a
+# no-op on the Linux/Windows legs, and stands aside once a real identity exists.
+# See scripts/build/adhoc-sign-mac.mjs for the full reasoning.
+afterPack: ./scripts/build/adhoc-sign-mac.mjs
